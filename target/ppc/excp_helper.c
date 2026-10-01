@@ -2321,6 +2321,9 @@ void ppc_maybe_interrupt(CPUPPCState *env)
         cpu_interrupt(cs, CPU_INTERRUPT_HARD);
     } else {
         cpu_reset_interrupt(cs, CPU_INTERRUPT_HARD);
+        if (ppc_970_nap_wakeup(env)) {
+            qemu_cpu_kick(cs);
+        }
     }
 }
 

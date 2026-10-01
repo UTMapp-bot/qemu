@@ -400,6 +400,9 @@ int hreg_store_msr(CPUPPCState *env, target_ulong value, int alter_hv)
         if (!env->pending_interrupts && (*env->check_pow)(env)) {
             cs->halted = 1;
             excp = EXCP_HALTED;
+        } else if (env->excp_model == POWERPC_EXCP_970) {
+            /* It does not nap, or not for long */
+            env->msr = FIELD_DP64(env->msr, MSR, POW, 0);
         }
     }
 #endif
