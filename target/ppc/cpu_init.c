@@ -5069,9 +5069,15 @@ POWERPC_FAMILY(e600)(ObjectClass *oc, const void *data)
 #define POWERPC970_HID5_INIT 0x00000000
 #endif
 
+/* The power-saving modes are in the upper half of the 64-bit HID0 */
+#define HID0_970_DOZE       (1ULL << 55)
+#define HID0_970_NAP        (1ULL << 54)
+#define HID0_970_DEEPNAP    (1ULL << 53)
+
 static int check_pow_970(CPUPPCState *env)
 {
-    if (env->spr[SPR_HID0] & (HID0_DEEPNAP | HID0_DOZE | HID0_NAP)) {
+    if (env->spr[SPR_HID0] &
+        (HID0_970_DEEPNAP | HID0_970_DOZE | HID0_970_NAP)) {
         return 1;
     }
 
@@ -5083,7 +5089,7 @@ static void register_970_hid_sprs(CPUPPCState *env)
     /* Hardware implementation registers */
     spr_register(env, SPR_HID0, "HID0",
                  SPR_NOACCESS, SPR_NOACCESS,
-                 &spr_read_generic, &spr_write_clear,
+                 &spr_read_generic, &spr_write_generic,
                  0x60000000);
     spr_register(env, SPR_HID1, "HID1",
                  SPR_NOACCESS, SPR_NOACCESS,
@@ -7244,10 +7250,38 @@ static int ppc_cpu_mmu_index(CPUState *cs, bool ifetch)
 #endif /* CONFIG_TCG */
 
 #ifndef CONFIG_USER_ONLY
+/*
+ * A 970 that naps goes on at a decrementer or external interrupt even if
+ * MSR[EE] is clear, and then does not take it: Mac OS X naps in this way for a
+ * few ticks of the decrementer. This is only for a CPU that naps, not for one
+ * that the board has stopped.
+ */
+bool ppc_970_nap_wakeup(CPUPPCState *env)
+{
+    return env->excp_model == POWERPC_EXCP_970 && env_cpu(env)->halted &&
+           FIELD_EX64(env->msr, MSR, POW) &&
+           (qatomic_read(&env->pending_interrupts) &
+            (PPC_INTERRUPT_DECR | PPC_INTERRUPT_EXT));
+}
+
 static bool ppc_cpu_has_work(CPUState *cs)
 {
-    return cpu_test_interrupt(cs, CPU_INTERRUPT_HARD);
+    return cpu_test_interrupt(cs, CPU_INTERRUPT_HARD) ||
+           ppc_970_nap_wakeup(cpu_env(cs));
 }
+
+#ifdef CONFIG_TCG
+/* The nap is over even if no interrupt follows, which would clear MSR[POW] */
+static void ppc_cpu_leaving_halt(CPUState *cs)
+{
+    CPUPPCState *env = cpu_env(cs);
+
+    if (!cpu_test_interrupt(cs, CPU_INTERRUPT_HARD) &&
+        ppc_970_nap_wakeup(env)) {
+        env->msr = FIELD_DP64(env->msr, MSR, POW, 0);
+    }
+}
+#endif
 #endif /* !CONFIG_USER_ONLY */
 
 static void ppc_cpu_reset_hold(Object *obj, ResetType type)
@@ -7531,6 +7565,7 @@ static const TCGCPUOps ppc_tcg_ops = {
   .pointer_wrap = ppc_pointer_wrap,
   .cpu_exec_interrupt = ppc_cpu_exec_interrupt,
   .cpu_exec_reset = cpu_reset,
+  .leaving_halt = ppc_cpu_leaving_halt,
   .do_interrupt = ppc_cpu_do_interrupt,
   .cpu_exec_enter = ppc_cpu_exec_enter,
   .cpu_exec_exit = ppc_cpu_exec_exit,
