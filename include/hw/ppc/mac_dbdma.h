@@ -37,6 +37,7 @@ typedef void (*DBDMA_end)(DBDMA_io *io);
 struct DBDMA_io {
     void *opaque;
     void *channel;
+    AddressSpace *as;   /* that of addr */
     hwaddr addr;
     int len;
     int is_last;
@@ -174,5 +175,7 @@ void DBDMA_register_channel(void *dbdma, int nchan, qemu_irq irq,
                             DBDMA_rw rw, DBDMA_flush flush,
                             void *opaque);
 void DBDMA_kick(DBDMAState *dbdma);
+/* For a controller behind an IOMMU; the default is the system's memory */
+void DBDMA_set_address_space(DBDMAState *dbdma, AddressSpace *as);
 
 #endif

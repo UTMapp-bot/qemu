@@ -93,7 +93,7 @@ static void dbdma_cmdptr_load(DBDMA_channel *ch)
 {
     DBDMA_DPRINTFCH(ch, "dbdma_cmdptr_load 0x%08x\n",
                     ch->regs[DBDMA_CMDPTR_LO]);
-    dma_memory_read(&address_space_memory, ch->regs[DBDMA_CMDPTR_LO],
+    dma_memory_read(ch->io.as, ch->regs[DBDMA_CMDPTR_LO],
                     &ch->current, sizeof(dbdma_cmd), MEMTXATTRS_UNSPECIFIED);
 }
 
@@ -108,7 +108,7 @@ static void dbdma_cmdptr_save(DBDMA_channel *ch)
      * the guest may have rewritten the rest of the descriptor since we
      * loaded it, and restoring our stale copy would undo that.
      */
-    dma_memory_write(&address_space_memory,
+    dma_memory_write(ch->io.as,
                      ch->regs[DBDMA_CMDPTR_LO] +
                      offsetof(dbdma_cmd, res_count),
                      &ch->current.res_count,
@@ -381,11 +381,11 @@ static void load_word(DBDMA_channel *ch, int key, uint32_t addr,
         return;
     }
 
-    dma_memory_read(&address_space_memory, addr, &current->cmd_dep, len,
+    dma_memory_read(ch->io.as, addr, &current->cmd_dep, len,
                     MEMTXATTRS_UNSPECIFIED);
 
     /* The loaded data goes to the cmdDep field of the command in memory */
-    dma_memory_write(&address_space_memory,
+    dma_memory_write(ch->io.as,
                      ch->regs[DBDMA_CMDPTR_LO] + offsetof(dbdma_cmd, cmd_dep),
                      &current->cmd_dep, sizeof(current->cmd_dep),
                      MEMTXATTRS_UNSPECIFIED);
@@ -420,7 +420,7 @@ static void store_word(DBDMA_channel *ch, int key, uint32_t addr,
         return;
     }
 
-    dma_memory_write(&address_space_memory, addr, &current->cmd_dep, len,
+    dma_memory_write(ch->io.as, addr, &current->cmd_dep, len,
                      MEMTXATTRS_UNSPECIFIED);
 
     if (conditional_wait(ch))
@@ -596,6 +596,13 @@ void DBDMA_register_channel(void *dbdma, int nchan, qemu_irq irq,
     ch->io.opaque = opaque;
     /* A command that is in progress in a migration stream needs it, too */
     ch->io.dma_end = dbdma_end;
+}
+
+void DBDMA_set_address_space(DBDMAState *dbdma, AddressSpace *as)
+{
+    for (int i = 0; i < DBDMA_CHANNELS; i++) {
+        dbdma->channels[i].io.as = as;
+    }
 }
 
 static void dbdma_control_write(DBDMA_channel *ch)
@@ -951,6 +958,7 @@ static void mac_dbdma_init(Object *obj)
         ch->flush = dbdma_unassigned_flush;
         ch->channel = i;
         ch->io.channel = ch;
+        ch->io.as = &address_space_memory;
     }
 
     memory_region_init_io(&s->mem, obj, &dbdma_ops, s, "dbdma", 0x1000);
