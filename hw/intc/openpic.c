@@ -1694,12 +1694,13 @@ static void openpic_realize(DeviceState *dev, Error **errp)
         opp->brr1 = -1;
         opp->mpic_mode_mask = GCR_MODE_MIXED;
 
-        if (opp->nb_cpus != 1) {
-            error_setg(errp, "Only UP supported today");
+        if (opp->nb_cpus > KEYLARGO_MAX_CPU) {
+            error_setg(errp, "property 'nb_cpus' can be at most %d",
+                       KEYLARGO_MAX_CPU);
             return;
         }
 
-        map_list(opp, list_le, &list_count);
+        map_list(opp, opp->big_endian ? list_be : list_le, &list_count);
         break;
     }
 
@@ -1722,6 +1723,7 @@ static void openpic_realize(DeviceState *dev, Error **errp)
 static const Property openpic_properties[] = {
     DEFINE_PROP_UINT32("model", OpenPICState, model, OPENPIC_MODEL_FSL_MPIC_20),
     DEFINE_PROP_UINT32("nb_cpus", OpenPICState, nb_cpus, 1),
+    DEFINE_PROP_BOOL("big-endian", OpenPICState, big_endian, false),
 };
 
 static void openpic_class_init(ObjectClass *oc, const void *data)
