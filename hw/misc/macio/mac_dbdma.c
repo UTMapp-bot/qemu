@@ -127,12 +127,23 @@ static void kill_channel(DBDMA_channel *ch)
     qemu_irq_pulse(ch->irq);
 }
 
+/*
+ * Whether the status bits s0 to s7 are those that a select register asks for.
+ * The upper four are lines of the device. Few devices here have them, and
+ * where they are missing they would be wrong, so they do not count there.
+ */
+static bool dbdma_condition(DBDMA_channel *ch, int select_reg)
+{
+    uint32_t select = ch->regs[select_reg];
+    uint8_t mask = (select >> 16) & (ch->has_devstat ? DEVSTAT : 0x0f);
+
+    return !((ch->regs[DBDMA_STATUS] ^ select) & mask);
+}
+
 static void conditional_interrupt(DBDMA_channel *ch)
 {
     dbdma_cmd *current = &ch->current;
     uint16_t intr;
-    uint16_t sel_mask, sel_value;
-    uint32_t status;
     int cond;
 
     DBDMA_DPRINTFCH(ch, "%s\n", __func__);
@@ -148,12 +159,7 @@ static void conditional_interrupt(DBDMA_channel *ch)
         return;
     }
 
-    status = ch->regs[DBDMA_STATUS] & DEVSTAT;
-
-    sel_mask = (ch->regs[DBDMA_INTR_SEL] >> 16) & 0x0f;
-    sel_value = ch->regs[DBDMA_INTR_SEL] & 0x0f;
-
-    cond = (status & sel_mask) == (sel_value & sel_mask);
+    cond = dbdma_condition(ch, DBDMA_INTR_SEL);
 
     switch(intr) {
     case INTR_IFSET:  /* intr if condition bit is 1 */
@@ -175,8 +181,6 @@ static int conditional_wait(DBDMA_channel *ch)
 {
     dbdma_cmd *current = &ch->current;
     uint16_t wait;
-    uint16_t sel_mask, sel_value;
-    uint32_t status;
     int cond;
     int res = 0;
 
@@ -189,12 +193,7 @@ static int conditional_wait(DBDMA_channel *ch)
         return 1;
     }
 
-    status = ch->regs[DBDMA_STATUS] & DEVSTAT;
-
-    sel_mask = (ch->regs[DBDMA_WAIT_SEL] >> 16) & 0x0f;
-    sel_value = ch->regs[DBDMA_WAIT_SEL] & 0x0f;
-
-    cond = (status & sel_mask) == (sel_value & sel_mask);
+    cond = dbdma_condition(ch, DBDMA_WAIT_SEL);
 
     switch(wait) {
     case WAIT_IFSET:  /* wait if condition bit is 1 */
@@ -237,8 +236,6 @@ static void conditional_branch(DBDMA_channel *ch)
 {
     dbdma_cmd *current = &ch->current;
     uint16_t br;
-    uint16_t sel_mask, sel_value;
-    uint32_t status;
     int cond;
 
     /* check if we must branch */
@@ -255,12 +252,7 @@ static void conditional_branch(DBDMA_channel *ch)
         return;
     }
 
-    status = ch->regs[DBDMA_STATUS] & DEVSTAT;
-
-    sel_mask = (ch->regs[DBDMA_BRANCH_SEL] >> 16) & 0x0f;
-    sel_value = ch->regs[DBDMA_BRANCH_SEL] & 0x0f;
-
-    cond = (status & sel_mask) == (sel_value & sel_mask);
+    cond = dbdma_condition(ch, DBDMA_BRANCH_SEL);
 
     switch(br) {
     case BR_IFSET:  /* branch if condition bit is 1 */
@@ -598,6 +590,19 @@ void DBDMA_register_channel(void *dbdma, int nchan, qemu_irq irq,
     ch->io.dma_end = dbdma_end;
 }
 
+void DBDMA_set_devstat(DBDMAState *dbdma, int nchan, uint8_t devstat)
+{
+    DBDMA_channel *ch = &dbdma->channels[nchan];
+
+    ch->has_devstat = true;
+    ch->regs[DBDMA_STATUS] = (ch->regs[DBDMA_STATUS] & ~0xf0) |
+                             (devstat & 0xf0);
+    /* It may be what the program waits for */
+    if ((ch->regs[DBDMA_STATUS] & (RUN | ACTIVE)) == (RUN | ACTIVE)) {
+        DBDMA_kick(dbdma);
+    }
+}
+
 void DBDMA_set_address_space(DBDMAState *dbdma, AddressSpace *as)
 {
     for (int i = 0; i < DBDMA_CHANNELS; i++) {
@@ -607,7 +612,7 @@ void DBDMA_set_address_space(DBDMAState *dbdma, AddressSpace *as)
 
 static void dbdma_control_write(DBDMA_channel *ch)
 {
-    uint16_t mask, value;
+    uint16_t mask, value, devstat;
     uint32_t status;
     bool do_flush = false;
 
@@ -632,7 +637,8 @@ static void dbdma_control_write(DBDMA_channel *ch)
      * the device); they are tested by the interrupt, branch and wait
      * conditions of the channel program.
      */
-    status = (status & ~(mask & DEVSTAT)) | (value & mask & DEVSTAT);
+    devstat = mask & (ch->has_devstat ? 0x0f : DEVSTAT);
+    status = (status & ~devstat) | (value & devstat);
 
     /* Setting RUN will tentatively activate the channel
      */

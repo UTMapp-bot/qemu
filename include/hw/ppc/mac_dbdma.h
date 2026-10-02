@@ -156,6 +156,7 @@ typedef struct DBDMA_channel {
     DBDMA_rw rw;
     DBDMA_flush flush;
     dbdma_cmd current;
+    bool has_devstat;
 } DBDMA_channel;
 
 struct DBDMAState {
@@ -175,6 +176,8 @@ void DBDMA_register_channel(void *dbdma, int nchan, qemu_irq irq,
                             DBDMA_rw rw, DBDMA_flush flush,
                             void *opaque);
 void DBDMA_kick(DBDMAState *dbdma);
+/* Set the lines of the device, which are bits s4 to s7 of the status */
+void DBDMA_set_devstat(DBDMAState *dbdma, int nchan, uint8_t devstat);
 /* For a controller behind an IOMMU; the default is the system's memory */
 void DBDMA_set_address_space(DBDMAState *dbdma, AddressSpace *as);
 
