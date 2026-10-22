@@ -228,6 +228,7 @@ struct SunGEMState {
     /* Cache some useful things */
     uint32_t rx_mask;
     uint32_t tx_mask;
+    bool rx_kicked;     /* the driver has posted buffers since the reset */
 
     /* Current tx packet */
     uint8_t tx_data[MAX_PACKET_SIZE];
@@ -440,9 +441,13 @@ static void sungem_tx_kick(SunGEMState *s)
     sungem_update_status(s, GREG_STAT_TXALL, true);
 }
 
+/*
+ * The chip stops one short of kick. So the two are equal if the driver has
+ * posted the whole ring, or before the first kick, when nothing is posted.
+ */
 static bool sungem_rx_full(SunGEMState *s, uint32_t kick, uint32_t done)
 {
-    return kick == ((done + 1) & s->rx_mask);
+    return !s->rx_kicked || (kick & s->rx_mask) == ((done + 1) & s->rx_mask);
 }
 
 static bool sungem_can_receive(NetClientState *nc)
@@ -706,6 +711,7 @@ static void sungem_reset_rx(SunGEMState *s)
     s->rxdmaregs[RXDMA_FSZ >> 2] = 0x140;
     s->rxdmaregs[RXDMA_DONE >> 2] = 0;
     s->rxdmaregs[RXDMA_KICK >> 2] = 0;
+    s->rx_kicked = false;
     s->rxdmaregs[RXDMA_CFG >> 2] = 0x1000010;
     s->rxdmaregs[RXDMA_PTHRESH >> 2] = 0xf8;
     s->rxdmaregs[RXDMA_BLANK >> 2] = 0;
@@ -1035,6 +1041,10 @@ static void sungem_mmio_rxdma_write(void *opaque, hwaddr addr, uint64_t val,
     switch (addr) {
     case RXDMA_KICK:
         trace_sungem_rx_kick(val);
+        s->rx_kicked = true;
+        if (sungem_can_receive(qemu_get_queue(s->nic))) {
+            qemu_flush_queued_packets(qemu_get_queue(s->nic));
+        }
         break;
     case RXDMA_CFG:
         sungem_update_masks(s);
@@ -1431,10 +1441,37 @@ static const Property sungem_properties[] = {
     DEFINE_PROP_UINT32("phy_addr", SunGEMState, phy_addr, 0),
 };
 
+static bool sungem_rx_kicked_needed(void *opaque)
+{
+    SunGEMState *s = opaque;
+
+    return !s->rx_kicked;
+}
+
+static const VMStateDescription vmstate_sungem_rx_kicked = {
+    .name = "sungem/rx_kicked",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .needed = sungem_rx_kicked_needed,
+    .fields = (const VMStateField[]) {
+        VMSTATE_BOOL(rx_kicked, SunGEMState),
+        VMSTATE_END_OF_LIST()
+    }
+};
+
+static int sungem_pre_load(void *opaque)
+{
+    SunGEMState *s = opaque;
+
+    s->rx_kicked = true;
+    return 0;
+}
+
 static const VMStateDescription vmstate_sungem = {
     .name = "sungem",
     .version_id = 0,
     .minimum_version_id = 0,
+    .pre_load = sungem_pre_load,
     .fields = (const VMStateField[]) {
         VMSTATE_PCI_DEVICE(pdev, SunGEMState),
         VMSTATE_MACADDR(conf.macaddr, SunGEMState),
@@ -1453,6 +1490,10 @@ static const VMStateDescription vmstate_sungem = {
         VMSTATE_UINT32(tx_size, SunGEMState),
         VMSTATE_UINT64(tx_first_ctl, SunGEMState),
         VMSTATE_END_OF_LIST()
+    },
+    .subsections = (const VMStateDescription * const []) {
+        &vmstate_sungem_rx_kicked,
+        NULL
     }
 };
 
