@@ -254,9 +254,27 @@ static uint32_t get_queue(void *opaque)
     return val;
 }
 
+/* The channel's transmit interrupt pending bit; RR3 lives in channel A */
+static bool escc_txip(ESCCChannelState *s)
+{
+    if (s->chn == escc_chn_a) {
+        return s->rregs[R_INTR] & INTR_TXINTA;
+    }
+    return s->otherchn->rregs[R_INTR] & INTR_TXINTB;
+}
+
+static void escc_clear_pending(ESCCChannelState *s, uint8_t a, uint8_t b)
+{
+    if (s->chn == escc_chn_a) {
+        s->rregs[R_INTR] &= ~a;
+    } else {
+        s->otherchn->rregs[R_INTR] &= ~b;
+    }
+}
+
 static int escc_update_irq_chn(ESCCChannelState *s)
 {
-    if ((((s->wregs[W_INTR] & INTR_TXINT) && (s->txint == 1)) ||
+    if ((((s->wregs[W_INTR] & INTR_TXINT) && escc_txip(s)) ||
         /* tx ints enabled, pending */
         ((((s->wregs[W_INTR] & INTR_RXMODEMSK) == INTR_RXINT1ST) ||
         ((s->wregs[W_INTR] & INTR_RXMODEMSK) == INTR_RXINTALL)) &&
@@ -278,7 +296,9 @@ static void escc_update_irq(ESCCChannelState *s)
     irq |= escc_update_irq_chn(s->otherchn);
 
     trace_escc_update_irq(irq);
+    /* Both lines carry the state of both channels; update them together */
     qemu_set_irq(s->irq, irq);
+    qemu_set_irq(s->otherchn->irq, irq);
 }
 
 static void escc_reset_chn(ESCCChannelState *s)
@@ -319,7 +339,9 @@ static void escc_soft_reset_chn(ESCCChannelState *s)
     }
     s->rregs[R_SPEC] &= SPEC_ALLSENT;
     s->rregs[R_SPEC] |= SPEC_BITS8;
-    s->rregs[R_INTR] = 0;
+    /* The other channel keeps its interrupts */
+    escc_clear_pending(s, INTR_EXTINTA | INTR_TXINTA | INTR_RXINTA,
+                       INTR_EXTINTB | INTR_TXINTB | INTR_RXINTB);
     s->rregs[R_MISC] &= MISC_2CLKMISS;
 }
 
@@ -652,6 +674,7 @@ static void escc_mem_write(void *opaque, hwaddr addr,
          * the Tx buffer becomes empty below.
          */
         s->txint = 0;
+        escc_clear_pending(s, INTR_TXINTA, INTR_TXINTB);
         escc_update_irq(s);
         s->tx = val;
         if (s->wregs[W_TXCTRL2] & TXCTRL2_TXEN) { /* tx enabled */
