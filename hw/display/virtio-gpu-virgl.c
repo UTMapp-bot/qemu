@@ -1391,22 +1391,50 @@ void virtio_gpu_virgl_process_cmd(VirtIOGPU *g,
     virgl_renderer_create_fence(cmd->cmd_hdr.fence_id, cmd->cmd_hdr.type);
 }
 
+static bool virgl_fence_is_ring(struct virtio_gpu_ctrl_command *cmd)
+{
+#if VIRGL_VERSION_MAJOR >= 1
+    return cmd->cmd_hdr.flags & VIRTIO_GPU_FLAG_INFO_RING_IDX;
+#else
+    return false;
+#endif
+}
+
 static void virgl_write_fence(void *opaque, uint32_t fence)
 {
     VirtIOGPU *g = opaque;
-    struct virtio_gpu_ctrl_command *cmd, *tmp;
+    struct virtio_gpu_ctrl_command *cmd, *tmp, *last = NULL;
+
+    /*
+     * virglrenderer retires the context-0 fences in the order they were
+     * created and reports the last of a run it retired together, so every
+     * fenced command queued before the one carrying `fence` is complete,
+     * whatever its id: a guest may number its commands in another order
+     * than the one it submits them in.  Completing by id instead leaves an
+     * earlier command with a higher id waiting for an unrelated later fence
+     * (forever, when the guest waits for it before submitting more), and
+     * completes a later command with a lower id before it has run.
+     *
+     * Commands sharing the id were merged into the one report, so the last
+     * of them is where the run ends.  A fence no queued command carries
+     * was retired with a later one already (its command went with that
+     * fence), and completes nothing.  virglrenderer narrows the ids to 32
+     * bits, so only their low halves are compared.
+     */
+    QTAILQ_FOREACH(cmd, &g->fenceq, next) {
+        if (!virgl_fence_is_ring(cmd) &&
+            (uint32_t)cmd->cmd_hdr.fence_id == fence) {
+            last = cmd;
+        }
+    }
+    if (!last) {
+        return;
+    }
 
     QTAILQ_FOREACH_SAFE(cmd, &g->fenceq, next, tmp) {
-        /*
-         * the guest can end up emitting fences out of order
-         * so we should check all fenced cmds not just the first one.
-         */
-#if VIRGL_VERSION_MAJOR >= 1
-        if (cmd->cmd_hdr.flags & VIRTIO_GPU_FLAG_INFO_RING_IDX) {
-            continue;
-        }
-#endif
-        if (cmd->cmd_hdr.fence_id > fence) {
+        bool done = cmd == last;
+
+        if (virgl_fence_is_ring(cmd)) {
             continue;
         }
         trace_virtio_gpu_fence_resp(cmd->cmd_hdr.fence_id);
@@ -1416,6 +1444,9 @@ static void virgl_write_fence(void *opaque, uint32_t fence)
         g->inflight--;
         if (virtio_gpu_stats_enabled(g->parent_obj.conf)) {
             trace_virtio_gpu_dec_inflight_fences(g->inflight);
+        }
+        if (done) {
+            break;
         }
     }
 }
@@ -1460,7 +1491,7 @@ void virtio_gpu_virgl_reset_async_fences(VirtIOGPU *g)
 #if VIRGL_CHECK_VERSION(1, 1, 2)
 static void virtio_gpu_virgl_async_fence_bh(void *opaque)
 {
-    QSLIST_HEAD(, virtio_gpu_virgl_context_fence) async_fenceq;
+    QSLIST_HEAD(, virtio_gpu_virgl_context_fence) async_fenceq, oldest_first;
     struct virtio_gpu_virgl_context_fence *f;
     VirtIOGPU *g = opaque;
     VirtIOGPUGL *gl = VIRTIO_GPU_GL(g);
@@ -1471,10 +1502,21 @@ static void virtio_gpu_virgl_async_fence_bh(void *opaque)
 
     QSLIST_MOVE_ATOMIC(&async_fenceq, &gl->async_fenceq);
 
+    /*
+     * The fences were pushed at the head, so the list runs newest first;
+     * turn it around and complete them in the order they were reported.
+     */
+    QSLIST_INIT(&oldest_first);
     while (!QSLIST_EMPTY(&async_fenceq)) {
         f = QSLIST_FIRST(&async_fenceq);
-
         QSLIST_REMOVE_HEAD(&async_fenceq, next);
+        QSLIST_INSERT_HEAD(&oldest_first, f, next);
+    }
+
+    while (!QSLIST_EMPTY(&oldest_first)) {
+        f = QSLIST_FIRST(&oldest_first);
+
+        QSLIST_REMOVE_HEAD(&oldest_first, next);
 
         /*
          * Delegate to the same completion logic the synchronous callbacks
