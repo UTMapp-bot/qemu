@@ -1221,6 +1221,28 @@ handle_cpreg_only_in_incoming_stream(ARMCPU *cpu, uint64_t kvmidx, uint64_t valu
     return true;
 }
 
+/*
+ * QEMU before 10.2 did not sort the list of HVF, and then the registers that
+ * the source and we have do not line up. It is a short list.
+ */
+static void sort_cpreg_vmstate(ARMCPU *cpu)
+{
+    uint64_t *indexes = cpu->cpreg_vmstate_indexes;
+    uint64_t *values = cpu->cpreg_vmstate_values;
+
+    for (int i = 1; i < cpu->cpreg_vmstate_array_len; i++) {
+        uint64_t index = indexes[i], value = values[i];
+        int j;
+
+        for (j = i; j > 0 && indexes[j - 1] > index; j--) {
+            indexes[j] = indexes[j - 1];
+            values[j] = values[j - 1];
+        }
+        indexes[j] = index;
+        values[j] = value;
+    }
+}
+
 static int cpu_post_load(void *opaque, int version_id)
 {
     ARMCPU *cpu = opaque;
@@ -1272,6 +1294,10 @@ static int cpu_post_load(void *opaque, int version_id)
      * incoming migration index list so we can match the values array
      * entries with the right slots in our own values array.
      */
+
+    if (hvf_enabled()) {
+        sort_cpreg_vmstate(cpu);
+    }
 
     for (i = 0, v = 0; i < cpu->cpreg_array_len
              && v < cpu->cpreg_vmstate_array_len;) {
