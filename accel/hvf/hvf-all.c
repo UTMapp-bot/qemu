@@ -279,6 +279,16 @@ static void hvf_set_phys_mem(MemoryRegionSection *section, bool add)
     assert_hvf_ok(ret);
 }
 
+/*
+ * Whether the section is memory for the guest. A ROM device is not while it is
+ * out of ROMD mode, like a flash that processes a command.
+ */
+static bool hvf_section_has_memory(MemoryRegionSection *section)
+{
+    return memory_region_is_ram(section->mr) ||
+           memory_region_is_romd(section->mr);
+}
+
 /* Whether the guest may write to the section without exiting to QEMU */
 static bool hvf_section_is_writable(MemoryRegionSection *section)
 {
@@ -289,7 +299,8 @@ static void hvf_log_start(MemoryListener *listener,
                           MemoryRegionSection *section, int old, int new)
 {
     assert(new != 0);
-    if (old == 0 && hvf_section_is_aligned(section)) {
+    if (old == 0 && hvf_section_has_memory(section) &&
+        hvf_section_is_aligned(section)) {
         hvf_protect_clean_range(section->offset_within_address_space,
                                 int128_get64(section->size));
     }
@@ -318,7 +329,7 @@ static void hvf_log_clear(MemoryListener *listener,
     hwaddr start = section->offset_within_address_space;
     hwaddr end = start + int128_get64(section->size);
 
-    if (hvf_is_unmapped_ram(start)) {
+    if (!hvf_section_has_memory(section) || hvf_is_unmapped_ram(start)) {
         return;
     }
 
