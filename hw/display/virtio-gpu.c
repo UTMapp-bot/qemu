@@ -1888,8 +1888,17 @@ static void virtio_gpu_reset_bh(void *opaque)
         }
     }
 
+    /*
+     * A scanout whose resource is not destroyed yet (a blob still being
+     * unmapped) needs disabling here, on the thread that owns the display's
+     * GL context: virtio_gpu_reset() may be running on a vCPU.
+     */
     for (i = 0; i < g->parent_obj.conf.max_outputs; i++) {
-        qemu_console_set_surface(g->parent_obj.scanout[i].con, NULL);
+        if (g->parent_obj.scanout[i].resource_id) {
+            virtio_gpu_disable_scanout(g, i);
+        } else {
+            qemu_console_set_surface(g->parent_obj.scanout[i].con, NULL);
+        }
     }
 
     g->reset_finished = true;
