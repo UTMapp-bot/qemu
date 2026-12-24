@@ -132,6 +132,32 @@ static void ppc_core99_reset(void *opaque)
     cpu->env.nip = PROM_BASE + 0x100;
 }
 
+/*
+ * Mac OS X only keeps a USB controller through sleep if it is a built-in one,
+ * which it tells by the clock ID. Without that the keyboard and the mouse are
+ * gone and nothing can wake up the guest. OpenBIOS does not know the property,
+ * so add the ID of the first controller of a PowerMac G4 with a script.
+ */
+static void ppc_core99_add_nvramrc(void)
+{
+    int i;
+
+    for (i = 0; i < nb_prom_envs; i++) {
+        if (g_str_has_prefix(prom_envs[i], "nvramrc=") ||
+            g_str_has_prefix(prom_envs[i], "use-nvramrc?=")) {
+            return;
+        }
+    }
+    if (nb_prom_envs + 2 > MAX_PROM_ENVS) {
+        return;
+    }
+    prom_envs[nb_prom_envs++] = "use-nvramrc?=true";
+    prom_envs[nb_prom_envs++] =
+        "nvramrc=\" /pci@f2000000/usb\" 2dup find-package if "
+        "drop find-device \" usb0u048\" encode-string "
+        "\" AAPL,clock-id\" property device-end else 2drop then";
+}
+
 /* PowerPC Mac99 hardware initialisation */
 static void ppc_core99_init(MachineState *machine)
 {
@@ -460,6 +486,9 @@ static void ppc_core99_init(MachineState *machine)
         /* We can't combine read-write and read-only in a single page, so
            move the NVRAM out of ROM again for KVM */
         nvram_addr = 0xFFE00000;
+    }
+    if (machine_arch == ARCH_MAC99 && machine->usb) {
+        ppc_core99_add_nvramrc();
     }
     dev = qdev_new(TYPE_MACIO_NVRAM);
     if (core99_machine->core99_nvram) {
