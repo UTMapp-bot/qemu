@@ -6733,6 +6733,8 @@ void register_cp_regs_for_features(ARMCPU *cpu)
          * in v6_idregs[].
          */
         int i;
+        uint64_t isar0_kvmidx =
+            cpreg_to_kvm_id(ENCODE_AA64_CP_REG(3, 0, 0, 6, 0));
         ARMCPRegInfo v8_idregs[] = {
             /*
              * ID_AA64PFR0_EL1 is not a plain ARM_CP_CONST in system
@@ -7135,6 +7137,12 @@ void register_cp_regs_for_features(ARMCPU *cpu)
             define_arm_cp_regs(cpu, el1_reset_regs);
         }
         define_arm_cp_regs(cpu, v8_idregs);
+        /*
+         * QEMU before 11.1 sent ID_AA64ISAR0_EL1, which was a constant then.
+         * We make up its value when it is read, so there is nothing to load.
+         */
+        arm_register_cpreg_mig_tolerance(cpu, isar0_kvmidx,
+                                         0, 0, ToleranceNotOnBothEnds);
         define_arm_cp_regs(cpu, v8_cp_reginfo);
         if (cpu_isar_feature(aa64_aa32_el1, cpu)) {
             define_arm_cp_regs(cpu, v8_aa32_el1_reginfo);

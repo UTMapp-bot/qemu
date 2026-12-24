@@ -1280,9 +1280,9 @@ static int cpu_post_load(void *opaque, int version_id)
             continue;
         }
         if (cpu->cpreg_vmstate_indexes[v] < cpu->cpreg_indexes[i]) {
-            fail = handle_cpreg_only_in_incoming_stream(cpu,
-                                                        cpu->cpreg_vmstate_indexes[v],
-                                                        cpu->cpreg_vmstate_values[v]);
+            fail |= handle_cpreg_only_in_incoming_stream(cpu,
+                                                         cpu->cpreg_vmstate_indexes[v],
+                                                         cpu->cpreg_vmstate_values[v]);
             v++;
             continue;
         }
@@ -1329,9 +1329,9 @@ static int cpu_post_load(void *opaque, int version_id)
      * still regs in the input stream, continue parsing the vmstate array
      */
     for ( ; v < cpu->cpreg_vmstate_array_len; v++) {
-        fail = handle_cpreg_only_in_incoming_stream(cpu,
-                                                    cpu->cpreg_vmstate_indexes[v],
-                                                    cpu->cpreg_vmstate_values[v]);
+        fail |= handle_cpreg_only_in_incoming_stream(cpu,
+                                                     cpu->cpreg_vmstate_indexes[v],
+                                                     cpu->cpreg_vmstate_values[v]);
     }
     if (fail) {
         return -1;
