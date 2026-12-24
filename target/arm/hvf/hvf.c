@@ -290,6 +290,12 @@ static bool sysreg_is_pmu(uint32_t reg)
 
 #define SYSREG_MDSCR_EL1      SYSREG(2, 0, 0, 2, 2)
 #define SYSREG_MDCCSR_EL0     SYSREG(2, 3, 0, 1, 0)
+#define SYSREG_OSDTRRX_EL1    SYSREG(2, 0, 0, 0, 2)
+#define SYSREG_OSDTRTX_EL1    SYSREG(2, 0, 0, 3, 2)
+#define SYSREG_DBGDTR_EL0     SYSREG(2, 3, 0, 4, 0)
+#define SYSREG_DBGDTRTX_EL0   SYSREG(2, 3, 0, 5, 0) /* DBGDTRRX_EL0 to read */
+#define SYSREG_MDRAR_EL1      SYSREG(2, 0, 1, 0, 0)
+#define SYSREG_DBGPRCR_EL1    SYSREG(2, 0, 1, 4, 4)
 #define SYSREG_DBGBVR0_EL1    SYSREG(2, 0, 0, 0, 4)
 #define SYSREG_DBGBCR0_EL1    SYSREG(2, 0, 0, 0, 5)
 #define SYSREG_DBGWVR0_EL1    SYSREG(2, 0, 0, 0, 6)
@@ -2031,9 +2037,6 @@ static int hvf_sysreg_read(CPUState *cpu, uint32_t reg, uint64_t syndrome,
     case SYSREG_OSLSR_EL1:
         *val = env->cp15.oslsr_el1;
         return 0;
-    case SYSREG_OSDLR_EL1:
-        /* Dummy register */
-        return 0;
     case SYSREG_CNTHCTL_EL2:
         if (__builtin_available(macOS 15.0, *)) {
             assert_hvf_ok(hv_vcpu_get_sys_reg(cpu->accel->fd, HV_SYS_REG_CNTHCTL_EL2, val));
@@ -2043,11 +2046,19 @@ static int hvf_sysreg_read(CPUState *cpu, uint32_t reg, uint64_t syndrome,
         assert_hvf_ok(hv_vcpu_get_sys_reg(cpu->accel->fd, HV_SYS_REG_MDCCINT_EL1, val));
         return 0;
     case SYSREG_MDCCSR_EL0:
+    case SYSREG_OSDTRRX_EL1:
+    case SYSREG_OSDTRTX_EL1:
+    case SYSREG_DBGDTR_EL0:
+    case SYSREG_DBGDTRTX_EL0:
+    case SYSREG_MDRAR_EL1:
+    case SYSREG_DBGPRCR_EL1:
+    case SYSREG_OSDLR_EL1:
         /*
          * The Debug Communications Channel is not implemented, so RAZ,
-         * which is what the TCG path in debug_helper.c does.  A guest
-         * cannot probe for DCC support, so injecting an undefined
-         * instruction here turns a legal read into a fatal trap.
+         * which is what the TCG path in debug_helper.c does.  There is no
+         * debug ROM and no external debugger either.  A guest cannot probe
+         * for any of this, so injecting an undefined instruction here turns
+         * a legal read into a fatal trap.
          */
         *val = 0;
         return 0;
@@ -2217,6 +2228,13 @@ static int hvf_sysreg_write(CPUState *cpu, uint32_t reg, uint64_t syndrome,
         return 0;
     case SYSREG_MDCCINT_EL1:
         assert_hvf_ok(hv_vcpu_set_sys_reg(cpu->accel->fd, HV_SYS_REG_MDCCINT_EL1, val));
+        return 0;
+    case SYSREG_OSDTRRX_EL1:
+    case SYSREG_OSDTRTX_EL1:
+    case SYSREG_DBGDTR_EL0:
+    case SYSREG_DBGDTRTX_EL0:
+    case SYSREG_DBGPRCR_EL1:
+        /* As for reads, there is nothing behind them */
         return 0;
     case SYSREG_LORC_EL1:
         /* Dummy register */
