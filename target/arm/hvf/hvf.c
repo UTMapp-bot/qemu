@@ -2195,7 +2195,8 @@ static int hvf_sysreg_write(CPUState *cpu, uint32_t reg, uint64_t syndrome,
 
     switch (reg) {
     case SYSREG_OSLAR_EL1:
-        env->cp15.oslsr_el1 = val & 1;
+        /* OSLK is bit 1 of OSLSR_EL1, the others tell what is implemented */
+        env->cp15.oslsr_el1 = deposit32(env->cp15.oslsr_el1, 1, 1, val);
         return 0;
     case SYSREG_CNTP_CTL_EL0:
     case SYSREG_CNTP_CVAL_EL0:
