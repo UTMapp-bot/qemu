@@ -27,5 +27,43 @@ if host_os == 'linux'
   tcg_ss.add(files('perf.c'))
 endif
 
+if get_option('tcg_threaded_interpreter')
+  # Tell our compiler how to generate our TCTI gadgets.
+  gadget_generator = '@0@/tcti-gadget-gen.py'.format(tcg_arch)
+  tcti_sources = ['tcti_gadgets.h']
+  foreach collection : [
+      'misc',
+      'setcond',
+      'brcond',
+      'compare',
+      'mov',
+      'load_unsigned',
+      'load_signed',
+      'store',
+      'arithmetic',
+      'logical',
+      'bitwise',
+      'extension',
+      'byteswap',
+      'qemu_ld_a32',
+      'qemu_st_a32',
+      'qemu_ld_a64',
+      'qemu_st_a64',
+      'simd_base',
+      'simd_arithmetic',
+      'simd_logical',
+      'simd_immediate',
+  ]
+    tcti_sources += ['tcti_@0@_gadgets.c'.format(collection),
+                     'tcti_@0@_gadgets.h'.format(collection)]
+  endforeach
+  tcg_ss.add(custom_target('tcti-gadgets',
+                           output: tcti_sources,
+                           input: gadget_generator,
+                           command: [python, '@INPUT@',
+                                     get_option('plugins') ? '--plugins' : []],
+                           build_by_default: false))
+endif
+
 user_ss.add_all(tcg_ss)
 system_ss.add_all(tcg_ss)

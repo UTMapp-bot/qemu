@@ -33,31 +33,22 @@
 #define TCG_TARGET_STACK_ALIGN          16
 #define TCG_TARGET_CALL_ARG_I32         TCG_CALL_ARG_NORMAL
 #define TCG_TARGET_CALL_ARG_I64         TCG_CALL_ARG_NORMAL
+/* AAPCS64 wants an even register for these, but the Darwin ABI does not. */
+#ifdef CONFIG_DARWIN
 #define TCG_TARGET_CALL_ARG_I128        TCG_CALL_ARG_NORMAL
+#else
+#define TCG_TARGET_CALL_ARG_I128        TCG_CALL_ARG_EVEN
+#endif
 #define TCG_TARGET_CALL_RET_I128        TCG_CALL_RET_NORMAL
 
-#include "tcg/tcg-ldst.h"
-
-// Grab our gadget headers.
-#include "tcti_gadgets.h"
-
-/* Marker for missing code. */
-#define TODO() \
-    do { \
-        fprintf(stderr, "TODO %s:%u: %s()\n", \
-                __FILE__, __LINE__, __func__); \
-        g_assert_not_reached(); \
-    } while (0)
-
-
-/* Enable TCTI assertions only when debugging TCG (and without NDEBUG defined).
- * Without assertions, the interpreter runs much faster. */
-#if defined(CONFIG_DEBUG_TCG)
-# define tcti_assert(cond) assert(cond)
-#else
-# define tcti_assert(cond) ((void)0)
+#ifdef CONFIG_USER_ONLY
+#error TCTI currently only supports use of the soft MMU.
 #endif
 
+#include "disas/dis-asm.h"
+
+// Grab our gadget headers.
+#include "tcg/tcti_gadgets.h"
 
 /********************************
  *  TCG Constraints Definitions *
@@ -67,112 +58,6 @@ static TCGConstraintSetIndex
 tcg_target_op_def(TCGOpcode op, TCGType type, unsigned flags)
 {
     switch (op) {
-
-    case INDEX_op_ld8u_i32:
-    case INDEX_op_ld8s_i32:
-    case INDEX_op_ld16u_i32:
-    case INDEX_op_ld16s_i32:
-    case INDEX_op_ld_i32:
-    case INDEX_op_ld8u_i64:
-    case INDEX_op_ld8s_i64:
-    case INDEX_op_ld16u_i64:
-    case INDEX_op_ld16s_i64:
-    case INDEX_op_ld32u_i64:
-    case INDEX_op_ld32s_i64:
-    case INDEX_op_ld_i64:
-    case INDEX_op_not_i32:
-    case INDEX_op_not_i64:
-    case INDEX_op_neg_i32:
-    case INDEX_op_neg_i64:
-    case INDEX_op_ext8s_i32:
-    case INDEX_op_ext8s_i64:
-    case INDEX_op_ext16s_i32:
-    case INDEX_op_ext16s_i64:
-    case INDEX_op_ext8u_i32:
-    case INDEX_op_ext8u_i64:
-    case INDEX_op_ext16u_i32:
-    case INDEX_op_ext16u_i64:
-    case INDEX_op_ext32s_i64:
-    case INDEX_op_ext32u_i64:
-    case INDEX_op_ext_i32_i64:
-    case INDEX_op_extu_i32_i64:
-    case INDEX_op_bswap16_i32:
-    case INDEX_op_bswap16_i64:
-    case INDEX_op_bswap32_i32:
-    case INDEX_op_bswap32_i64:
-    case INDEX_op_bswap64_i64:
-    case INDEX_op_extrl_i64_i32:
-    case INDEX_op_extrh_i64_i32:
-        return C_O1_I1(r, r);
-
-    case INDEX_op_st8_i32:
-    case INDEX_op_st16_i32:
-    case INDEX_op_st_i32:
-    case INDEX_op_st8_i64:
-    case INDEX_op_st16_i64:
-    case INDEX_op_st32_i64:
-    case INDEX_op_st_i64:
-        return C_O0_I2(r, r);
-
-    case INDEX_op_div_i32:
-    case INDEX_op_div_i64:
-    case INDEX_op_divu_i32:
-    case INDEX_op_divu_i64:
-    case INDEX_op_rem_i32:
-    case INDEX_op_rem_i64:
-    case INDEX_op_remu_i32:
-    case INDEX_op_remu_i64:
-    case INDEX_op_add_i32:
-    case INDEX_op_add_i64:
-    case INDEX_op_sub_i32:
-    case INDEX_op_sub_i64:
-    case INDEX_op_mul_i32:
-    case INDEX_op_mul_i64:
-    case INDEX_op_and_i32:
-    case INDEX_op_and_i64:
-    case INDEX_op_andc_i32:
-    case INDEX_op_andc_i64:
-    case INDEX_op_eqv_i32:
-    case INDEX_op_eqv_i64:
-    case INDEX_op_nand_i32:
-    case INDEX_op_nand_i64:
-    case INDEX_op_nor_i32:
-    case INDEX_op_nor_i64:
-    case INDEX_op_or_i32:
-    case INDEX_op_or_i64:
-    case INDEX_op_orc_i32:
-    case INDEX_op_orc_i64:
-    case INDEX_op_xor_i32:
-    case INDEX_op_xor_i64:
-    case INDEX_op_shl_i32:
-    case INDEX_op_shl_i64:
-    case INDEX_op_shr_i32:
-    case INDEX_op_shr_i64:
-    case INDEX_op_sar_i32:
-    case INDEX_op_sar_i64:
-    case INDEX_op_rotl_i32:
-    case INDEX_op_rotl_i64:
-    case INDEX_op_rotr_i32:
-    case INDEX_op_rotr_i64:
-    case INDEX_op_setcond_i32:
-    case INDEX_op_setcond_i64:
-    case INDEX_op_clz_i32:
-    case INDEX_op_clz_i64:
-    case INDEX_op_ctz_i32:
-    case INDEX_op_ctz_i64:
-        return C_O1_I2(r, r, r);
-
-    case INDEX_op_brcond_i32:
-    case INDEX_op_brcond_i64:
-        return C_O0_I2(r, r);
-
-    case INDEX_op_qemu_ld_i32:
-    case INDEX_op_qemu_ld_i64:
-        return C_O1_I2(r, r, r);
-    case INDEX_op_qemu_st_i32:
-    case INDEX_op_qemu_st_i64:
-        return C_O0_I3(r, r, r);
-
     //
     // Vector ops.
     //
@@ -260,6 +145,8 @@ static const int tcg_target_call_iarg_regs[] = {
     TCG_REG_R3,
     TCG_REG_R4,
     TCG_REG_R5,
+    TCG_REG_R6,
+    TCG_REG_R7,
 };
 
 static TCGReg tcg_target_call_oarg_reg(TCGCallReturnKind kind, int slot)
@@ -294,86 +181,6 @@ static const char *const tcg_target_reg_names[TCG_TARGET_GP_REGS] = {
  *  TCG Emitter Helpers  *
  *************************/
 
-/* Bitfield n...m (in 32 bit value). */
-#define BITS(n, m) (((0xffffffffU << (31 - n)) >> (31 - n + m)) << m)
-
-/**
- * Macro that defines a look-up tree for named QEMU_LD gadgets.
- */
-#define LD_MEMOP_LOOKUP(variable, arg, suffix) \
-    switch (get_memop(arg) & MO_SSIZE) { \
-        case MO_UB:   variable = gadget_qemu_ld_ub_   ## suffix; break; \
-        case MO_SB:   variable = gadget_qemu_ld_sb_   ## suffix; break; \
-        case MO_UW: variable = gadget_qemu_ld_leuw_ ## suffix; break; \
-        case MO_SW: variable = gadget_qemu_ld_lesw_ ## suffix; break; \
-        case MO_UL: variable = gadget_qemu_ld_leul_ ## suffix; break; \
-        case MO_SL: variable = gadget_qemu_ld_lesl_ ## suffix; break; \
-        case MO_UQ:  variable = gadget_qemu_ld_leq_  ## suffix; break; \
-        default: \
-            g_assert_not_reached(); \
-    }
-#define LD_MEMOP_HANDLER(variable, arg, suffix, a_bits, s_bits) \
-        if (a_bits >= s_bits) { \
-            LD_MEMOP_LOOKUP(variable, arg, aligned_ ## suffix ); \
-        } else { \
-            LD_MEMOP_LOOKUP(gadget, arg, unaligned_ ## suffix); \
-        }
-
-
-
-/**
- * Macro that defines a look-up tree for named QEMU_ST gadgets.
- */
-#define ST_MEMOP_LOOKUP(variable, arg, suffix) \
-    switch (get_memop(arg) & MO_SSIZE) { \
-        case MO_UB:   variable = gadget_qemu_st_ub_   ## suffix; break; \
-        case MO_UW: variable = gadget_qemu_st_leuw_ ## suffix; break; \
-        case MO_UL: variable = gadget_qemu_st_leul_ ## suffix; break; \
-        case MO_UQ:  variable = gadget_qemu_st_leq_  ## suffix; break; \
-        default: \
-            g_assert_not_reached(); \
-    }
-#define ST_MEMOP_HANDLER(variable, arg, suffix, a_bits, s_bits) \
-        if (a_bits >= s_bits) { \
-            ST_MEMOP_LOOKUP(variable, arg, aligned_ ## suffix ); \
-        } else { \
-            ST_MEMOP_LOOKUP(gadget, arg, unaligned_ ## suffix); \
-        }
-
-
-#define LOOKUP_SPECIAL_CASE_LDST_GADGET(arg, name, mode) \
-    switch(tlb_mask_table_ofs(s, get_mmuidx(arg))) { \
-        case -32:  \
-            gadget = (a_bits >= s_bits) ?  \
-                gadget_qemu_ ## name ## _aligned_ ## mode ## _off32_i64 : \
-                gadget_qemu_ ## name ## _unaligned_ ## mode ## _off32_i64; \
-            break; \
-        case -48:  \
-            gadget = (a_bits >= s_bits) ?  \
-                gadget_qemu_ ## name ## _aligned_ ## mode ## _off48_i64 : \
-                gadget_qemu_ ## name ## _unaligned_ ## mode ## _off48_i64; \
-            break; \
-        case -64: \
-            gadget = (a_bits >= s_bits) ? \
-                gadget_qemu_ ## name ## _aligned_ ## mode ## _off64_i64 : \
-                gadget_qemu_ ## name ## _unaligned_ ## mode ## _off64_i64; \
-            break; \
-        case -96: \
-            gadget = (a_bits >= s_bits) ? \
-                gadget_qemu_ ## name ## _aligned_ ## mode ## _off96_i64 : \
-                gadget_qemu_ ## name ## _unaligned_ ## mode ## _off96_i64; \
-            break; \
-        case -128: \
-            gadget = (a_bits >= s_bits) ? \
-                gadget_qemu_ ## name ## _aligned_ ## mode ## _off128_i64 : \
-                gadget_qemu_ ## name ## _unaligned_ ## mode ## _off128_i64; \
-            break;\
-        default: \
-            gadget = gadget_qemu_ ## name ## _slowpath_ ## mode ## _off0_i64; \
-            break; \
-        }
-
-
 static bool patch_reloc(tcg_insn_unit *code_ptr, int type,
                         intptr_t value, intptr_t addend)
 {
@@ -381,33 +188,14 @@ static bool patch_reloc(tcg_insn_unit *code_ptr, int type,
     tcg_debug_assert(type == sizeof(tcg_target_long));
     tcg_debug_assert(addend == 0);
     tcg_debug_assert(value != 0);
-    if (TCG_TARGET_REG_BITS == 32) {
-        tcg_patch32(code_ptr, value);
-    } else {
-        tcg_patch64(code_ptr, value);
-    }
+    tcg_patch64(code_ptr, value);
     return true;
 }
-
-#if defined(CONFIG_DEBUG_TCG_INTERPRETER)
-/* Show current bytecode. Used by tcg interpreter. */
-void tci_disas(uint8_t opc)
-{
-    const TCGOpDef *def = &tcg_op_defs[opc];
-    fprintf(stderr, "TCG %s %u, %u, %u\n",
-            def->name, def->nb_oargs, def->nb_iargs, def->nb_cargs);
-}
-#endif
 
 /* Write value (native size). */
 static void tcg_out_immediate(TCGContext *s, tcg_target_ulong v)
 {
-    if (TCG_TARGET_REG_BITS == 32) {
-        //tcg_out32(s, v);
-        tcg_out64(s, v);
-    } else {
-        tcg_out64(s, v);
-    }
+    tcg_out64(s, v);
 }
 
 void tb_target_set_jmp_target(const TranslationBlock *tb, int n,
@@ -420,37 +208,6 @@ void tb_target_set_jmp_target(const TranslationBlock *tb, int n,
     /* Patch it to be match our target address. */
     qatomic_set((uint64_t *)immediate_addr, addr);
 }
-
-
-/**
- * TCTI Thunk Helpers
- */
-
-#ifdef CONFIG_SOFTMMU
-
-// TODO: relocate these prototypes?
-tcg_target_ulong helper_ldub_mmu_signed(CPUArchState *env, uint64_t addr, MemOpIdx oi, uintptr_t retaddr);
-tcg_target_ulong helper_lduw_mmu_signed(CPUArchState *env, uint64_t addr, MemOpIdx oi, uintptr_t retaddr);
-tcg_target_ulong helper_ldul_mmu_signed(CPUArchState *env, uint64_t addr, MemOpIdx oi, uintptr_t retaddr);
-
-tcg_target_ulong helper_ldub_mmu_signed(CPUArchState *env, uint64_t addr, MemOpIdx oi, uintptr_t retaddr)
-{
-    return (int8_t)helper_ldub_mmu(env, addr, oi, retaddr);
-}
-
-tcg_target_ulong helper_lduw_mmu_signed(CPUArchState *env, uint64_t addr, MemOpIdx oi, uintptr_t retaddr)
-{
-    return (int16_t)helper_lduw_mmu(env, addr, oi, retaddr);
-}
-
-tcg_target_ulong helper_ldul_mmu_signed(CPUArchState *env, uint64_t addr, MemOpIdx oi, uintptr_t retaddr)
-{
-    return (int32_t)helper_ldul_mmu(env, addr, oi, retaddr);
-}
-
-#else
-#error TCTI currently only supports use of the soft MMU.
-#endif
 
 
 /**
@@ -708,19 +465,10 @@ static void tcg_out_movi(TCGContext *s, TCGType type, TCGReg t0, tcg_target_long
 
 static void tcg_out_ext8s(TCGContext *s, TCGType type, TCGReg rd, TCGReg rs)
 {
-    switch (type) {
-    case TCG_TYPE_I32:
-        tcg_debug_assert(TCG_TARGET_HAS_ext8s_i32);
+    if (type == TCG_TYPE_I32) {
         tcg_out_binary_gadget(s, gadget_ext8s_i32, rd, rs);
-        break;
-#if TCG_TARGET_REG_BITS == 64
-    case TCG_TYPE_I64:
-        tcg_debug_assert(TCG_TARGET_HAS_ext8s_i64);
+    } else {
         tcg_out_binary_gadget(s, gadget_ext8s_i64, rd, rs);
-        break;
-#endif
-    default:
-        g_assert_not_reached();
     }
 }
 
@@ -731,19 +479,10 @@ static void tcg_out_ext8u(TCGContext *s, TCGReg rd, TCGReg rs)
 
 static void tcg_out_ext16s(TCGContext *s, TCGType type, TCGReg rd, TCGReg rs)
 {
-    switch (type) {
-    case TCG_TYPE_I32:
-        tcg_debug_assert(TCG_TARGET_HAS_ext16s_i32);
+    if (type == TCG_TYPE_I32) {
         tcg_out_binary_gadget(s, gadget_ext16s_i32, rd, rs);
-        break;
-#if TCG_TARGET_REG_BITS == 64
-    case TCG_TYPE_I64:
-        tcg_debug_assert(TCG_TARGET_HAS_ext16s_i64);
+    } else {
         tcg_out_binary_gadget(s, gadget_ext16s_i64, rd, rs);
-        break;
-#endif
-    default:
-        g_assert_not_reached();
     }
 }
 
@@ -754,15 +493,11 @@ static void tcg_out_ext16u(TCGContext *s, TCGReg rd, TCGReg rs)
 
 static void tcg_out_ext32s(TCGContext *s, TCGReg rd, TCGReg rs)
 {
-    tcg_debug_assert(TCG_TARGET_REG_BITS == 64);
-    tcg_debug_assert(TCG_TARGET_HAS_ext32s_i64);
     tcg_out_binary_gadget(s, gadget_ext32s_i64, rd, rs);
 }
 
 static void tcg_out_ext32u(TCGContext *s, TCGReg rd, TCGReg rs)
 {
-    tcg_debug_assert(TCG_TARGET_REG_BITS == 64);
-    tcg_debug_assert(TCG_TARGET_HAS_ext32u_i64);
     tcg_out_binary_gadget(s, gadget_ext32u_i64, rd, rs);
 }
 
@@ -778,7 +513,6 @@ static void tcg_out_extu_i32_i64(TCGContext *s, TCGReg rd, TCGReg rs)
 
 static void tcg_out_extrl_i64_i32(TCGContext *s, TCGReg rd, TCGReg rs)
 {
-    tcg_debug_assert(TCG_TARGET_REG_BITS == 64);
     tcg_out_binary_gadget(s, gadget_extrl, rd, rs);
 }
 
@@ -800,6 +534,15 @@ static void tcg_out_addi_ptr(TCGContext *s, TCGReg rd, TCGReg rs,
 static void tcg_out_call(TCGContext *s, const tcg_insn_unit *func,
                          const TCGHelperInfo *info)
 {
+    /*
+     * The gadget calls the helper on the host stack, so it would not find
+     * arguments that TCG puts on ours.
+     */
+    for (unsigned i = 0; i < info->nr_in; i++) {
+        tcg_debug_assert(info->in[i].arg_slot <
+                         ARRAY_SIZE(tcg_target_call_iarg_regs));
+    }
+
     tcg_out_gadget(s, gadget_call);
     tcg_out64(s, (uintptr_t)func);
 }
@@ -810,12 +553,74 @@ static void tcg_out_call(TCGContext *s, const tcg_insn_unit *func,
 static void tcg_out_ld(TCGContext *s, TCGType type, TCGReg ret, TCGReg arg1,
                        intptr_t arg2)
 {
+    // The register allocator also moves values between vectors and memory, and it
+    // may keep integers in vector registers.
+    if (ret >= TCG_REG_V0) {
+        TCGReg w_ret = ret - TCG_REG_V16;
+
+        switch (type) {
+        case TCG_TYPE_I32:
+            tcg_out_binary_gadget(s, gadget_ldr_s, w_ret, arg1);
+            break;
+        case TCG_TYPE_I64:
+        case TCG_TYPE_V64:
+            tcg_out_binary_gadget(s, gadget_ldr_d, w_ret, arg1);
+            break;
+        case TCG_TYPE_V128:
+            tcg_out_binary_gadget(s, gadget_ldr_q, w_ret, arg1);
+            break;
+        default:
+            g_assert_not_reached();
+        }
+        tcg_out64(s, arg2);
+        return;
+    }
 
     if (type == TCG_TYPE_I32) {
         tcg_out_ldst_gadget(s, gadget_ld32u, ret, arg1, arg2);
     } else {
         tcg_out_ldst_gadget(s, gadget_ld_i64, ret, arg1, arg2);
     }
+}
+
+/**
+ * Generates ST instructions.
+ */
+static void tcg_out_st(TCGContext *s, TCGType type, TCGReg arg, TCGReg arg1,
+                       intptr_t arg2)
+{
+    if (arg >= TCG_REG_V0) {
+        TCGReg w_arg = arg - TCG_REG_V16;
+
+        switch (type) {
+        case TCG_TYPE_I32:
+            tcg_out_binary_gadget(s, gadget_str_s, w_arg, arg1);
+            break;
+        case TCG_TYPE_I64:
+        case TCG_TYPE_V64:
+            tcg_out_binary_gadget(s, gadget_str_d, w_arg, arg1);
+            break;
+        case TCG_TYPE_V128:
+            tcg_out_binary_gadget(s, gadget_str_q, w_arg, arg1);
+            break;
+        default:
+            g_assert_not_reached();
+        }
+        tcg_out64(s, arg2);
+        return;
+    }
+
+    if (type == TCG_TYPE_I32) {
+        tcg_out_ldst_gadget(s, gadget_st_i32, arg, arg1, arg2);
+    } else {
+        tcg_out_ldst_gadget(s, gadget_st_i64, arg, arg1, arg2);
+    }
+}
+
+static inline bool tcg_out_sti(TCGContext *s, TCGType type, TCGArg val,
+                               TCGReg base, intptr_t ofs)
+{
+    return false;
 }
 
 static void tcg_out_exit_tb(TCGContext *s, uintptr_t arg)
@@ -834,7 +639,7 @@ static void tcg_out_goto_tb(TCGContext *s, int which)
 
     // Place our current instruction into our "relocation table", so it can
     // be patched once we know where the branch will target...
-    s->gen_tb->jmp_insn_offset[which] = tcg_current_code_size(s);
+    set_jmp_insn_offset(s, which);
 
     // ... and emit our relocation.
     tcg_out64(s, which);
@@ -842,615 +647,635 @@ static void tcg_out_goto_tb(TCGContext *s, int which)
     set_jmp_reset_offset(s, which);
 }
 
-/* We expect to use a 7-bit scaled negative offset from ENV.  */
-#define MIN_TLB_MASK_TABLE_OFS  -512
+static void tcg_out_goto_ptr(TCGContext *s, TCGReg a0)
+{
+    tcg_out_unary_gadget(s, gadget_goto_ptr, a0);
+}
+
+/* Simple branch. */
+static void tcg_out_br(TCGContext *s, TCGLabel *l)
+{
+    tcg_out_gadget(s, gadget_br);
+    tcti_out_label(s, l);
+}
+
+/* Memory barriers. */
+static void tcg_out_mb(TCGContext *s, unsigned a0)
+{
+    static void * const sync[] = {
+        [0 ... TCG_MO_ALL]            = gadget_mb_all,
+        [TCG_MO_ST_ST]                = gadget_mb_st,
+        [TCG_MO_LD_LD]                = gadget_mb_ld,
+        [TCG_MO_LD_ST]                = gadget_mb_ld,
+        [TCG_MO_LD_ST | TCG_MO_LD_LD] = gadget_mb_ld,
+    };
+    tcg_out_gadget(s, sync[a0 & TCG_MO_ALL]);
+}
 
 /**
- * Generate every other operation.
+ * Operations with one gadget for each type.
  */
-static void tcg_out_op(TCGContext *s, TCGOpcode opc, TCGType type,
-                       const TCGArg args[TCG_MAX_OP_ARGS],
-                       const int const_args[TCG_MAX_OP_ARGS])
+
+#define TCTI_BINARY_OP(op, gadget) \
+    static void tgen_ ## op(TCGContext *s, TCGType type, \
+                            TCGReg a0, TCGReg a1, TCGReg a2) \
+    { \
+        if (type == TCG_TYPE_I32) { \
+            tcg_out_ternary_gadget(s, gadget_ ## gadget ## _i32, a0, a1, a2); \
+        } else { \
+            tcg_out_ternary_gadget(s, gadget_ ## gadget ## _i64, a0, a1, a2); \
+        } \
+    }
+
+#define TCTI_OUTOP_RRR(kind, op) \
+    static const kind outop_ ## op = { \
+        .base.static_constraint = C_O1_I2(r, r, r), \
+        .out_rrr = tgen_ ## op, \
+    }
+
+#define TCTI_OUTOP_BINARY(op, gadget) \
+    TCTI_BINARY_OP(op, gadget) \
+    TCTI_OUTOP_RRR(TCGOutOpBinary, op)
+
+TCTI_OUTOP_BINARY(add,  add);
+TCTI_OUTOP_BINARY(mul,  mul);
+TCTI_OUTOP_BINARY(divs, div);
+TCTI_OUTOP_BINARY(divu, divu);
+TCTI_OUTOP_BINARY(rems, rem);
+TCTI_OUTOP_BINARY(remu, remu);
+TCTI_OUTOP_BINARY(and,  and);
+TCTI_OUTOP_BINARY(andc, andc);
+TCTI_OUTOP_BINARY(or,   or);
+TCTI_OUTOP_BINARY(orc,  orc);
+TCTI_OUTOP_BINARY(xor,  xor);
+TCTI_OUTOP_BINARY(eqv,  eqv);
+TCTI_OUTOP_BINARY(nand, nand);
+TCTI_OUTOP_BINARY(nor,  nor);
+TCTI_OUTOP_BINARY(shl,  shl);
+TCTI_OUTOP_BINARY(shr,  shr);
+TCTI_OUTOP_BINARY(sar,  sar);
+TCTI_OUTOP_BINARY(rotl, rotl);
+TCTI_OUTOP_BINARY(rotr, rotr);
+TCTI_OUTOP_BINARY(clz,  clz);
+TCTI_OUTOP_BINARY(ctz,  ctz);
+
+TCTI_BINARY_OP(sub, sub)
+TCTI_OUTOP_RRR(TCGOutOpSubtract, sub);
+
+/**
+ * Arithmetic with carry.
+ *
+ * The carry lives in the host flags from one gadget to the next. That's fine:
+ * the only gadgets that TCG emits in between are moves, loads and stores of
+ * registers, and none of these touch the flags. As on any AArch64 host, the
+ * flag is the inverse of a borrow.
+ */
+TCTI_OUTOP_BINARY(addco,  addco);
+TCTI_OUTOP_BINARY(addcio, addcio);
+
+TCTI_BINARY_OP(addci, addci)
+TCTI_OUTOP_RRR(TCGOutOpAddSubCarry, addci);
+TCTI_BINARY_OP(subbo, subbo)
+TCTI_OUTOP_RRR(TCGOutOpAddSubCarry, subbo);
+TCTI_BINARY_OP(subbi, subbi)
+TCTI_OUTOP_RRR(TCGOutOpAddSubCarry, subbi);
+TCTI_BINARY_OP(subbio, subbio)
+TCTI_OUTOP_RRR(TCGOutOpAddSubCarry, subbio);
+
+static void tcg_out_set_carry(TCGContext *s)
 {
-    switch (opc) {
+    tcg_out_gadget(s, gadget_set_carry);
+}
 
-    // Simple branch.
-    case INDEX_op_br:
-        tcg_out_gadget(s, gadget_br);
-        tcti_out_label(s, arg_label(args[0]));
-        break;
+static void tcg_out_set_borrow(TCGContext *s)
+{
+    tcg_out_gadget(s, gadget_clear_carry);
+}
 
+/**
+ * Unary operations.
+ */
 
-    // Set condition flag.
-    // a0 = Rd, a1 = Rn, a2 = Rm
-    case INDEX_op_setcond_i32:
-    {
-        void *gadget;
+static void tgen_neg(TCGContext *s, TCGType type, TCGReg a0, TCGReg a1)
+{
+    if (type == TCG_TYPE_I32) {
+        tcg_out_binary_gadget(s, gadget_neg_i32, a0, a1);
+    } else {
+        tcg_out_binary_gadget(s, gadget_neg_i64, a0, a1);
+    }
+}
 
-        // We have to emit a different gadget per condition; we'll select which.
-        switch(args[3]) {
-            case TCG_COND_EQ:  gadget = gadget_setcond_i32_eq; break;
-            case TCG_COND_NE:  gadget = gadget_setcond_i32_ne; break;
-            case TCG_COND_LT:  gadget = gadget_setcond_i32_lt; break;
-            case TCG_COND_GE:  gadget = gadget_setcond_i32_ge; break;
-            case TCG_COND_LE:  gadget = gadget_setcond_i32_le; break;
-            case TCG_COND_GT:  gadget = gadget_setcond_i32_gt; break;
-            case TCG_COND_LTU: gadget = gadget_setcond_i32_lo; break;
-            case TCG_COND_GEU: gadget = gadget_setcond_i32_hs; break;
-            case TCG_COND_LEU: gadget = gadget_setcond_i32_ls; break;
-            case TCG_COND_GTU: gadget = gadget_setcond_i32_hi; break;
-            default:
-                g_assert_not_reached();
+static const TCGOutOpUnary outop_neg = {
+    .base.static_constraint = C_O1_I1(r, r),
+    .out_rr = tgen_neg,
+};
+
+static void tgen_not(TCGContext *s, TCGType type, TCGReg a0, TCGReg a1)
+{
+    if (type == TCG_TYPE_I32) {
+        tcg_out_binary_gadget(s, gadget_not_i32, a0, a1);
+    } else {
+        tcg_out_binary_gadget(s, gadget_not_i64, a0, a1);
+    }
+}
+
+static const TCGOutOpUnary outop_not = {
+    .base.static_constraint = C_O1_I1(r, r),
+    .out_rr = tgen_not,
+};
+
+static void tgen_extrh_i64_i32(TCGContext *s, TCGType type, TCGReg a0, TCGReg a1)
+{
+    tcg_out_binary_gadget(s, gadget_extrh, a0, a1);
+}
+
+static const TCGOutOpUnary outop_extrh_i64_i32 = {
+    .base.static_constraint = C_O1_I1(r, r),
+    .out_rr = tgen_extrh_i64_i32,
+};
+
+/* We always zero-extend the output, which is fine if nobody asked for it. */
+static void tgen_bswap16(TCGContext *s, TCGType type,
+                         TCGReg a0, TCGReg a1, unsigned flags)
+{
+    if (flags & TCG_BSWAP_OS) {
+        tcg_out_binary_gadget(s, gadget_bswap16s, a0, a1);
+    } else {
+        tcg_out_binary_gadget(s, gadget_bswap16, a0, a1);
+    }
+}
+
+static const TCGOutOpBswap outop_bswap16 = {
+    .base.static_constraint = C_O1_I1(r, r),
+    .out_rr = tgen_bswap16,
+};
+
+static void tgen_bswap32(TCGContext *s, TCGType type,
+                         TCGReg a0, TCGReg a1, unsigned flags)
+{
+    if (flags & TCG_BSWAP_OS) {
+        tcg_out_binary_gadget(s, gadget_bswap32s, a0, a1);
+    } else {
+        tcg_out_binary_gadget(s, gadget_bswap32, a0, a1);
+    }
+}
+
+static const TCGOutOpBswap outop_bswap32 = {
+    .base.static_constraint = C_O1_I1(r, r),
+    .out_rr = tgen_bswap32,
+};
+
+static void tgen_bswap64(TCGContext *s, TCGType type, TCGReg a0, TCGReg a1)
+{
+    tcg_out_binary_gadget(s, gadget_bswap64, a0, a1);
+}
+
+static const TCGOutOpUnary outop_bswap64 = {
+    .base.static_constraint = C_O1_I1(r, r),
+    .out_rr = tgen_bswap64,
+};
+
+static void tgen_revbit32(TCGContext *s, TCGType type,
+                          TCGReg a0, TCGReg a1, unsigned flags)
+{
+    if (flags & TCG_BSWAP_OS) {
+        tcg_out_binary_gadget(s, gadget_revbit32s, a0, a1);
+    } else {
+        tcg_out_binary_gadget(s, gadget_revbit32, a0, a1);
+    }
+}
+
+static const TCGOutOpBswap outop_revbit32 = {
+    .base.static_constraint = C_O1_I1(r, r),
+    .out_rr = tgen_revbit32,
+};
+
+static void tgen_revbit64(TCGContext *s, TCGType type, TCGReg a0, TCGReg a1)
+{
+    tcg_out_binary_gadget(s, gadget_revbit64, a0, a1);
+}
+
+static const TCGOutOpUnary outop_revbit64 = {
+    .base.static_constraint = C_O1_I1(r, r),
+    .out_rr = tgen_revbit64,
+};
+
+/**
+ * Bitfields.
+ */
+
+static void tgen_extract(TCGContext *s, TCGType type, TCGReg a0, TCGReg a1,
+                         unsigned ofs, unsigned len)
+{
+    if (ofs == 0) {
+        // Zero extension is common, and it doesn't need immediates.
+        switch (len) {
+        case 8:
+            tcg_out_ext8u(s, a0, a1);
+            return;
+        case 16:
+            tcg_out_ext16u(s, a0, a1);
+            return;
+        case 32:
+            tcg_out_ext32u(s, a0, a1);
+            return;
         }
+    }
 
-        tcg_out_ternary_gadget(s, gadget, args[0], args[1], args[2]);
+    // Shift the field to the top, and then to the bottom.
+    tcg_out_binary_gadget(s, gadget_extract, a0, a1);
+    tcg_out64(s, 64 - ofs - len);
+    tcg_out64(s, 64 - len);
+}
+
+static const TCGOutOpExtract outop_extract = {
+    .base.static_constraint = C_O1_I1(r, r),
+    .out_rr = tgen_extract,
+};
+
+static void tgen_sextract(TCGContext *s, TCGType type, TCGReg a0, TCGReg a1,
+                          unsigned ofs, unsigned len)
+{
+    if (ofs == 0) {
+        switch (len) {
+        case 8:
+            tcg_out_ext8s(s, type, a0, a1);
+            return;
+        case 16:
+            tcg_out_ext16s(s, type, a0, a1);
+            return;
+        case 32:
+            tcg_out_ext32s(s, a0, a1);
+            return;
+        }
+    }
+
+    tcg_out_binary_gadget(s, gadget_sextract, a0, a1);
+    tcg_out64(s, 64 - ofs - len);
+    tcg_out64(s, 64 - len);
+}
+
+static const TCGOutOpExtract outop_sextract = {
+    .base.static_constraint = C_O1_I1(r, r),
+    .out_rr = tgen_sextract,
+};
+
+static void tgen_deposit(TCGContext *s, TCGType type, TCGReg a0, TCGReg a1,
+                         TCGReg a2, unsigned ofs, unsigned len)
+{
+    tcg_debug_assert(a0 == a1);
+    tcg_out_binary_gadget(s, gadget_deposit, a0, a2);
+    tcg_out64(s, MAKE_64BIT_MASK(ofs, len));
+    tcg_out64(s, ofs);
+}
+
+static const TCGOutOpDeposit outop_deposit = {
+    .base.static_constraint = C_O1_I2(r, 0, r),
+    .out_rrr = tgen_deposit,
+};
+
+/**
+ * Comparisons.
+ */
+
+/* Pick the gadget for a condition, out of a set with one for each condition. */
+#define TCTI_SELECT_CONDITION(variable, name, cond) \
+    switch (cond) { \
+    case TCG_COND_EQ:  variable = name ## _eq; break; \
+    case TCG_COND_NE:  variable = name ## _ne; break; \
+    case TCG_COND_LT:  variable = name ## _lt; break; \
+    case TCG_COND_GE:  variable = name ## _ge; break; \
+    case TCG_COND_LE:  variable = name ## _le; break; \
+    case TCG_COND_GT:  variable = name ## _gt; break; \
+    case TCG_COND_LTU: variable = name ## _lo; break; \
+    case TCG_COND_GEU: variable = name ## _hs; break; \
+    case TCG_COND_LEU: variable = name ## _ls; break; \
+    case TCG_COND_GTU: variable = name ## _hi; break; \
+    default: \
+        g_assert_not_reached(); \
+    }
+
+static void tgen_brcond(TCGContext *s, TCGType type, TCGCond cond,
+                        TCGReg a1, TCGReg a2, TCGLabel *label)
+{
+    static uint8_t last_brcond;
+    unsigned copy;
+    const void *(*gadget)[TCG_TARGET_GP_REGS][TCG_TARGET_GP_REGS];
+
+    if (type == TCG_TYPE_I32) {
+        TCTI_SELECT_CONDITION(gadget, gadget_brcond_i32, cond);
+    } else {
+        TCTI_SELECT_CONDITION(gadget, gadget_brcond_i64, cond);
+    }
+
+    // We'll select the which branch to used based on a cycling counter.
+    // This means we'll pick one of 16 identical brconds. Spreading this out
+    // helps the processor's branch prediction be less "squished", as not every
+    // branch is going throuh the same instruction. vCPU threads share it, but
+    // it's no problem if they pick the same one.
+    copy = qatomic_read(&last_brcond) % TCG_TARGET_GP_REGS;
+    qatomic_set(&last_brcond, copy + 1);
+    tcg_out_ternary_gadget(s, gadget, copy, a1, a2);
+
+    // Branch target immediate.
+    tcti_out_label(s, label);
+}
+
+static const TCGOutOpBrcond outop_brcond = {
+    .base.static_constraint = C_O0_I2(r, r),
+    .out_rr = tgen_brcond,
+};
+
+static void tgen_setcond(TCGContext *s, TCGType type, TCGCond cond,
+                         TCGReg ret, TCGReg a1, TCGReg a2)
+{
+    const void *(*gadget)[TCG_TARGET_GP_REGS][TCG_TARGET_GP_REGS];
+
+    if (type == TCG_TYPE_I32) {
+        TCTI_SELECT_CONDITION(gadget, gadget_setcond_i32, cond);
+    } else {
+        TCTI_SELECT_CONDITION(gadget, gadget_setcond_i64, cond);
+    }
+    tcg_out_ternary_gadget(s, gadget, ret, a1, a2);
+}
+
+static const TCGOutOpSetcond outop_setcond = {
+    .base.static_constraint = C_O1_I2(r, r, r),
+    .out_rrr = tgen_setcond,
+};
+
+/* Set the host flags for the gadget that comes next. */
+static void tgen_cmp(TCGContext *s, TCGType type, TCGReg a1, TCGReg a2)
+{
+    if (type == TCG_TYPE_I32) {
+        tcg_out_binary_gadget(s, gadget_cmp_i32, a1, a2);
+    } else {
+        tcg_out_binary_gadget(s, gadget_cmp_i64, a1, a2);
+    }
+}
+
+static void tgen_negsetcond(TCGContext *s, TCGType type, TCGCond cond,
+                            TCGReg ret, TCGReg a1, TCGReg a2)
+{
+    const void **gadget;
+
+    TCTI_SELECT_CONDITION(gadget, gadget_csetm, cond);
+    tgen_cmp(s, type, a1, a2);
+    tcg_out_unary_gadget(s, gadget, ret);
+}
+
+static const TCGOutOpSetcond outop_negsetcond = {
+    .base.static_constraint = C_O1_I2(r, r, r),
+    .out_rrr = tgen_negsetcond,
+};
+
+static void tgen_movcond(TCGContext *s, TCGType type, TCGCond cond,
+                         TCGReg ret, TCGReg c1, TCGArg c2, bool const_c2,
+                         TCGArg vt, bool const_vt, TCGArg vf, bool const_vf)
+{
+    const void *(*gadget)[TCG_TARGET_GP_REGS][TCG_TARGET_GP_REGS];
+    TCGArg tmp;
+
+    tcg_debug_assert(!const_c2 && !const_vt && !const_vf);
+
+    // We only have gadgets for one of each condition and its inverse.
+    switch (cond) {
+    case TCG_COND_NE:
+    case TCG_COND_GE:
+    case TCG_COND_GT:
+    case TCG_COND_GEU:
+    case TCG_COND_GTU:
+        cond = tcg_invert_cond(cond);
+        tmp = vt;
+        vt = vf;
+        vf = tmp;
+        break;
+    default:
         break;
     }
 
-    case INDEX_op_setcond_i64:
-    {
-        void *gadget;
-
-        // We have to emit a different gadget per condition; we'll select which.
-        switch(args[3]) {
-            case TCG_COND_EQ:  gadget = gadget_setcond_i64_eq; break;
-            case TCG_COND_NE:  gadget = gadget_setcond_i64_ne; break;
-            case TCG_COND_LT:  gadget = gadget_setcond_i64_lt; break;
-            case TCG_COND_GE:  gadget = gadget_setcond_i64_ge; break;
-            case TCG_COND_LE:  gadget = gadget_setcond_i64_le; break;
-            case TCG_COND_GT:  gadget = gadget_setcond_i64_gt; break;
-            case TCG_COND_LTU: gadget = gadget_setcond_i64_lo; break;
-            case TCG_COND_GEU: gadget = gadget_setcond_i64_hs; break;
-            case TCG_COND_LEU: gadget = gadget_setcond_i64_ls; break;
-            case TCG_COND_GTU: gadget = gadget_setcond_i64_hi; break;
-            default:
-                g_assert_not_reached();
-        }
-
-        tcg_out_ternary_gadget(s, gadget, args[0], args[1], args[2]);
-        break;
-    }
-
-    /**
-     * Load instructions.
-     */
-
-    case INDEX_op_ld8u_i32:
-    case INDEX_op_ld8u_i64:
-        tcg_out_ldst_gadget(s, gadget_ld8u, args[0], args[1], args[2]);
-        break;
-
-    case INDEX_op_ld8s_i32:
-        tcg_out_ldst_gadget(s, gadget_ld8s_i32, args[0], args[1], args[2]);
-        break;
-
-    case INDEX_op_ld8s_i64:
-        tcg_out_ldst_gadget(s, gadget_ld8s_i64, args[0], args[1], args[2]);
-        break;
-
-    case INDEX_op_ld16u_i32:
-    case INDEX_op_ld16u_i64:
-        tcg_out_ldst_gadget(s, gadget_ld16u, args[0], args[1], args[2]);
-        break;
-
-    case INDEX_op_ld16s_i32:
-        tcg_out_ldst_gadget(s, gadget_ld16s_i32, args[0], args[1], args[2]);
-        break;
-
-    case INDEX_op_ld16s_i64:
-        tcg_out_ldst_gadget(s, gadget_ld16s_i64, args[0], args[1], args[2]);
-        break;
-
-    case INDEX_op_ld_i32:
-    case INDEX_op_ld32u_i64:
-        tcg_out_ldst_gadget(s, gadget_ld32u, args[0], args[1], args[2]);
-        break;
-
-    case INDEX_op_ld_i64:
-        tcg_out_ldst_gadget(s, gadget_ld_i64, args[0], args[1], args[2]);
-        break;
-   
-    case INDEX_op_ld32s_i64:
-        tcg_out_ldst_gadget(s, gadget_ld32s_i64, args[0], args[1], args[2]);
-        break;
-
-
-    /**
-     * Store instructions.
-     */
-    case INDEX_op_st8_i32:
-    case INDEX_op_st8_i64:
-        tcg_out_ldst_gadget(s, gadget_st8, args[0], args[1], args[2]);
-        break;
-
-    case INDEX_op_st16_i32:
-    case INDEX_op_st16_i64:
-        tcg_out_ldst_gadget(s, gadget_st16, args[0], args[1], args[2]);
-        break;
-
-    case INDEX_op_st_i32:
-    case INDEX_op_st32_i64:
-        tcg_out_ldst_gadget(s, gadget_st_i32, args[0], args[1], args[2]);
-        break;
-
-    case INDEX_op_st_i64:
-        tcg_out_ldst_gadget(s, gadget_st_i64, args[0], args[1], args[2]);
-        break;
-
-    /**
-     * Arithmetic instructions.
-     */
-
-    case INDEX_op_add_i32:
-        tcg_out_ternary_gadget(s, gadget_add_i32, args[0], args[1], args[2]);
-        break;
-
-    case INDEX_op_sub_i32:
-        tcg_out_ternary_gadget(s, gadget_sub_i32, args[0], args[1], args[2]);
-        break;
-
-    case INDEX_op_mul_i32:
-        tcg_out_ternary_gadget(s, gadget_mul_i32, args[0], args[1], args[2]);
-        break;
-
-    case INDEX_op_nand_i32:     /* Optional (TCG_TARGET_HAS_nand_i32). */
-        tcg_out_ternary_gadget(s, gadget_nand_i32, args[0], args[1], args[2]);
-        break;
-
-    case INDEX_op_nor_i32:     /* Optional (TCG_TARGET_HAS_nor_i32). */
-        tcg_out_ternary_gadget(s, gadget_nor_i32, args[0], args[1], args[2]);
-        break;
-
-    case INDEX_op_and_i32:
-        tcg_out_ternary_gadget(s, gadget_and_i32, args[0], args[1], args[2]);
-        break;
-
-    case INDEX_op_andc_i32:     /* Optional (TCG_TARGET_HAS_andc_i32). */
-        tcg_out_ternary_gadget(s, gadget_andc_i32, args[0], args[1], args[2]);
-        break;
-
-    case INDEX_op_orc_i32:      /* Optional (TCG_TARGET_HAS_orc_i64). */
-        tcg_out_ternary_gadget(s, gadget_orc_i32, args[0], args[1], args[2]);
-        break;
-
-    case INDEX_op_eqv_i32:      /* Optional (TCG_TARGET_HAS_orc_i64). */
-        tcg_out_ternary_gadget(s, gadget_eqv_i32, args[0], args[1], args[2]);
-        break;
-
-    case INDEX_op_or_i32:
-        tcg_out_ternary_gadget(s, gadget_or_i32, args[0], args[1], args[2]);
-        break;
-
-    case INDEX_op_xor_i32:
-        tcg_out_ternary_gadget(s, gadget_xor_i32, args[0], args[1], args[2]);
-        break;
-
-    case INDEX_op_shl_i32:
-        tcg_out_ternary_gadget(s, gadget_shl_i32, args[0], args[1], args[2]);
-        break;
-
-    case INDEX_op_shr_i32:
-        tcg_out_ternary_gadget(s, gadget_shr_i32, args[0], args[1], args[2]);
-        break;
-
-    case INDEX_op_sar_i32:
-        tcg_out_ternary_gadget(s, gadget_sar_i32, args[0], args[1], args[2]);
-        break;
-
-    case INDEX_op_rotr_i32:     /* Optional (TCG_TARGET_HAS_rot_i32). */
-        tcg_out_ternary_gadget(s, gadget_rotr_i32, args[0], args[1], args[2]);
-        break;
-
-    case INDEX_op_rotl_i32:     /* Optional (TCG_TARGET_HAS_rot_i32). */
-        tcg_out_ternary_gadget(s, gadget_rotl_i32, args[0], args[1], args[2]);
-        break;
-
-    case INDEX_op_add_i64:
-        tcg_out_ternary_gadget(s, gadget_add_i64, args[0], args[1], args[2]);
-        break;
-
-    case INDEX_op_sub_i64:
-        tcg_out_ternary_gadget(s, gadget_sub_i64, args[0], args[1], args[2]);
-        break;
-
-    case INDEX_op_mul_i64:
-        tcg_out_ternary_gadget(s, gadget_mul_i64, args[0], args[1], args[2]);
-        break;
-
-    case INDEX_op_and_i64:
-        tcg_out_ternary_gadget(s, gadget_and_i64, args[0], args[1], args[2]);
-        break;
-
-    case INDEX_op_andc_i64:     /* Optional (TCG_TARGET_HAS_andc_i64). */
-        tcg_out_ternary_gadget(s, gadget_andc_i64, args[0], args[1], args[2]);
-        break;
-
-    case INDEX_op_orc_i64:      /* Optional (TCG_TARGET_HAS_orc_i64). */
-        tcg_out_ternary_gadget(s, gadget_orc_i64, args[0], args[1], args[2]);
-        break;
-
-    case INDEX_op_eqv_i64:      /* Optional (TCG_TARGET_HAS_eqv_i64). */
-        tcg_out_ternary_gadget(s, gadget_eqv_i64, args[0], args[1], args[2]);
-        break;
-
-    case INDEX_op_nand_i64:     /* Optional (TCG_TARGET_HAS_nand_i64). */
-        tcg_out_ternary_gadget(s, gadget_nand_i64, args[0], args[1], args[2]);
-        break;
-
-    case INDEX_op_nor_i64:      /* Optional (TCG_TARGET_HAS_nor_i64). */
-        tcg_out_ternary_gadget(s, gadget_nor_i64, args[0], args[1], args[2]);
-        break;
-
-    case INDEX_op_or_i64:
-        tcg_out_ternary_gadget(s, gadget_or_i64, args[0], args[1], args[2]);
-        break;
-
-    case INDEX_op_xor_i64:
-        tcg_out_ternary_gadget(s, gadget_xor_i64, args[0], args[1], args[2]);
-        break;
-
-    case INDEX_op_shl_i64:
-        tcg_out_ternary_gadget(s, gadget_shl_i64, args[0], args[1], args[2]);
-        break;
-
-    case INDEX_op_shr_i64:
-        tcg_out_ternary_gadget(s, gadget_shr_i64, args[0], args[1], args[2]);
-        break;
-
-    case INDEX_op_sar_i64:
-        tcg_out_ternary_gadget(s, gadget_sar_i64, args[0], args[1], args[2]);
-        break;
-
-    case INDEX_op_rotl_i64:     /* Optional (TCG_TARGET_HAS_rot_i64). */
-        tcg_out_ternary_gadget(s, gadget_rotl_i64, args[0], args[1], args[2]);
-        break;
-
-    case INDEX_op_rotr_i64:     /* Optional (TCG_TARGET_HAS_rot_i64). */
-        tcg_out_ternary_gadget(s, gadget_rotr_i64, args[0], args[1], args[2]);
-        break;
-
-    case INDEX_op_div_i64:      /* Optional (TCG_TARGET_HAS_div_i64). */
-        tcg_out_ternary_gadget(s, gadget_div_i64, args[0], args[1], args[2]);
-        break;
-
-    case INDEX_op_divu_i64:     /* Optional (TCG_TARGET_HAS_div_i64). */
-        tcg_out_ternary_gadget(s, gadget_divu_i64, args[0], args[1], args[2]);
-        break;
-
-    case INDEX_op_rem_i64:      /* Optional (TCG_TARGET_HAS_div_i64). */
-        tcg_out_ternary_gadget(s, gadget_rem_i64, args[0], args[1], args[2]);
-        break;
-
-    case INDEX_op_remu_i64:     /* Optional (TCG_TARGET_HAS_div_i64). */
-        tcg_out_ternary_gadget(s, gadget_remu_i64, args[0], args[1], args[2]);
-        break;
-
-    case INDEX_op_brcond_i64:
-    {
-        static uint8_t last_brcond_i64 = 0;
-        void *gadget;
-
-        // We have to emit a different gadget per condition; we'll select which.
-        switch(args[2]) {
-            case TCG_COND_EQ:  gadget = gadget_brcond_i64_eq; break;
-            case TCG_COND_NE:  gadget = gadget_brcond_i64_ne; break;
-            case TCG_COND_LT:  gadget = gadget_brcond_i64_lt; break;
-            case TCG_COND_GE:  gadget = gadget_brcond_i64_ge; break;
-            case TCG_COND_LE:  gadget = gadget_brcond_i64_le; break;
-            case TCG_COND_GT:  gadget = gadget_brcond_i64_gt; break;
-            case TCG_COND_LTU: gadget = gadget_brcond_i64_lo; break;
-            case TCG_COND_GEU: gadget = gadget_brcond_i64_hs; break;
-            case TCG_COND_LEU: gadget = gadget_brcond_i64_ls; break;
-            case TCG_COND_GTU: gadget = gadget_brcond_i64_hi; break;
-            default:
-                g_assert_not_reached();
-        }
-
-        // We'll select the which branch to used based on a cycling counter.
-        // This means we'll pick one of 16 identical brconds. Spreading this out
-        // helps the processor's branch prediction be less "squished", as not every
-        // branch is going throuh the same instruction.
-        tcg_out_ternary_gadget(s, gadget, last_brcond_i64, args[0], args[1]);
-        last_brcond_i64 = (last_brcond_i64 + 1) % TCG_TARGET_GP_REGS;
-
-        // Branch target immediate.
-        tcti_out_label(s, arg_label(args[3]));
-        break;
-    }
-
-
-    case INDEX_op_bswap16_i32:  /* Optional (TCG_TARGET_HAS_bswap16_i32). */
-    case INDEX_op_bswap16_i64:  /* Optional (TCG_TARGET_HAS_bswap16_i64). */
-        tcg_out_binary_gadget(s, gadget_bswap16, args[0], args[1]);
-        break;
-
-    case INDEX_op_bswap32_i32:  /* Optional (TCG_TARGET_HAS_bswap32_i32). */
-    case INDEX_op_bswap32_i64:  /* Optional (TCG_TARGET_HAS_bswap32_i64). */
-        tcg_out_binary_gadget(s, gadget_bswap32, args[0], args[1]);
-        break;
-
-    case INDEX_op_bswap64_i64:  /* Optional (TCG_TARGET_HAS_bswap64_i64). */
-        tcg_out_binary_gadget(s, gadget_bswap64, args[0], args[1]);
-        break;
-
-    case INDEX_op_not_i64:      /* Optional (TCG_TARGET_HAS_not_i64). */
-        tcg_out_binary_gadget(s, gadget_not_i64, args[0], args[1]);
-        break;
-
-    case INDEX_op_neg_i64:      /* Optional (TCG_TARGET_HAS_neg_i64). */
-        tcg_out_binary_gadget(s, gadget_neg_i64, args[0], args[1]);
-        break;
-
-    case INDEX_op_clz_i64:      /* Optional (TCG_TARGET_HAS_clz_i64). */
-        tcg_out_ternary_gadget(s, gadget_clz_i64, args[0], args[1], args[2]);
-        break;
-
-    case INDEX_op_ctz_i64:      /* Optional (TCG_TARGET_HAS_ctz_i64). */
-        tcg_out_ternary_gadget(s, gadget_ctz_i64, args[0], args[1], args[2]);
-        break;
-
-    case INDEX_op_extrh_i64_i32:
-        tcg_out_binary_gadget(s, gadget_extrh, args[0], args[1]);
-        break;
-
-    case INDEX_op_neg_i32:      /* Optional (TCG_TARGET_HAS_neg_i32). */
-        tcg_out_binary_gadget(s, gadget_neg_i32, args[0], args[1]);
-        break;
-
-    case INDEX_op_clz_i32:      /* Optional (TCG_TARGET_HAS_clz_i32). */
-        tcg_out_ternary_gadget(s, gadget_clz_i32, args[0], args[1], args[2]);
-        break;
-
-    case INDEX_op_ctz_i32:      /* Optional (TCG_TARGET_HAS_ctz_i32). */
-        tcg_out_ternary_gadget(s, gadget_ctz_i32, args[0], args[1], args[2]);
-        break;
-
-    case INDEX_op_not_i32:      /* Optional (TCG_TARGET_HAS_not_i32). */
-        tcg_out_binary_gadget(s, gadget_not_i32, args[0], args[1]);
-        break;
-
-    case INDEX_op_div_i32:      /* Optional (TCG_TARGET_HAS_div_i32). */
-        tcg_out_ternary_gadget(s, gadget_div_i32, args[0], args[1], args[2]);
-        break;
-
-    case INDEX_op_divu_i32:     /* Optional (TCG_TARGET_HAS_div_i32). */
-        tcg_out_ternary_gadget(s, gadget_divu_i32, args[0], args[1], args[2]);
-        break;
-
-    case INDEX_op_rem_i32:      /* Optional (TCG_TARGET_HAS_div_i32). */
-        tcg_out_ternary_gadget(s, gadget_rem_i32, args[0], args[1], args[2]);
-        break;
-
-    case INDEX_op_remu_i32:     /* Optional (TCG_TARGET_HAS_div_i32). */
-        tcg_out_ternary_gadget(s, gadget_remu_i32, args[0], args[1], args[2]);
-        break;
-
-    case INDEX_op_brcond_i32:
-    {
-        static uint8_t last_brcond_i32 = 0;
-        void *gadget;
-
-        // We have to emit a different gadget per condition; we'll select which.
-        switch(args[2]) {
-            case TCG_COND_EQ:  gadget = gadget_brcond_i32_eq; break;
-            case TCG_COND_NE:  gadget = gadget_brcond_i32_ne; break;
-            case TCG_COND_LT:  gadget = gadget_brcond_i32_lt; break;
-            case TCG_COND_GE:  gadget = gadget_brcond_i32_ge; break;
-            case TCG_COND_LE:  gadget = gadget_brcond_i32_le; break;
-            case TCG_COND_GT:  gadget = gadget_brcond_i32_gt; break;
-            case TCG_COND_LTU: gadget = gadget_brcond_i32_lo; break;
-            case TCG_COND_GEU: gadget = gadget_brcond_i32_hs; break;
-            case TCG_COND_LEU: gadget = gadget_brcond_i32_ls; break;
-            case TCG_COND_GTU: gadget = gadget_brcond_i32_hi; break;
-            default:
-                g_assert_not_reached();
-        }
-
-        // We'll select the which branch to used based on a cycling counter.
-        // This means we'll pick one of 16 identical brconds. Spreading this out
-        // helps the processor's branch prediction be less "squished", as not every
-        // branch is going throuh the same instruction.
-        tcg_out_ternary_gadget(s, gadget, last_brcond_i32, args[0], args[1]);
-        last_brcond_i32 = (last_brcond_i32 + 1) % TCG_TARGET_GP_REGS;
-
-        // Branch target immediate.
-        tcti_out_label(s, arg_label(args[3]));
-
-        break;
-    }
-
-    case INDEX_op_qemu_ld_i32:
-    {
-        MemOp opc = get_memop(args[2]);
-        unsigned a_bits = memop_alignment_bits(opc);
-        unsigned s_bits = opc & MO_SIZE;
-
-        void *gadget;
-
-        switch(tlb_mask_table_ofs(s, get_mmuidx(args[2]))) {
-            case -32:  LD_MEMOP_HANDLER(gadget, args[2],  off32_i32, a_bits, s_bits); break;
-            case -48:  LD_MEMOP_HANDLER(gadget, args[2],  off48_i32, a_bits, s_bits); break;
-            case -64:  LD_MEMOP_HANDLER(gadget, args[2],  off64_i32, a_bits, s_bits); break;
-            case -96:  LD_MEMOP_HANDLER(gadget, args[2],  off96_i32, a_bits, s_bits); break;
-            case -128: LD_MEMOP_HANDLER(gadget, args[2], off128_i32, a_bits, s_bits); break;
-            default:   LD_MEMOP_LOOKUP(gadget, args[2], slowpath_off0_i32); break;
-        }
-
-        // Args:
-        // - an immediate32 encodes our operation index
-        tcg_out_binary_gadget(s, gadget, args[0], args[1]);
-        tcg_out64(s, args[2]); // TODO: fix encoding to be 4b
-        break;
-    }
-
-    case INDEX_op_qemu_ld_i64:
-    {
-        MemOp opc = get_memop(args[2]);
-        unsigned a_bits = memop_alignment_bits(opc);
-        unsigned s_bits = opc & MO_SIZE;
-
-        void *gadget;
-
-        // Special optimization case: if we have an common case.
-        // Delegate to our special-case handler.
-        if (args[2] == 0x02) {
-            LOOKUP_SPECIAL_CASE_LDST_GADGET(args[2], ld_ub, mode02)
-            tcg_out_binary_gadget(s, gadget, args[0], args[1]);
-        } else if (args[2] == 0x32) {
-            LOOKUP_SPECIAL_CASE_LDST_GADGET(args[2], ld_leq, mode32)
-            tcg_out_binary_gadget(s, gadget, args[0], args[1]);
-        } else if(args[2] == 0x3a) {
-            LOOKUP_SPECIAL_CASE_LDST_GADGET(args[2], ld_leq, mode3a)
-            tcg_out_binary_gadget(s, gadget, args[0], args[1]);
-        }
-        // Otherwise, handle the generic case.
-        else {
-            switch(tlb_mask_table_ofs(s, get_mmuidx(args[2]))) {
-                case -32:  LD_MEMOP_HANDLER(gadget, args[2],  off32_i64, a_bits, s_bits); break;
-                case -48:  LD_MEMOP_HANDLER(gadget, args[2],  off48_i64, a_bits, s_bits); break;
-                case -64:  LD_MEMOP_HANDLER(gadget, args[2],  off64_i64, a_bits, s_bits); break;
-                case -96:  LD_MEMOP_HANDLER(gadget, args[2],  off96_i64, a_bits, s_bits); break;
-                case -128: LD_MEMOP_HANDLER(gadget, args[2], off128_i64, a_bits, s_bits); break;
-                default:   LD_MEMOP_LOOKUP(gadget, args[2], slowpath_off0_i64); break;
-            }
-
-            // Args:
-            // - an immediate32 encodes our operation index
-            tcg_out_binary_gadget(s, gadget, args[0], args[1]);
-            tcg_out64(s, args[2]); // TODO: fix encoding to be 4b
-        }
-
-        break;
-    }
-
-    case INDEX_op_qemu_st_i32:
-    {
-        MemOp opc = get_memop(args[2]);
-        unsigned a_bits = memop_alignment_bits(opc);
-        unsigned s_bits = opc & MO_SIZE;
-
-        void *gadget;
-
-        switch(tlb_mask_table_ofs(s, get_mmuidx(args[2]))) {
-            case -32:  ST_MEMOP_HANDLER(gadget, args[2],  off32_i32, a_bits, s_bits); break;
-            case -48:  ST_MEMOP_HANDLER(gadget, args[2],  off48_i32, a_bits, s_bits); break;
-            case -64:  ST_MEMOP_HANDLER(gadget, args[2],  off64_i32, a_bits, s_bits); break;
-            case -96:  ST_MEMOP_HANDLER(gadget, args[2],  off96_i32, a_bits, s_bits); break;
-            case -128: ST_MEMOP_HANDLER(gadget, args[2], off128_i32, a_bits, s_bits); break;
-            default:   ST_MEMOP_LOOKUP(gadget, args[2], slowpath_off0_i32); break;
-        }
-
-        // Args:
-        // - our gadget encodes the target and address registers
-        // - an immediate32 encodes our operation index
-        tcg_out_binary_gadget(s, gadget, args[0], args[1]);
-        tcg_out64(s, args[2]); // FIXME: double encoded
-        break;
-    }
-
-    case INDEX_op_qemu_st_i64:
-    {
-        MemOp opc = get_memop(args[2]);
-        unsigned a_bits = memop_alignment_bits(opc);
-        unsigned s_bits = opc & MO_SIZE;
-
-        void *gadget;
-
-        // Special optimization case: if we have an common case.
-        // Delegate to our special-case handler.
-        if (args[2] == 0x02) {
-            LOOKUP_SPECIAL_CASE_LDST_GADGET(args[2], st_ub, mode02)
-            tcg_out_binary_gadget(s, gadget, args[0], args[1]);
-        } else if (args[2] == 0x32) {
-            LOOKUP_SPECIAL_CASE_LDST_GADGET(args[2], st_leq, mode32)
-            tcg_out_binary_gadget(s, gadget, args[0], args[1]);
-        } else if(args[2] == 0x3a) {
-            LOOKUP_SPECIAL_CASE_LDST_GADGET(args[2], st_leq, mode3a)
-            tcg_out_binary_gadget(s, gadget, args[0], args[1]);
-        }
-        // Otherwise, handle the generic case.
-        else {
-            switch(tlb_mask_table_ofs(s, get_mmuidx(args[2]))) {
-                case -32:  ST_MEMOP_HANDLER(gadget, args[2],  off32_i64, a_bits, s_bits); break;
-                case -48:  ST_MEMOP_HANDLER(gadget, args[2],  off48_i64, a_bits, s_bits); break;
-                case -64:  ST_MEMOP_HANDLER(gadget, args[2],  off64_i64, a_bits, s_bits); break;
-                case -96:  ST_MEMOP_HANDLER(gadget, args[2],  off96_i64, a_bits, s_bits); break;
-                case -128: ST_MEMOP_HANDLER(gadget, args[2], off128_i64, a_bits, s_bits); break;
-                default:   ST_MEMOP_LOOKUP(gadget, args[2], slowpath_off0_i64); break;
-            }
-
-            // Args:
-            // - our gadget encodes the target and address registers
-            // - an immediate32 encodes our operation index
-            tcg_out_binary_gadget(s, gadget, args[0], args[1]);
-            tcg_out64(s, args[2]); // FIXME: double encoded
-        }
-
-        break;
-    }
-
-    // Memory barriers.
-    case INDEX_op_mb:
-    {
-        static void* sync[] = {
-            [0 ... TCG_MO_ALL]            = gadget_mb_all,
-            [TCG_MO_ST_ST]                = gadget_mb_st,
-            [TCG_MO_LD_LD]                = gadget_mb_ld,
-            [TCG_MO_LD_ST]                = gadget_mb_ld,
-            [TCG_MO_LD_ST | TCG_MO_LD_LD] = gadget_mb_ld,
-        };
-        tcg_out_gadget(s, sync[args[0] & TCG_MO_ALL]);
-
-        break;
-    }
-
-    case INDEX_op_mov_i32:  /* Always emitted via tcg_out_mov.  */
-    case INDEX_op_mov_i64:
-    case INDEX_op_call:     /* Always emitted via tcg_out_call.  */
-    case INDEX_op_exit_tb:  /* Always emitted via tcg_out_exit_tb.  */
-    case INDEX_op_goto_tb:  /* Always emitted via tcg_out_goto_tb.  */
-    case INDEX_op_ext8s_i32:    /* Always emitted via tcg_reg_alloc_op. */
-    case INDEX_op_ext8s_i64:
-    case INDEX_op_ext8u_i32:
-    case INDEX_op_ext8u_i64:
-    case INDEX_op_ext16s_i32:
-    case INDEX_op_ext16s_i64:
-    case INDEX_op_ext16u_i32:
-    case INDEX_op_ext16u_i64:
-    case INDEX_op_ext32s_i64:
-    case INDEX_op_ext32u_i64:
-    case INDEX_op_ext_i32_i64:
-    case INDEX_op_extu_i32_i64:
-    case INDEX_op_extrl_i64_i32:
+    switch (cond) {
+    case TCG_COND_EQ:  gadget = gadget_csel_eq; break;
+    case TCG_COND_LT:  gadget = gadget_csel_lt; break;
+    case TCG_COND_LE:  gadget = gadget_csel_le; break;
+    case TCG_COND_LTU: gadget = gadget_csel_lo; break;
+    case TCG_COND_LEU: gadget = gadget_csel_ls; break;
     default:
         g_assert_not_reached();
     }
+
+    tgen_cmp(s, type, c1, c2);
+    tcg_out_ternary_gadget(s, gadget, ret, vt, vf);
 }
+
+static const TCGOutOpMovcond outop_movcond = {
+    .base.static_constraint = C_O1_I4(r, r, r, r, r),
+    .out = tgen_movcond,
+};
 
 /**
- * Generate immediate stores.
+ * Host memory accesses.
  */
-static void tcg_out_st(TCGContext *s, TCGType type, TCGReg arg, TCGReg arg1,
-                       intptr_t arg2)
-{
-    if (type == TCG_TYPE_I32) {
-        tcg_out_ldst_gadget(s, gadget_st_i32, arg, arg1, arg2);
-    } else {
-        tcg_out_ldst_gadget(s, gadget_st_i64, arg, arg1, arg2);
+
+#define TCTI_OUTOP_LOAD(op, gadget) \
+    static void tgen_ ## op(TCGContext *s, TCGType type, TCGReg dest, \
+                            TCGReg base, intptr_t offset) \
+    { \
+        tcg_out_ldst_gadget(s, gadget, dest, base, offset); \
+    } \
+    static const TCGOutOpLoad outop_ ## op = { \
+        .base.static_constraint = C_O1_I1(r, r), \
+        .out = tgen_ ## op, \
     }
+
+/* Nobody looks at the bits above a 32-bit value, so extending to 64 bits is fine. */
+TCTI_OUTOP_LOAD(ld8u,  gadget_ld8u);
+TCTI_OUTOP_LOAD(ld8s,  gadget_ld8s_i64);
+TCTI_OUTOP_LOAD(ld16u, gadget_ld16u);
+TCTI_OUTOP_LOAD(ld16s, gadget_ld16s_i64);
+TCTI_OUTOP_LOAD(ld32u, gadget_ld32u);
+TCTI_OUTOP_LOAD(ld32s, gadget_ld32s_i64);
+
+static void tgen_st8(TCGContext *s, TCGType type, TCGReg data,
+                     TCGReg base, intptr_t offset)
+{
+    tcg_out_ldst_gadget(s, gadget_st8, data, base, offset);
 }
 
-static inline bool tcg_out_sti(TCGContext *s, TCGType type, TCGArg val,
-                               TCGReg base, intptr_t ofs)
+static const TCGOutOpStore outop_st8 = {
+    .base.static_constraint = C_O0_I2(r, r),
+    .out_r = tgen_st8,
+};
+
+static void tgen_st16(TCGContext *s, TCGType type, TCGReg data,
+                      TCGReg base, intptr_t offset)
 {
-    return false;
+    tcg_out_ldst_gadget(s, gadget_st16, data, base, offset);
 }
+
+static const TCGOutOpStore outop_st16 = {
+    .base.static_constraint = C_O0_I2(r, r),
+    .out_r = tgen_st16,
+};
+
+static const TCGOutOpStore outop_st = {
+    .base.static_constraint = C_O0_I2(r, r),
+    .out_r = tcg_out_st,
+};
+
+/**
+ * Guest memory accesses.
+ */
+
+/* We load both fields of CPUTLBDescFast with one instruction. */
+#define MIN_TLB_MASK_TABLE_OFS  -512
+
+/* The generator can't ask the compiler for these, so check what it assumes. */
+#define TCTI_FAST_INDEX_OFFSET(idx) \
+    ((int)offsetof(CPUNegativeOffsetState, tlb.f[NB_MMU_MODES - 1 - (idx)]) - \
+     (int)sizeof(CPUNegativeOffsetState))
+QEMU_BUILD_BUG_ON(TCTI_FAST_INDEX_OFFSET(0) != -TCTI_TLB_FAST_OFFSET);
+QEMU_BUILD_BUG_ON(TCTI_FAST_INDEX_OFFSET(1) != -TCTI_TLB_FAST_OFFSET - 16);
+QEMU_BUILD_BUG_ON(TCTI_TLB_FAST_INDEXES > NB_MMU_MODES);
+QEMU_BUILD_BUG_ON(offsetof(CPUTLBDescFast, mask) != 0);
+QEMU_BUILD_BUG_ON(offsetof(CPUTLBDescFast, table) != 8);
+QEMU_BUILD_BUG_ON(offsetof(CPUTLBEntry, addr_read) != 0);
+QEMU_BUILD_BUG_ON(offsetof(CPUTLBEntry, addr_write) != 8);
+QEMU_BUILD_BUG_ON(offsetof(CPUTLBEntry, addend) != 0x18);
+QEMU_BUILD_BUG_ON(CPU_TLB_ENTRY_BITS != 5);
+
+typedef const void * const TCTILdstGadgets[TCTI_LDST_REGS][TCTI_LDST_REGS];
+
+/* The gadgets for one kind of guest access. */
+typedef struct TCTILdst {
+    TCTILdstGadgets *slowpath;
+    TCTILdstGadgets *aligned;
+    TCTILdstGadgets *unaligned;
+} TCTILdst;
+
+#define TCTI_LDST(name) { \
+    { &gadget_ ## name ## _slowpath_a32, \
+      gadget_ ## name ## _aligned_a32, \
+      gadget_ ## name ## _unaligned_a32 }, \
+    { &gadget_ ## name ## _slowpath_a64, \
+      gadget_ ## name ## _aligned_a64, \
+      gadget_ ## name ## _unaligned_a64 }, \
+}
+
+/* Bytes are always aligned. */
+#define TCTI_LDST_BYTE(name) { \
+    { &gadget_ ## name ## _slowpath_a32, \
+      gadget_ ## name ## _aligned_a32, \
+      gadget_ ## name ## _aligned_a32 }, \
+    { &gadget_ ## name ## _slowpath_a64, \
+      gadget_ ## name ## _aligned_a64, \
+      gadget_ ## name ## _aligned_a64 }, \
+}
+
+static void tcti_out_qemu_ldst(TCGContext *s, const TCTILdst ldst[2],
+                               TCGReg data, TCGReg addr, MemOpIdx oi)
+{
+    const TCTILdst *l = &ldst[s->addr_type != TCG_TYPE_I32];
+    MemOp opc = get_memop(oi);
+    MemOp s_bits = opc & MO_SIZE;
+    unsigned idx = get_mmuidx(oi);
+    TCGAtomAlign aa;
+    TCTILdstGadgets *gadgets = l->slowpath;
+
+    // TCG swaps for us, as we said that we can't.
+    tcg_debug_assert(!(opc & MO_BSWAP));
+    tcg_debug_assert(data < TCTI_LDST_REGS && addr < TCTI_LDST_REGS);
+
+    aa = atom_and_align_for_opc(s, opc,
+                                have_lse2 ? MO_ATOM_WITHIN16
+                                          : MO_ATOM_IFALIGN,
+                                false);
+
+    // The fast paths can check for no alignment and for natural alignment. An
+    // alignment in between counts as natural; the helper takes care of the rest.
+    if (idx < TCTI_TLB_FAST_INDEXES &&
+        TARGET_PAGE_BITS == TCTI_TLB_PAGE_BITS && aa.align <= s_bits) {
+        gadgets = aa.align ? &l->aligned[idx] : &l->unaligned[idx];
+    }
+
+    tcg_out_gadget(s, (*gadgets)[data][addr]);
+    tcg_out64(s, oi);
+}
+
+static void tgen_qemu_ld(TCGContext *s, TCGType type, TCGReg data,
+                         TCGReg addr, MemOpIdx oi)
+{
+    static const TCTILdst loads[MO_SSIZE + 1][2] = {
+        [MO_UB] = TCTI_LDST_BYTE(qemu_ld_ub),
+        [MO_SB] = TCTI_LDST_BYTE(qemu_ld_sb),
+        [MO_UW] = TCTI_LDST(qemu_ld_uw),
+        [MO_SW] = TCTI_LDST(qemu_ld_sw),
+        [MO_UL] = TCTI_LDST(qemu_ld_ul),
+        [MO_SL] = TCTI_LDST(qemu_ld_sl),
+        [MO_UQ] = TCTI_LDST(qemu_ld_uq),
+    };
+    MemOp opc = get_memop(oi) & MO_SSIZE;
+
+    tcg_debug_assert(loads[opc][0].slowpath);
+    tcti_out_qemu_ldst(s, loads[opc], data, addr, oi);
+}
+
+static const TCGOutOpQemuLdSt outop_qemu_ld = {
+    .base.static_constraint = C_O1_I1(r, r),
+    .out = tgen_qemu_ld,
+};
+
+static void tgen_qemu_st(TCGContext *s, TCGType type, TCGReg data,
+                         TCGReg addr, MemOpIdx oi)
+{
+    static const TCTILdst stores[MO_64 + 1][2] = {
+        [MO_8]  = TCTI_LDST_BYTE(qemu_st_ub),
+        [MO_16] = TCTI_LDST(qemu_st_uw),
+        [MO_32] = TCTI_LDST(qemu_st_ul),
+        [MO_64] = TCTI_LDST(qemu_st_uq),
+    };
+    MemOp opc = get_memop(oi) & MO_SIZE;
+
+    tcg_debug_assert(opc <= MO_64);
+    tcti_out_qemu_ldst(s, stores[opc], data, addr, oi);
+}
+
+static const TCGOutOpQemuLdSt outop_qemu_st = {
+    .base.static_constraint = C_O0_I2(r, r),
+    .out = tgen_qemu_st,
+};
+
+/**
+ * Operations that we leave to TCG, which expands them or calls a helper.
+ */
+
+#define TCTI_NOT_IMPLEMENTED(kind, op) \
+    static const kind outop_ ## op = { \
+        .base.static_constraint = C_NotImplemented, \
+    }
+
+TCTI_NOT_IMPLEMENTED(TCGOutOpUnary,     ctpop);
+TCTI_NOT_IMPLEMENTED(TCGOutOpUnary,     revbit8);
+TCTI_NOT_IMPLEMENTED(TCGOutOpBinary,    mulsh);
+TCTI_NOT_IMPLEMENTED(TCGOutOpBinary,    muluh);
+TCTI_NOT_IMPLEMENTED(TCGOutOpBinary,    smax);
+TCTI_NOT_IMPLEMENTED(TCGOutOpBinary,    smin);
+TCTI_NOT_IMPLEMENTED(TCGOutOpBinary,    umax);
+TCTI_NOT_IMPLEMENTED(TCGOutOpBinary,    umin);
+TCTI_NOT_IMPLEMENTED(TCGOutOpDivRem,    divs2);
+TCTI_NOT_IMPLEMENTED(TCGOutOpDivRem,    divu2);
+TCTI_NOT_IMPLEMENTED(TCGOutOpExtract2,  extract2);
+TCTI_NOT_IMPLEMENTED(TCGOutOpLea,       lea);
+TCTI_NOT_IMPLEMENTED(TCGOutOpMul2,      muls2);
+TCTI_NOT_IMPLEMENTED(TCGOutOpMul2,      mulu2);
+TCTI_NOT_IMPLEMENTED(TCGOutOpQemuLdSt2, qemu_ld2);
+TCTI_NOT_IMPLEMENTED(TCGOutOpQemuLdSt2, qemu_st2);
 
 /* Test if a constant matches the constraint. */
 static bool tcg_target_const_match(int64_t val, int ct,
                                    TCGType type, TCGCond cond, int vece)
 {
-    return ct & TCG_CT_CONST;
+    return false;
 }
 
 static void tcg_out_nop_fill(tcg_insn_unit *p, int count)
@@ -1619,21 +1444,14 @@ static void tcg_out_vec_op(TCGContext *s, TCGOpcode opc, unsigned vecl, unsigned
     w2 = args[2] - TCG_REG_V16;
     w3 = args[3] - TCG_REG_V16;
 
-    // Argument shortcuts, as signed.
-    int64_t signed_offset_arg = (int32_t)args[2];
-
     switch (opc) {
 
-    // Load memory -> vector: followed by a 64-bit offset immediate
     case INDEX_op_ld_vec:
-        tcg_out_binary_dq_gadget(s, ldr, is_v128, w0, r1);
-        tcg_out64(s, signed_offset_arg);
+        tcg_out_ld(s, type, r0, r1, r2);
         break;
-    
-    // Store memory -> vector: followed by a 64-bit offset immediate
+
     case INDEX_op_st_vec:
-        tcg_out_binary_dq_gadget(s, str, is_v128, w0, r1);
-        tcg_out64(s, signed_offset_arg);
+        tcg_out_st(s, type, r0, r1, r2);
         break;
 
     // Duplciate memory to all vector elements.
@@ -1655,11 +1473,11 @@ static void tcg_out_vec_op(TCGContext *s, TCGOpcode opc, unsigned vecl, unsigned
         break;
 
     case INDEX_op_neg_vec: // optional
-        tcg_out_binary_vector_gadget(s, neg, vece, w0, w1);
+        tcg_out_sized_gadget_with_scalar(s, neg, binary, is_scalar, vece, w0, w1);
         break;
 
     case INDEX_op_abs_vec: // optional
-        tcg_out_binary_vector_gadget(s, abs, vece, w0, w1);
+        tcg_out_sized_gadget_with_scalar(s, abs, binary, is_scalar, vece, w0, w1);
         break;
 
     case INDEX_op_and_vec: // optional
@@ -2050,25 +1868,34 @@ static void tcg_out_dupi_vec(TCGContext *s, TCGType type, unsigned vece, TCGReg 
 static bool tcg_out_dup_vec(TCGContext *s, TCGType type, unsigned vece, TCGReg rd, TCGReg rs)
 {
     // Compute the gadget index for the relevant vector register.
-    TCGReg wd = rd - (TCG_REG_V16);
+    TCGReg wd = rd - TCG_REG_V16;
 
-    // Emit a DUP gadget to handles the operation.
-    tcg_out_binary_vector_gadget(s, dup, vece, wd, rs);
+    // There is nothing to duplicate if the element is as large as the vector.
+    if (type == TCG_TYPE_V64 && vece == MO_64) {
+        return tcg_out_mov(s, TCG_TYPE_I64, rd, rs);
+    }
+
+    // The source may be a general purpose register, or the lowest element of a vector.
+    if (rs < TCG_REG_V0) {
+        tcg_out_binary_vector_gadget(s, dup, vece, wd, rs);
+    } else {
+        tcg_out_binary_vector_gadget(s, dupe, vece, wd, rs - TCG_REG_V16);
+    }
     return true;
 }
 
 static bool tcg_out_dupm_vec(TCGContext *s, TCGType type, unsigned vece, TCGReg r, TCGReg base, intptr_t offset)
 {
-    int64_t extended_offset = (int32_t)offset;
-
-    // Convert the register into a simple register number for our gadgets.
-    r = r - TCG_REG_V16;
+    if (type == TCG_TYPE_V64 && vece == MO_64) {
+        tcg_out_ld(s, TCG_TYPE_V64, r, base, offset);
+        return true;
+    }
 
     // Emit a DUPM gadget...
-    tcg_out_binary_vector_gadget(s, dupm, vece, r, base);
+    tcg_out_binary_vector_gadget(s, dupm, vece, r - TCG_REG_V16, base);
 
     // ... and emit its int64 immediate offset.
-    tcg_out64(s, extended_offset);
+    tcg_out64(s, offset);
 
     return true;
 }
@@ -2080,9 +1907,6 @@ static bool tcg_out_dupm_vec(TCGContext *s, TCGType type, unsigned vece, TCGReg 
 
 static void tcg_target_init(TCGContext *s)
 {
-    /* The current code uses uint8_t for tcg operations. */
-    tcg_debug_assert(tcg_op_defs_max <= UINT8_MAX);
-
     // Registers available for each type of operation.
     tcg_target_available_regs[TCG_TYPE_I32]  = TCG_MASK_GP_REGISTERS;
     tcg_target_available_regs[TCG_TYPE_I64]  = TCG_MASK_GP_REGISTERS;
@@ -2090,7 +1914,7 @@ static void tcg_target_init(TCGContext *s)
     tcg_target_available_regs[TCG_TYPE_V128] = TCG_MASK_VECTOR_REGISTERS;
 
     TCGReg unclobbered_registers[] = {
-        // We don't use registers R16+ in our runtime, so we'll not bother protecting them.
+        // The register allocator doesn't use R16+, so we'll not bother protecting them.
         TCG_REG_R16, TCG_REG_R17, TCG_REG_R18, TCG_REG_R19,
         TCG_REG_R20, TCG_REG_R21, TCG_REG_R22, TCG_REG_R23,
         TCG_REG_R24, TCG_REG_R25, TCG_REG_R26, TCG_REG_R27,
@@ -2114,15 +1938,17 @@ static void tcg_target_init(TCGContext *s)
     s->reserved_regs = 0;
     tcg_regset_set_reg(s->reserved_regs, TCG_REG_CALL_STACK);
 
-    /* We use negative offsets from "sp" so that we can distinguish
-       stores that might pretend to be call arguments.  */
-    tcg_set_frame(s, TCG_REG_CALL_STACK, -CPU_TEMP_BUF_NLONGS * sizeof(long), CPU_TEMP_BUF_NLONGS * sizeof(long));
+    /* The call arguments come first, followed by the temp storage. */
+    tcg_set_frame(s, TCG_REG_CALL_STACK, TCG_STATIC_CALL_ARGS_SIZE, TCG_STATIC_FRAME_SIZE);
 }
 
 /* Generate global QEMU prologue and epilogue code. */
-static inline void tcg_target_qemu_prologue(TCGContext *s)
+static void tcg_target_qemu_prologue(TCGContext *s)
 {
-    // No prologue; as we're interpreted.
+    // There's no prologue, as we're interpreted. The epilogue is where goto_ptr
+    // goes if there is no next TB; it's no different from an exit_tb of 0.
+    tcg_code_gen_epilogue = tcg_splitwx_to_rx(s->code_ptr);
+    tcg_out_exit_tb(s, 0);
 }
 
 static void tcg_out_tb_start(TCGContext *s)
@@ -2132,7 +1958,7 @@ static void tcg_out_tb_start(TCGContext *s)
 
 bool tcg_target_has_memory_bswap(MemOp memop)
 {
-    return true;
+    return false;
 }
 
 /**
@@ -2145,27 +1971,38 @@ __thread uintptr_t tcti_call_return_address;
 /* Dispatch the bytecode stream contained in our translation buffer. */
 uintptr_t QEMU_DISABLE_CFI tcg_qemu_tb_exec(CPUArchState *env, const void *v_tb_ptr)
 {
-    // Create our per-CPU temporary storage.
-    long tcg_temps[CPU_TEMP_BUF_NLONGS];
+    // Create our per-CPU temporary storage. TCG never reads what it didn't write,
+    // so don't let the compiler clear all of it each time that we get here.
+    QEMU_UNINITIALIZED
+    uint64_t stack[(TCG_STATIC_CALL_ARGS_SIZE + TCG_STATIC_FRAME_SIZE) / sizeof(uint64_t)];
 
-    uint64_t return_value = 0;
-    uintptr_t sp_value    = (uintptr_t)(tcg_temps + CPU_TEMP_BUF_NLONGS);
-    uintptr_t pc_mirror   = (uintptr_t)&tcti_call_return_address;
+    // Everything the code below needs, so that it can do with a single register.
+    struct {
+        CPUArchState *env;
+        void *sp;
+        uintptr_t *return_address;
+        const void *tb_ptr;
+        uintptr_t return_value;
+    } state = {
+        .env = env,
+        .sp = stack,
+        .return_address = &tcti_call_return_address,
+        .tb_ptr = v_tb_ptr,
+    };
 
     // Ensure our target configuration hasn't changed.
-    tcti_assert(TCG_AREG0 == TCG_REG_R14);
-    tcti_assert(TCG_REG_CALL_STACK == TCG_REG_R15);
+    QEMU_BUILD_BUG_ON(TCG_AREG0 != TCG_REG_R14);
+    QEMU_BUILD_BUG_ON(TCG_REG_CALL_STACK != TCG_REG_R15);
 
-    asm(
+    asm volatile(
         // Our threaded-dispatch prologue needs to set up things for our machine to run.
         // This means:
         //   - Set up TCG_AREG0 (R14) to point to our architectural state.
         //   - Set up TCG_REG_CALL_STACK (R15) to point to our temporary buffer.
+        //   - Point x25 to where the return address goes during helper calls.
         //   - Point x28 (our bytecode "instruction pointer") to the relevant stream address.
-        "ldr x14, %[areg0]\n"
-        "ldr x15, %[sp_value]\n"
-        "ldr x25, %[pc_mirror]\n"
-        "ldr x28, %[start_tb_ptr]\n"
+        "ldp x14, x15, [%[state]]\n"
+        "ldp x25, x28, [%[state], #16]\n"
 
         // To start our code, we'll -call- the gadget at the first bytecode pointer.
         // Note that we call/branch-with-link, here; so our TB_EXIT gadget can RET in order
@@ -2173,25 +2010,30 @@ uintptr_t QEMU_DISABLE_CFI tcg_qemu_tb_exec(CPUArchState *env, const void *v_tb_
         "ldr x27, [x28], #8\n"
         "blr x27\n"
 
-        // Finally, we'll copy out our final return value.
-        "str x0, %[return_value]\n"
+        // Finally, we'll copy out our final return value. We didn't list the register
+        // with the state as clobbered, so neither the gadgets nor C code changed it.
+        "str x0, [%[state], #32]\n"
 
-        : [return_value] "=m" (return_value)
+        :
+        : [state] "r" (&state)
 
-        : [areg0]        "m"  (env),
-          [sp_value]     "m"  (sp_value),
-          [start_tb_ptr] "m"  (v_tb_ptr),
-          [pc_mirror]    "m"  (pc_mirror)
-
-        // We touch _every_ one of the lower registers, as we use these to execute directly.
+        // We touch _every_ one of the lower registers, as we use these to execute directly;
+        // and all vector registers that a helper may touch or that we allocate.
         : "x0", "x1",  "x2",  "x3",  "x4",  "x5",  "x6",  "x7",
           "x8", "x9", "x10", "x11", "x12", "x13", "x14", "x15",
 
-        // We also use x26/x27 for temporary values, and x28 as our bytecode poitner.
-        "x25", "x26", "x27", "x28", "cc", "memory"
+        // The gadgets may call into C.
+          "x16", "x17", "x30",
+          "v0",  "v1",  "v2",  "v3",  "v4",  "v5",  "v6",  "v7",
+          "v16", "v17", "v18", "v19", "v20", "v21", "v22", "v23",
+          "v24", "v25", "v26", "v27", "v28", "v29", "v30", "v31",
+
+        // We also use x23-x24 and x26-x27 for temporary values, x25 to find our
+        // return address, and x28 as our bytecode pointer.
+          "x23", "x24", "x25", "x26", "x27", "x28", "cc", "memory"
     );
 
-    return return_value;
+    return state.return_value;
 }
 
 
@@ -2229,16 +2071,17 @@ int print_insn_tcti(bfd_vma addr, disassemble_info *info)
         symbol_name[sizeof(symbol_name) - 1] = 0;
         info->fprintf_func(info->stream, "%s", symbol_name);
     } else {
-        info->fprintf_func(info->stream, "%016lx", block);
+        info->fprintf_func(info->stream, "%016" PRIx64, block);
     }
 
 #else
-    info->fprintf_func(info->stream, "%016lx", block);
+    info->fprintf_func(info->stream, "%016" PRIx64, block);
 #endif
 
     return sizeof(block);
 }
 
+/* The gadgets for guest accesses contain their slow path. */
 static bool tcg_out_qemu_ld_slow_path(TCGContext *s, TCGLabelQemuLdst *l)
 {
     g_assert_not_reached();

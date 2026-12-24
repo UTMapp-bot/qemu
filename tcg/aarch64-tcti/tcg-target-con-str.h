@@ -11,10 +11,4 @@
 REGS('r', TCG_MASK_GP_REGISTERS)
 REGS('w', TCG_MASK_VECTOR_REGISTERS)
 
-/*
- * Define constraint letters for constants:
- * CONST(letter, TCG_CT_CONST_* bit set)
- */
-
-// Simple 64-bit immediates.
-CONST('I', 0xFFFFFFFFFFFFFFFF)
+/* There are no gadgets that take a constant from the register allocator. */

@@ -12,13 +12,18 @@ Since TCG-TCI is optimized for sets of 16 GP registers and aarch64 has 30, we co
 
 | Regs    | Use                   |
 | :------ | :-------------------- |
-| x1-x15  | Guest Registers       |
+| x0-x13  | Guest Registers       |
+| x14     | env (TCG_AREG0)       |
+| x15     | TCG stack             |
+| x23     | TCTI temporary        |
 | x24     | TCTI temporary        |
 | x25     | saved IP during call  |
 | x26     | TCTI temporary        |
 | x27     | TCTI temporary        |
 | x28     | Thread-stream pointer |
 | x30     | Link register         |
+| v16-v31 | Guest Vector Registers |
+| NZCV    | carry, comparisons    |
 | SP      | Stack Pointer, host   |
 | PC      | Program Counter, host |
 
@@ -45,36 +50,53 @@ br x27
 
 ## Calling into QEMU's C codebase
 
-When calling into C, we lose control over which registers are used. Accordingly, we'll need to save
-registers relevant to TCTI:
+When calling into C, we lose control over which registers are used. TCG knows that a call clobbers
+x0-x13 and v16-v31, so we only have to save the registers with a fixed purpose:
 
 ```asm
-str x25,      [sp, #-16]!
 stp x14, x15, [sp, #-16]!
-stp x12, x13, [sp, #-16]!
-stp x10, x11, [sp, #-16]!
-stp x8,  x9,  [sp, #-16]!
-stp x6,  x7,  [sp, #-16]!
-stp x4,  x5,  [sp, #-16]!
-stp x2,  x3,  [sp, #-16]!
-stp x0,  x1,  [sp, #-16]!
 stp x28, lr,  [sp, #-16]!
 ```
 
 Upon returning to the gadget stream, we'll then restore them.
 
 ```asm
-ldp x28, lr, [sp], #16
-ldp x0,  x1, [sp], #16
-ldp x2,  x3, [sp], #16
-ldp x4,  x5, [sp], #16
-ldp x6,  x7, [sp], #16
-ldp x8,  x9, [sp], #16
-ldp x10, x11, [sp], #16
-ldp x12, x13, [sp], #16
+ldp x28, lr,  [sp], #16
 ldp x14, x15, [sp], #16
-ldr x25,      [sp], #16
 ```
+
+TCG passes helper arguments in x0-x7, as the ABI does. There is no support for arguments on the stack.
+
+## 32-bit values
+
+The upper half of a register that holds a 32-bit value is undefined. Gadgets either operate on `W`
+registers, or produce a result whose lower half does not depend on the upper half of their inputs.
+
+## Carry and comparisons
+
+A gadget only changes NZCV if that is its output, so flags survive from one gadget to the next.
+
+- `addco`, `addcio`, `subbo` and `subbio` leave their carry there for `addci`, `addcio`, `subbi` and
+  `subbio`. As usual on AArch64, the flag is the inverse of a borrow.
+- `negsetcond` and `movcond` are a `cmp` gadget, followed by one that uses the flags.
+
+## Guest memory accesses
+
+`qemu_ld` and `qemu_st` each have these gadgets per `Rd`, `Rn`; for 32-bit and 64-bit guest addresses:
+
+- _slowpath_ calls the C helper.
+- _aligned_ and _unaligned_ look up the address in the TLB, and jump to _slowpath_ on a miss.
+  _aligned_ also takes a misaligned address as a miss.
+
+All of them are followed by the MemOpIdx in the bytecode stream.
+
+The fast paths have the offset of the TLB from env built in, so there is one set for each of the
+lowest eight MMU indexes. They also assume 4K pages. Everything else uses _slowpath_, as do accesses
+that need an alignment larger than their size. The generator has its own idea of the offset, which
+depends on whether QEMU is built with plugins; `tcg-target.c.inc` checks it at compile time.
+
+There are no byte-swapping accesses, as `tcg_target_has_memory_bswap()` tells TCG to swap in a
+register instead.
 
 ## TCG Operations
 
@@ -398,37 +420,19 @@ ldrsw x27, [x28], #4
 str Xd, [Xn, x27]
 ```
 
-### qemu_ld_i32
+### qemu_ld
 
-Loads 32b from _guest_ memory to register.
-
-**IR Format**: `ld Rd, <foreign/guest pointer>, <memory operation>`  
-**Gadget type:** thunk per `Rd` into C impl?
-
-### qemu_ld_i64
-
-Loads 64b from _guest_ memory to register.
+Loads from _guest_ memory to register. See above.
 
 **IR Format**: `ld Rd, <foreign/guest pointer>, <memory operation>`  
-**Gadget type:** thunk per `Rd` into C impl?
+**Gadget type:** gadget per `Rd`, `Rn` (196), size, alignment, address width and MMU index
 
-### qemu_st_i32
+### qemu_st
 
-Stores 32b from a register to _guest_ memory.
-
-**IR Format**: `st Rd, <foreign/guest pointer>, <memory operation>`  
-**Gadget type:** thunk per `Rd` into C impl
-
-### qemu_st_i64
-
-Stores 64b from a register to _guest_ memory.
+Stores from a register to _guest_ memory. See above.
 
 **IR Format**: `st Rd, <foreign/guest pointer>, <memory operation>`  
-**Gadget type:** thunk per `Rd` into C impl?
-
-#### Note
-
-See note on `qemu_ld_i32`.
+**Gadget type:** gadget per `Rd`, `Rn` (196), size, alignment, address width and MMU index
 
 ### add_i32
 
@@ -808,13 +812,33 @@ Rotates a 64-bit number right.
 ror Xd, Xn, Xm
 ```
 
-### deposit_i32
+### deposit
 
-Optional; not currently implementing.
+Replaces a bitfield of `Rd`.
 
-### deposit_i64
+**IR Format**: `deposit Rd, Rd, Rn, <offset>, <length>`  
+**Gadget type:** gadget per `Rd`, `Rn` (256); the mask and the shift count are immediates
 
-Optional; not currently implementing.
+```asm
+ldp     x26, x27, [x28], #16
+lsl     x27, Xn, x27
+and     x27, x27, x26
+bic     Xd, Xd, x26
+orr     Xd, Xd, x27
+```
+
+### extract / sextract
+
+Extracts a bitfield. A field of 8, 16 or 32 bits at offset 0 uses the `ext` gadgets instead.
+
+**IR Format**: `extract Rd, Rn, <offset>, <length>`  
+**Gadget type:** gadget per `Rd`, `Rn` (256); both shift counts are immediates
+
+```asm
+ldp     x26, x27, [x28], #16
+lsl     Xd, Xn, x26
+lsr     Xd, Xd, x27
+```
 
 ### ext8s_i32
 
@@ -1007,20 +1031,31 @@ rev     Xd, Xn
 
 ### exit_tb
 
-Exits the translation block. Has no gadget; but instead inserts the address of the translation block epilogue.
+Exits the translation block, with an immediate as the return value.
 
+**IR Format**: `exit_tb <return value>`  
+**Gadget type:** single
+
+```asm
+ldr     x0, [x28], #8
+ret
+```
+
+### goto_ptr
+
+Continues with the bytecode that `Rd` points to. If there is no next translation block,
+that's the "epilogue": an `exit_tb` with a return value of 0.
+
+**IR Format**: `goto_ptr Rd`  
+**Gadget type:** gadget per `Rd` (16)
+
+```asm
+mov     x28, Xd
+```
 
 ### mb
 
 Memory barrier.
 
 **IR Format**: `mb <type>`  
-**Gadget type:** gadget per type
-
-```asm
-# !!! TODO
-```
-
-#### Note
-
-We still need to look up out how to map QEMU MB types map to AArch64 ones. This might take nuance.
+**Gadget type:** gadget per type: `dmb ish`, `dmb ishst` or `dmb ishld`
