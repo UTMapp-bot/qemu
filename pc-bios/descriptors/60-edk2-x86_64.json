@@ -11,7 +11,7 @@
         },
         "nvram-template": {
             "filename": "@DATADIR@/edk2-i386-vars.fd",
-            "format": "raw"
+            "format": "qcow2"
         }
     },
     "targets": [
