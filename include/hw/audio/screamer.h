@@ -58,6 +58,8 @@ struct ScreamerState {
     QEMUTimer *tx_timer;    /* paces TX DMA at the sample rate */
     int64_t tx_last_ns;
     uint32_t tx_credit;     /* frames TX DMA may consume now */
+    uint32_t tx_burst;      /* frames it has consumed since the last tick */
+    bool tx_idle;           /* the channel program is not running */
 
     uint32_t bpos;
     uint32_t ppos;
