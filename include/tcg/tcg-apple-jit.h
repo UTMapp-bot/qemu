@@ -72,12 +72,12 @@ static __attribute__((__always_inline__)) void jit_write_protect(int enabled)
 
 #else /* defined(__aarch64__) && defined(CONFIG_DARWIN) */
 
-static __attribute__((__always_inline__)) bool jit_write_protect_supported(void)
+static inline bool jit_write_protect_supported(void)
 {
     return false;
 }
 
-static __attribute__((__always_inline__)) void jit_write_protect(int enabled)
+static inline void jit_write_protect(int enabled)
 {
 }
 
