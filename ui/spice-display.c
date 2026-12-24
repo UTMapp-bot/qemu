@@ -1268,6 +1268,9 @@ static void spice_gl_refresh(DisplayChangeListener *dcl)
     qemu_spice_gl_make_context_current(NULL, spice_gl_ctx);
     qemu_console_hw_update(dcl->con);
     if (ssd->gl_updates && ssd->have_surface) {
+#if defined(CONFIG_IOSURFACE)
+        spice_iosurface_blit(ssd, ssd->ds->texture, true);
+#endif
         qemu_spice_gl_block(ssd, true);
         glFlush();
         spice_gl_draw(ssd, 0, 0,
@@ -1283,11 +1286,7 @@ static void spice_gl_update(DisplayChangeListener *dcl,
 
     qemu_spice_gl_make_context_current(NULL, spice_gl_ctx);
     surface_gl_update_texture(ssd->gls, ssd->ds, x, y, w, h);
-#if defined(CONFIG_IOSURFACE)
-    if (!qemu_console_is_gl_blocked(ssd->dcl.con)) {
-        spice_iosurface_blit(ssd, ssd->ds->texture, true);
-    }
-#endif
+    /* spice_gl_refresh() shows it, once the client is done with a frame */
     ssd->gl_updates++;
 }
 
