@@ -227,3 +227,11 @@ apple_gfx_iosfc_unmap_memory(void *a, void *b, void *c, void *d, void *e, void *
 apple_gfx_iosfc_unmap_memory_region(void* mem, void *region) "unmapping @ %p from memory region %p"
 apple_gfx_iosfc_raise_irq(uint32_t vector) "vector=0x%x"
 
+# voodoo.c
+voodoo_reg_read(uint32_t reg, uint32_t val) "0x%03x -> 0x%08x"
+voodoo_reg_write(uint32_t chips, uint32_t reg, uint32_t val) "chips 0x%x: 0x%03x <- 0x%08x"
+voodoo_init_write(uint32_t reg, uint32_t val) "0x%03x <- 0x%08x"
+voodoo_init_enable(uint32_t val) "0x%08x"
+voodoo_swap(uint32_t cmd, int64_t frame, uint32_t front) "command 0x%x frame %" PRId64 " front %u"
+voodoo_abort(void) "dropping the queue"
+voodoo_display(bool on) "%d"
