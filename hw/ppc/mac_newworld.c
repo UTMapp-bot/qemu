@@ -50,6 +50,7 @@
 #include "qemu/datadir.h"
 #include "qemu/units.h"
 #include "qapi/error.h"
+#include "qapi/visitor.h"
 #include "exec/target_page.h"
 #include "hw/ppc/ppc.h"
 #include "hw/core/qdev-properties.h"
@@ -107,6 +108,7 @@ struct Core99MachineState {
     MachineState parent;
 
     Core99ViaConfig via_config;
+    uint32_t cpu_mhz;
 };
 
 static void fw_cfg_boot_set(void *opaque, const char *boot_device,
@@ -505,8 +507,12 @@ static void ppc_core99_init(MachineState *machine)
         fw_cfg_add_i32(fw_cfg, FW_CFG_PPC_KVM_PID, getpid());
     }
     fw_cfg_add_i32(fw_cfg, FW_CFG_PPC_TBFREQ, tbfreq);
-    /* Mac OS X requires a "known good" clock-frequency value; pass it one. */
-    fw_cfg_add_i32(fw_cfg, FW_CFG_PPC_CLOCKFREQ, CLOCKFREQ);
+    /*
+     * Mac OS X requires a "known good" clock-frequency value; pass it one.
+     * The guest only shows it, the time comes from the time base.
+     */
+    fw_cfg_add_i32(fw_cfg, FW_CFG_PPC_CLOCKFREQ,
+                   core99_machine->cpu_mhz * 1000000);
     fw_cfg_add_i32(fw_cfg, FW_CFG_PPC_BUSFREQ, BUSFREQ);
     fw_cfg_add_i32(fw_cfg, FW_CFG_PPC_NVRAM_ADDR, nvram_addr);
 
@@ -565,6 +571,27 @@ static int core99_kvm_type(MachineState *machine, const char *arg)
     return 2;
 }
 
+static void core99_get_cpu_mhz(Object *obj, Visitor *v, const char *name,
+                               void *opaque, Error **errp)
+{
+    visit_type_uint32(v, name, &CORE99_MACHINE(obj)->cpu_mhz, errp);
+}
+
+static void core99_set_cpu_mhz(Object *obj, Visitor *v, const char *name,
+                               void *opaque, Error **errp)
+{
+    uint32_t value;
+
+    if (!visit_type_uint32(v, name, &value, errp)) {
+        return;
+    }
+    if (value < 100 || value > 4000) {
+        error_setg(errp, "%s must be between 100 and 4000", name);
+        return;
+    }
+    CORE99_MACHINE(obj)->cpu_mhz = value;
+}
+
 static void core99_machine_class_init(ObjectClass *oc, const void *data)
 {
     MachineClass *mc = MACHINE_CLASS(oc);
@@ -587,6 +614,13 @@ static void core99_machine_class_init(ObjectClass *oc, const void *data)
     mc->default_ram_id = "ppc_core99.ram";
     mc->ignore_boot_device_suffixes = true;
     fwc->get_dev_path = core99_fw_dev_path;
+
+    object_class_property_add(oc, "cpu-mhz", "uint32", &uint32_type_info,
+                              core99_get_cpu_mhz, core99_set_cpu_mhz,
+                              NULL, NULL);
+    object_class_property_set_description(oc, "cpu-mhz",
+        "CPU speed in MHz that the guest is told, has no effect on the "
+        "emulation");
 }
 
 static char *core99_get_via_config(Object *obj, Error **errp)
@@ -633,6 +667,8 @@ static void core99_instance_init(Object *obj)
     object_property_set_description(obj, "via",
                                     "Set VIA configuration. "
                                     "Valid values are cuda, pmu and pmu-adb");
+
+    cms->cpu_mhz = CLOCKFREQ / 1000000;
 }
 
 static const TypeInfo core99_machine_info = {
