@@ -74,7 +74,7 @@ static const char *s_spk = "screamer";
  * what the Mac OS 9 driver does with VM off (>= 1 GB RAM): one 4 KiB page.
  */
 #define SCREAMER_FIFO_FRAMES 128
-#define SCREAMER_TX_TICK_NS  (1 * SCALE_MS)
+#define SCREAMER_TICK_NS     (1 * SCALE_MS)
 /*
  * Within a transfer, a late tick may catch up on frames that are already
  * due, up to this bound so one long host stall cannot drain a guest ring.
@@ -152,12 +152,18 @@ static bool screamer_dma_stopping(DBDMA_channel *ch)
            !(ch->regs[DBDMA_CONTROL] & RUN);
 }
 
-static void pmac_screamer_tx_transfer(ScreamerState *s, uint32_t limit)
+/*
+ * Move the frames that are due. TX DMA only ever runs from this timer:
+ * dma_end() makes DBDMA start the next descriptor at once, so completing
+ * one from the callback that starts it would nest them.
+ */
+static void screamer_tx_timer_cb(void *opaque)
 {
+    ScreamerState *s = opaque;
     DBDMA_io *io = &s->io;
     uint32_t frames;
 
-    screamer_tx_credit_update(s, limit);
+    screamer_tx_credit_update(s, SCREAMER_TX_MAX_CREDIT);
     frames = MIN(io->len >> s->shift, s->tx_credit);
 
     if (frames) {
@@ -181,32 +187,25 @@ static void pmac_screamer_tx_transfer(ScreamerState *s, uint32_t limit)
     if (io->len == 0) {
         SCREAMER_DPRINTF("-> End of transfer\n");
         io->dma_end(io);
-    } else if (!timer_pending(s->tx_timer)) {
+    } else {
         timer_mod(s->tx_timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
-                               SCREAMER_TX_TICK_NS);
-    }
-}
-
-static void screamer_tx_timer_cb(void *opaque)
-{
-    ScreamerState *s = opaque;
-
-    if (s->io.len) {
-        SCREAMER_DPRINTF("Continue deferred transfer\n");
-        pmac_screamer_tx_transfer(s, SCREAMER_TX_MAX_CREDIT);
+                               SCREAMER_TICK_NS);
     }
 }
 
 static void pmac_screamer_tx(DBDMA_io *io)
 {
     ScreamerState *s = io->opaque;
+    /* An empty descriptor takes a tick, as a program can loop on one */
+    int64_t delay = io->len >> s->shift ? 0 : SCREAMER_TICK_NS;
 
     SCREAMER_DPRINTF("DMA TX transfer: addr %" HWADDR_PRIx
                      " len: %x\n", io->addr, io->len);
 
     memcpy(&s->io, io, sizeof(DBDMA_io));
     /* Time the channel spent idle only fills the FIFO */
-    pmac_screamer_tx_transfer(s, SCREAMER_FIFO_FRAMES);
+    screamer_tx_credit_update(s, SCREAMER_FIFO_FRAMES);
+    timer_mod(s->tx_timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + delay);
 }
 
 static void pmac_screamer_tx_flush(DBDMA_io *io)
@@ -273,13 +272,14 @@ static void pmac_screamer_rx(DBDMA_io *io)
 {
     ScreamerState *s = io->opaque;
     uint64_t frames = io->len >> s->shift;
+    int64_t delay = frames ? muldiv64(frames, NANOSECONDS_PER_SECOND, s->rate)
+                           : SCREAMER_TICK_NS;
 
     SCREAMER_DPRINTF("DMA RX transfer: addr %" HWADDR_PRIx
                      " len: %x\n", io->addr, io->len);
 
     memcpy(&s->rx_io, io, sizeof(DBDMA_io));
-    timer_mod(s->rx_timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
-                           muldiv64(frames, NANOSECONDS_PER_SECOND, s->rate));
+    timer_mod(s->rx_timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + delay);
 }
 
 static void pmac_screamer_rx_flush(DBDMA_io *io)
