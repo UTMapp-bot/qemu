@@ -33,6 +33,8 @@
 OBJECT_DECLARE_SIMPLE_TYPE(ScreamerState, SCREAMER)
 
 #define SCREAMER_BUFFER_SIZE 0x4000
+#define SCREAMER_NUM_REGS 6
+#define SCREAMER_NUM_CODEC_REGS 8
 
 struct ScreamerState {
     /*< private >*/
@@ -41,7 +43,6 @@ struct ScreamerState {
     /*< public >*/
     MemoryRegion mem;
     qemu_irq irq;
-    void *dbdma;
     qemu_irq dma_tx_irq;
     qemu_irq dma_rx_irq;
 
@@ -61,18 +62,17 @@ struct ScreamerState {
     uint32_t tx_burst;      /* frames it has consumed since the last tick */
     bool tx_idle;           /* the channel program is not running */
 
-    uint32_t bpos;
-    uint32_t ppos;
     uint32_t rate;
-    DBDMA_io io;
+    DBDMA_io *io;           /* TX transfer, valid while tx_timer is armed */
 
     QEMUTimer *rx_timer;    /* completes RX DMA at the sample rate */
-    DBDMA_io rx_io;
+    DBDMA_io *rx_io;        /* RX transfer, valid while rx_timer is armed */
 
-    uint32_t regs[6];
-    uint32_t codec_ctrl_regs[8];
+    uint32_t regs[SCREAMER_NUM_REGS];
+    uint32_t codec_ctrl_regs[SCREAMER_NUM_CODEC_REGS];
 };
 
-void macio_screamer_register_dma(ScreamerState *s, void *dbdma, int txchannel, int rxchannel);
+void macio_screamer_register_dma(ScreamerState *s, DBDMAState *dbdma,
+                                 int txchannel, int rxchannel);
 
 #endif

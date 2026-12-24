@@ -29,6 +29,7 @@
 #include "hw/core/irq.h"
 #include "hw/audio/screamer.h"
 #include "hw/core/qdev-properties.h"
+#include "migration/vmstate.h"
 #include "qemu/error-report.h"
 #include "qemu/timer.h"
 #include "hw/ppc/mac_dbdma.h"
@@ -187,7 +188,7 @@ static void screamer_tx_wait(ScreamerState *s)
 static void screamer_tx_timer_cb(void *opaque)
 {
     ScreamerState *s = opaque;
-    DBDMA_io *io = &s->io;
+    DBDMA_io *io = s->io;
     DBDMA_channel *ch = io->channel;
     uint32_t frames;
 
@@ -232,7 +233,6 @@ static void pmac_screamer_tx(DBDMA_io *io)
     SCREAMER_DPRINTF("DMA TX transfer: addr %" HWADDR_PRIx
                      " len: %x\n", io->addr, io->len);
 
-    memcpy(&s->io, io, sizeof(DBDMA_io));
     /* Time the channel spent idle only fills the FIFO */
     screamer_tx_credit_update(s, s->tx_idle ? SCREAMER_FIFO_FRAMES
                                             : SCREAMER_TX_MAX_CREDIT);
@@ -260,7 +260,6 @@ static void pmac_screamer_tx_flush(DBDMA_io *io)
      * same descriptor and send its frames twice.
      */
     if (screamer_dma_stopping(ch)) {
-        s->io.len = 0;
         s->tx_credit = MIN(s->tx_credit, SCREAMER_FIFO_FRAMES);
         s->tx_idle = true;
         timer_del(s->tx_timer);
@@ -276,7 +275,7 @@ static void pmac_screamer_tx_flush(DBDMA_io *io)
 static void screamer_rx_timer_cb(void *opaque)
 {
     ScreamerState *s = opaque;
-    DBDMA_io *io = &s->rx_io;
+    DBDMA_io *io = s->rx_io;
 
     /*
      * Only armed for a live transfer (flush and reset delete it); a
@@ -303,7 +302,6 @@ static void pmac_screamer_rx(DBDMA_io *io)
     SCREAMER_DPRINTF("DMA RX transfer: addr %" HWADDR_PRIx
                      " len: %x\n", io->addr, io->len);
 
-    memcpy(&s->rx_io, io, sizeof(DBDMA_io));
     timer_mod(s->rx_timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + delay);
 }
 
@@ -317,15 +315,20 @@ static void pmac_screamer_rx_flush(DBDMA_io *io)
 
     /* The guest is stopping the channel: abandon the pending transfer */
     if (screamer_dma_stopping(ch)) {
-        s->rx_io.len = 0;
         timer_del(s->rx_timer);
         ch->io.processing = false;
     }
 }
 
-void macio_screamer_register_dma(ScreamerState *s, void *dbdma, int txchannel, int rxchannel)
+void macio_screamer_register_dma(ScreamerState *s, DBDMAState *dbdma,
+                                 int txchannel, int rxchannel)
 {
-    s->dbdma = dbdma;
+    /*
+     * Transfers in progress are tracked in the channels, which migrate
+     * with the DBDMA controller.
+     */
+    s->io = &dbdma->channels[txchannel].io;
+    s->rx_io = &dbdma->channels[rxchannel].io;
     DBDMA_register_channel(dbdma, txchannel, s->dma_tx_irq,
                            pmac_screamer_tx, pmac_screamer_tx_flush, s);
     DBDMA_register_channel(dbdma, rxchannel, s->dma_rx_irq,
@@ -400,20 +403,15 @@ static void screamer_update_settings(ScreamerState *s)
 static void screamer_reset(DeviceState *dev)
 {
     ScreamerState *s = SCREAMER(dev);
-    
+
     memset(s->regs, 0, sizeof(s->regs));
     memset(s->codec_ctrl_regs, 0, sizeof(s->codec_ctrl_regs));
-    memset(&s->io, 0, sizeof(DBDMA_io));
 
     s->rate = 44100;
     screamer_update_settings(s);
 
-    s->bpos = 0;
-    s->ppos = 0;
-
     timer_del(s->tx_timer);
     timer_del(s->rx_timer);
-    memset(&s->rx_io, 0, sizeof(DBDMA_io));
     s->tx_last_ns = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
     s->tx_credit = 0;
     s->tx_burst = 0;
@@ -448,12 +446,10 @@ static void screamer_realizefn(DeviceState *dev, Error **errp)
     screamer_update_settings(s);
 }
 
-static void screamer_control_write(ScreamerState *s, uint32_t val)
+/* Basic rate selection */
+static void screamer_update_rate(ScreamerState *s)
 {
-    SCREAMER_DPRINTF("%s: val %" PRId32 "\n", __func__, val);
-        
-    /* Basic rate selection */
-    switch ((val & 0x700) >> 8) {
+    switch ((s->regs[SND_CTRL_REG] & 0x700) >> 8) {
     case 0x00:
         s->rate = 44100;
         break;
@@ -482,8 +478,14 @@ static void screamer_control_write(ScreamerState *s, uint32_t val)
 
     SCREAMER_DPRINTF("basic rate: %d\n", s->rate);
     screamer_update_settings(s);
-    
-    s->regs[0] = val;
+}
+
+static void screamer_control_write(ScreamerState *s, uint32_t val)
+{
+    SCREAMER_DPRINTF("%s: val %" PRId32 "\n", __func__, val);
+
+    s->regs[SND_CTRL_REG] = val;
+    screamer_update_rate(s);
 }
 
 static void screamer_codec_write(ScreamerState *s, hwaddr addr, uint64_t val)
@@ -601,6 +603,42 @@ static void screamer_initfn(Object *obj)
     sysbus_init_irq(d, &s->dma_rx_irq);
 }
 
+static int screamer_post_load(void *opaque, int version_id)
+{
+    ScreamerState *s = opaque;
+
+    s->tx_credit = MIN(s->tx_credit, SCREAMER_TX_MAX_CREDIT);
+    s->wpos = 0;
+    s->rpos = 0;
+    s->fill = 0;
+    /* Opens the voice with the guest's rate and volume */
+    screamer_update_rate(s);
+    return 0;
+}
+
+/*
+ * The descriptors in progress are part of the DBDMA channels' state. What
+ * is in the ring has been consumed as far as the guest can tell; those few
+ * milliseconds are not worth sending.
+ */
+static const VMStateDescription vmstate_screamer = {
+    .name = "screamer",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .post_load = screamer_post_load,
+    .fields = (const VMStateField[]) {
+        VMSTATE_UINT32_ARRAY(regs, ScreamerState, SCREAMER_NUM_REGS),
+        VMSTATE_UINT32_ARRAY(codec_ctrl_regs, ScreamerState,
+                             SCREAMER_NUM_CODEC_REGS),
+        VMSTATE_TIMER_PTR(tx_timer, ScreamerState),
+        VMSTATE_INT64(tx_last_ns, ScreamerState),
+        VMSTATE_UINT32(tx_credit, ScreamerState),
+        VMSTATE_BOOL(tx_idle, ScreamerState),
+        VMSTATE_TIMER_PTR(rx_timer, ScreamerState),
+        VMSTATE_END_OF_LIST()
+    }
+};
+
 static const Property screamer_properties[] = {
     DEFINE_AUDIO_PROPERTIES(ScreamerState, audio_be),
 };
@@ -611,6 +649,7 @@ static void screamer_class_init(ObjectClass *oc, const void *data)
 
     dc->realize = screamer_realizefn;
     device_class_set_legacy_reset(dc, screamer_reset);
+    dc->vmsd = &vmstate_screamer;
     device_class_set_props(dc, screamer_properties);
 }
 
