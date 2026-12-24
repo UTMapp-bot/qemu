@@ -42,6 +42,8 @@ typedef struct HVFGICv3State {
     GICv3State parent_obj;
     uint32_t size;
     void *state;
+    /* The state that is being loaded has the registers of the CPUs only */
+    bool only_cpu_regs;
 } HVFGICv3State;
 
 DECLARE_OBJ_CHECKERS(HVFGICv3State, HVFARMGICv3Class,
@@ -271,11 +273,10 @@ static void hvf_gicv3_put_cpu_el2(CPUState *cpu_state, run_on_cpu_data arg)
     }
 }
 
-static void hvf_gicv3_put_cpu(CPUState *cpu_state, run_on_cpu_data arg)
+static void hvf_gicv3_put_redist(CPUState *cpu_state, run_on_cpu_data arg)
 {
     uint32_t reg;
-    uint64_t reg64;
-    int i, num_pri_bits;
+    int i;
 
     /* Redistributor state */
     GICv3CPUState *c = arg.host_ptr;
@@ -311,8 +312,17 @@ static void hvf_gicv3_put_cpu(CPUState *cpu_state, run_on_cpu_data arg)
         hv_gic_set_redistributor_reg(vcpu,
             HV_GIC_REDISTRIBUTOR_REG_GICR_IPRIORITYR0 + i, reg);
     }
+}
+
+static void hvf_gicv3_put_cpu(CPUState *cpu_state, run_on_cpu_data arg)
+{
+    uint64_t reg64;
+    int num_pri_bits;
 
     /* CPU interface state */
+    GICv3CPUState *c = arg.host_ptr;
+    hv_vcpu_t vcpu = c->cpu->accel->fd;
+
     hv_gic_set_icc_reg(vcpu, HV_GIC_ICC_REG_SRE_EL1, c->icc_sre_el1);
 
     hv_gic_set_icc_reg(vcpu, HV_GIC_ICC_REG_CTLR_EL1,
@@ -374,6 +384,15 @@ static void hvf_gicv3_put(GICv3State *s)
 
     hvf_gicv3_check(s);
 
+    if (HVF_GICV3(s)->only_cpu_regs) {
+        HVF_GICV3(s)->only_cpu_regs = false;
+        for (ncpu = 0; ncpu < s->num_cpu; ncpu++) {
+            run_on_cpu(s->cpu[ncpu].cpu, hvf_gicv3_put_cpu,
+                       RUN_ON_CPU_HOST_PTR(&s->cpu[ncpu]));
+        }
+        return;
+    }
+
     reg = s->gicd_ctlr;
     hv_gic_set_distributor_reg(HV_GIC_DISTRIBUTOR_REG_GICD_CTLR, reg);
 
@@ -382,6 +401,7 @@ static void hvf_gicv3_put(GICv3State *s)
     for (ncpu = 0; ncpu < s->num_cpu; ncpu++) {
         run_on_cpu_data data;
         data.host_ptr = &s->cpu[ncpu];
+        run_on_cpu(s->cpu[ncpu].cpu, hvf_gicv3_put_redist, data);
         run_on_cpu(s->cpu[ncpu].cpu, hvf_gicv3_put_cpu, data);
     }
 
@@ -877,6 +897,39 @@ const VMStateDescription vmstate_gicv3_hvf = {
         VMSTATE_VBUFFER_ALLOC_UINT32(state,
                                      HVFGICv3State, 0, 0,
                                      size),
+        VMSTATE_END_OF_LIST()
+    },
+};
+
+static bool hvf_gic_kernel_state_needed(void *opaque)
+{
+    return false;
+}
+
+static int hvf_gic_kernel_state_post_load(void *opaque, int version_id)
+{
+    HVFGICv3State *gic = opaque;
+    int ret = hvf_gic_opaque_state_restore(opaque, version_id);
+
+    /* For hvf_gicv3_put(), which comes next */
+    gic->only_cpu_regs = ret == 0;
+    return ret;
+}
+
+/*
+ * How UTM's builds of QEMU 10.0 saved the same state, without the registers of
+ * the distributor and the redistributors next to it. Only for loading.
+ */
+const VMStateDescription vmstate_gicv3_hvf_kernel_state = {
+    .name = "arm_gicv3/kernel_state",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .needed = hvf_gic_kernel_state_needed,
+    .pre_load = hvf_gic_opaque_state_pre_load,
+    .post_load = hvf_gic_kernel_state_post_load,
+    .fields = (const VMStateField[]) {
+        VMSTATE_UINT32(size, HVFGICv3State),
+        VMSTATE_VBUFFER_ALLOC_UINT32(state, HVFGICv3State, 0, NULL, size),
         VMSTATE_END_OF_LIST()
     },
 };

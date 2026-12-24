@@ -33,3 +33,14 @@ const VMStateDescription vmstate_gicv3_hvf = {
         VMSTATE_END_OF_LIST()
     },
 };
+
+const VMStateDescription vmstate_gicv3_hvf_kernel_state = {
+    .name = "arm_gicv3/kernel_state",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .needed = needed_never,
+    .pre_load = cannot_load,
+    .fields = (const VMStateField[]) {
+        VMSTATE_END_OF_LIST()
+    },
+};
