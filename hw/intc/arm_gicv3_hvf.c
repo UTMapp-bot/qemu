@@ -181,7 +181,7 @@ static void hvf_dist_putbmp(GICv3State *s, hv_gic_distributor_reg_t offset,
          * the 1 bits.
          */
         if (clroffset != 0) {
-            reg = 0;
+            reg = ~0;
             hv_gic_set_distributor_reg(clroffset, reg);
             clroffset += 4;
         }
@@ -207,6 +207,18 @@ static void hvf_gicv3_check(GICv3State *s)
     }
 }
 
+/*
+ * Get the number of implemented list registers, the others can not be
+ * accessed. The EL2 state is migrated if c->num_list_regs is not 0.
+ */
+static void hvf_gicv3_get_num_list_regs(GICv3CPUState *c, hv_vcpu_t vcpu)
+{
+    uint64_t vtr;
+
+    hv_gic_get_ich_reg(vcpu, HV_GIC_ICH_REG_VTR_EL2, &vtr);
+    c->num_list_regs = extract64(vtr, ICH_VTR_EL2_LISTREGS_SHIFT, 5) + 1;
+}
+
 static void hvf_gicv3_put_cpu_el2(CPUState *cpu_state, run_on_cpu_data arg)
 {
     int num_pri_bits;
@@ -218,8 +230,10 @@ static void hvf_gicv3_put_cpu_el2(CPUState *cpu_state, run_on_cpu_data arg)
     hv_gic_set_ich_reg(vcpu, HV_GIC_ICH_REG_VMCR_EL2, c->ich_vmcr_el2);
     hv_gic_set_ich_reg(vcpu, HV_GIC_ICH_REG_HCR_EL2, c->ich_hcr_el2);
 
-    for (int i = 0; i < GICV3_LR_MAX; i++) {
-        hv_gic_set_ich_reg(vcpu, HV_GIC_ICH_REG_LR0_EL2, c->ich_lr_el2[i]);
+    hvf_gicv3_get_num_list_regs(c, vcpu);
+    for (int i = 0; i < c->num_list_regs; i++) {
+        hv_gic_set_ich_reg(vcpu, HV_GIC_ICH_REG_LR0_EL2 + i,
+                           c->ich_lr_el2[i]);
     }
 
     num_pri_bits = c->vpribits;
@@ -266,9 +280,6 @@ static void hvf_gicv3_put_cpu(CPUState *cpu_state, run_on_cpu_data arg)
     /* Redistributor state */
     GICv3CPUState *c = arg.host_ptr;
     hv_vcpu_t vcpu = c->cpu->accel->fd;
-
-    reg = c->gicr_waker;
-    hv_gic_set_redistributor_reg(vcpu, HV_GIC_REDISTRIBUTOR_REG_GICR_IGROUPR0, reg);
 
     reg = c->gicr_igroupr0;
     hv_gic_set_redistributor_reg(vcpu, HV_GIC_REDISTRIBUTOR_REG_GICR_IGROUPR0, reg);
@@ -424,8 +435,10 @@ static void hvf_gicv3_get_cpu_el2(CPUState *cpu_state, run_on_cpu_data arg)
     hv_gic_get_ich_reg(vcpu, HV_GIC_ICH_REG_VMCR_EL2, &c->ich_vmcr_el2);
     hv_gic_get_ich_reg(vcpu, HV_GIC_ICH_REG_HCR_EL2, &c->ich_hcr_el2);
 
-    for (int i = 0; i < GICV3_LR_MAX; i++) {
-        hv_gic_get_ich_reg(vcpu, HV_GIC_ICH_REG_LR0_EL2, &c->ich_lr_el2[i]);
+    hvf_gicv3_get_num_list_regs(c, vcpu);
+    for (int i = 0; i < c->num_list_regs; i++) {
+        hv_gic_get_ich_reg(vcpu, HV_GIC_ICH_REG_LR0_EL2 + i,
+                           &c->ich_lr_el2[i]);
     }
 
     num_pri_bits = c->vpribits;
@@ -597,20 +610,50 @@ static void hvf_gicv3_get(GICv3State *s)
     }
 }
 
+/*
+ * Older Hypervisor.framework versions make the interrupt pending but do not
+ * have a vCPU that is running guest code look at it before its next exit,
+ * which can be a timer tick away.  Exit the vCPU the SPI is routed to, or
+ * every one for a 1-of-N route.
+ */
+static void hvf_gicv3_kick_spi_target(GICv3State *s, uint32_t intid)
+{
+    const uint64_t aff_mask = 0xff00ffffffULL; /* Aff3 | Aff2 | Aff1 | Aff0 */
+    uint64_t router;
+
+    if (__builtin_available(macOS 27, *)) {
+        return;
+    }
+
+    hv_gic_get_distributor_reg(HV_GIC_DISTRIBUTOR_REG_GICD_IROUTER32 +
+                               (intid - GIC_INTERNAL) * 8, &router);
+    for (int i = 0; i < s->num_cpu; i++) {
+        CPUState *cs = s->cpu[i].cpu;
+
+        if (cs->accel &&
+            ((router & (1ULL << 31)) ||
+             arm_cpu_mp_affinity(ARM_CPU(cs)) == (router & aff_mask))) {
+            hv_vcpus_exit(&cs->accel->fd, 1);
+        }
+    }
+}
+
 static void hvf_gicv3_set_irq(void *opaque, int irq, int level)
 {
     GICv3State *s = opaque;
-    if (irq > s->num_irq) {
+
+    /* The SPIs come first, then the PPIs, which HVF raises by itself */
+    if (irq >= s->num_irq - GIC_INTERNAL) {
         return;
     }
     hv_gic_set_spi(GIC_INTERNAL + irq, !!level);
+    if (level) {
+        hvf_gicv3_kick_spi_target(s, GIC_INTERNAL + irq);
+    }
 }
 
-static void hvf_gicv3_icc_reset(CPUARMState *env, const ARMCPRegInfo *ri)
+static void hvf_gicv3_icc_reset_state(GICv3CPUState *c)
 {
-    GICv3CPUState *c;
-
-    c = env->gicv3state;
     c->icc_pmr_el1 = 0;
     /*
      * Architecturally the reset value of the ICC_BPR registers
@@ -629,6 +672,18 @@ static void hvf_gicv3_icc_reset(CPUARMState *env, const ARMCPRegInfo *ri)
     c->icc_sre_el1 = 0x7;
     memset(c->icc_apr, 0, sizeof(c->icc_apr));
     memset(c->icc_igrpen, 0, sizeof(c->icc_igrpen));
+    /* EOImode and CBPR, the rest is read-only */
+    c->icc_ctlr_el1[GICV3_NS] &= ~(ICC_CTLR_EL1_EOIMODE | ICC_CTLR_EL1_CBPR);
+
+    c->ich_hcr_el2 = 0;
+    c->ich_vmcr_el2 = 0;
+    memset(c->ich_apr, 0, sizeof(c->ich_apr));
+    memset(c->ich_lr_el2, 0, sizeof(c->ich_lr_el2));
+}
+
+static void hvf_gicv3_icc_reset(CPUARMState *env, const ARMCPRegInfo *ri)
+{
+    hvf_gicv3_icc_reset_state(env->gicv3state);
 }
 
 static void hvf_gicv3_reset_hold(Object *obj, ResetType type)
@@ -638,6 +693,16 @@ static void hvf_gicv3_reset_hold(Object *obj, ResetType type)
 
     if (kgc->parent_phases.hold) {
         kgc->parent_phases.hold(obj, type);
+    }
+
+    /*
+     * The CPUs may be reset after this, and until then icc_* can hold what
+     * the last savevm read from the guest.  Do not write that back: a
+     * priority left active in ICC_AP1R0_EL1 keeps the CPU from taking
+     * interrupts in the next boot.
+     */
+    for (int i = 0; i < s->num_cpu; i++) {
+        hvf_gicv3_icc_reset_state(&s->cpu[i]);
     }
 
     hvf_gicv3_put(s);

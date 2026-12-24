@@ -1499,6 +1499,10 @@ hv_return_t hvf_arch_vm_create(MachineState *ms, uint32_t pa_range)
     }
 
     ret = hv_vm_create(config);
+    if (ret != HV_SUCCESS) {
+        goto cleanup;
+    }
+
     if (hvf_irqchip_in_kernel()) {
         if (__builtin_available(macOS 15.0, *)) {
             /*
@@ -1510,11 +1514,11 @@ hv_return_t hvf_arch_vm_create(MachineState *ms, uint32_t pa_range)
             hv_gic_config_set_distributor_base(cfg, 0x08000000);
             hv_gic_config_set_redistributor_base(cfg, 0x080A0000);
             ret = hv_gic_create(cfg);
+            os_release(cfg);
             if (ret != HV_SUCCESS) {
                 error_report("error creating platform VGIC");
                 goto cleanup;
             }
-            os_release(cfg);
         } else {
             error_report("HVF: Unsupported OS for platform vGIC.");
             ret = HV_UNSUPPORTED;
