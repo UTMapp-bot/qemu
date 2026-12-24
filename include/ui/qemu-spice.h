@@ -26,6 +26,13 @@
 #include <spice.h>
 #include "qemu/config-file.h"
 
+/* UTM still ships spice-server 0.14.3; the callback was renamed in 0.15.0 */
+#if SPICE_SERVER_VERSION >= 0x000f00
+#define SPICE_HAS_ATTACHED_WORKER 1
+#else
+#define SPICE_HAS_ATTACHED_WORKER 0
+#endif
+
 void qemu_spice_input_init(void);
 void qemu_spice_display_early_init(void);
 void qemu_spice_init_remote_gl(QemuOpts *opts);
