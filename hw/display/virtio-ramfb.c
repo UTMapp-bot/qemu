@@ -3,6 +3,7 @@
 #include "hw/pci/pci.h"
 #include "ui/console.h"
 #include "hw/core/qdev-properties.h"
+#include "migration/vmstate.h"
 #include "virtio-ramfb.h"
 #include "qapi/error.h"
 #include "qom/object.h"
@@ -83,11 +84,12 @@ static const GraphicHwOps virtio_ramfb_ops = {
 
 static const VMStateDescription vmstate_virtio_ramfb = {
     .name = "virtio-ramfb",
-    .version_id = 2,
+    .version_id = 3,
     .minimum_version_id = 2,
     .fields = (const VMStateField[]) {
         /* no pci stuff here, saving the virtio device will handle that */
-        /* FIXME */
+        VMSTATE_STRUCT_POINTER_V(ramfb, VirtIORAMFBBase, 3, ramfb_vmstate,
+                                 RAMFBState),
         VMSTATE_END_OF_LIST()
     }
 };
