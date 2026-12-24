@@ -233,6 +233,7 @@
 
 #define PCI_VENDOR_ID_3DFX               0x121a
 #define PCI_DEVICE_ID_3DFX_VOODOO        0x0001
+#define PCI_DEVICE_ID_3DFX_VOODOO2       0x0002
 
 #define PCI_VENDOR_ID_ENSONIQ            0x1274
 #define PCI_DEVICE_ID_ENSONIQ_ES1370     0x5000

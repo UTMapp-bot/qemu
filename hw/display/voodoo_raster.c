@@ -1,5 +1,5 @@
 /*
- * 3dfx Voodoo Graphics (SST-1) emulation: rasterizer
+ * 3dfx Voodoo Graphics (SST-1) and Voodoo2 emulation: rasterizer
  *
  * Software implementation of the texture units (TREX), the pixel pipeline
  * (FBI) and the linear frame buffer.  Triangles are queued to a few threads,

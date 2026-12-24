@@ -1,5 +1,5 @@
 /*
- * 3dfx Voodoo Graphics (SST-1) emulation: internal definitions
+ * 3dfx Voodoo Graphics (SST-1) and Voodoo2 emulation: internal definitions
  *
  * The register layout and the behaviour of the pixel pipeline follow the
  * Voodoo model of MAME, Copyright Aaron Giles, which is distributed under
@@ -261,6 +261,10 @@ enum {
 #define INIT3_REMAP_TRIANGLE    BIT(0)
 #define INIT3_DISABLE_TMUS      BIT(6)
 
+/* fbiInit7 */
+#define INIT7_CMDFIFO_ENABLE    BIT(8)
+#define INIT7_CMDFIFO_NO_HOLES  BIT(10)
+
 /* PCI configuration space */
 #define VOODOO_PCI_INIT_ENABLE  0x40
 #define VOODOO_PCI_SNOOP0       0x44
@@ -271,6 +275,16 @@ enum {
 #define INIT_EN_HW_INIT         BIT(0)
 #define INIT_EN_PCI_FIFO        BIT(1)
 #define INIT_EN_REMAP_DAC       BIT(2)
+
+/* intrCtrl */
+#define INTR_VSYNC_RISING_EN    BIT(2)
+#define INTR_VSYNC_FALLING_EN   BIT(3)
+#define INTR_USER_EN            BIT(5)
+#define INTR_VSYNC_RISING       BIT(8)
+#define INTR_VSYNC_FALLING      BIT(9)
+#define INTR_USER               BIT(11)
+#define INTR_USER_TAG_SHIFT     12
+#define INTR_PIN                BIT(31)
 
 /* A linear frame buffer row is always 1024 pixels in the PCI aperture */
 #define VOODOO_LFB_ROW_BITS     10
@@ -413,6 +427,17 @@ typedef struct VoodooTmu {
     int lut_slot[4];
 } VoodooTmu;
 
+/* A vertex of the Voodoo2 setup engine */
+typedef struct VoodooVertex {
+    float x, y;
+    float a, r, g, b;
+    float z, wb;
+    float w0, s0, t0;
+    float w1, s1, t1;
+} VoodooVertex;
+
+#define VOODOO_VERTEX_WORDS (3 * sizeof(VoodooVertex) / sizeof(uint32_t))
+
 typedef struct VoodooCmd {
     uint32_t addr;
     uint32_t data;
@@ -476,6 +501,7 @@ typedef struct VoodooScanout {
 
 #define TYPE_VOODOO_BASE "voodoo-base"
 #define TYPE_VOODOO1     "voodoo"
+#define TYPE_VOODOO2     "voodoo2"
 OBJECT_DECLARE_SIMPLE_TYPE(VoodooState, VOODOO_BASE)
 
 struct VoodooState {
@@ -514,6 +540,27 @@ struct VoodooState {
     uint8_t dac_pll[16][2];
     uint8_t dac_wr_phase, dac_rd_phase;
     uint8_t dac_result;
+
+    /* Voodoo2 setup engine, command FIFO and blitter */
+    union {
+        VoodooVertex vert[3];
+        uint32_t vert_words[VOODOO_VERTEX_WORDS];
+    };
+    uint32_t num_verts;
+    uint32_t cmdfifo_base, cmdfifo_end;
+    uint32_t cmdfifo_rdptr;     /* in words, read by the vCPUs */
+    uint32_t cmdfifo_amin, cmdfifo_amax;
+    uint32_t cmdfifo_depth;     /* read by the vCPUs */
+    uint32_t cmdfifo_holes;     /* read by the vCPUs */
+    uint32_t blt_x, blt_y;
+    bool blt_active;
+
+    /* Interrupts, protected by the BQL */
+    uint32_t intr_ctrl;
+    QEMUTimer *irq_timer;
+    QEMUBH *user_irq_bh;
+    uint32_t user_irq_tag;
+    bool irq_falling;
 
     /* Written with the BQL, read without: atomic */
     uint32_t init_enable;
@@ -588,6 +635,16 @@ void voodoo_lfb_write(VoodooState *s, uint32_t offset, uint32_t data,
                       uint32_t mask);
 uint32_t voodoo_lfb_read(VoodooState *s, uint32_t offset);
 uint16_t voodoo_dither_pixel(uint32_t rgb, uint32_t fbz_mode, int x, int y);
+
+/* voodoo2.c */
+void voodoo2_begin_triangle(VoodooState *s);
+void voodoo2_draw_triangle(VoodooState *s);
+void voodoo2_cmdfifo_write(VoodooState *s, uint32_t addr, uint32_t data);
+void voodoo2_cmdfifo_bump(VoodooState *s, uint32_t words);
+void voodoo2_blit_start(VoodooState *s);
+void voodoo2_blit_data(VoodooState *s, uint32_t data);
+void voodoo_reg_write(VoodooState *s, unsigned chips, unsigned reg,
+                      uint32_t data);
 
 /*
  * Conversions of numbers from the guest: truncate, and saturate instead of

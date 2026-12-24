@@ -235,3 +235,7 @@ voodoo_init_enable(uint32_t val) "0x%08x"
 voodoo_swap(uint32_t cmd, int64_t frame, uint32_t front) "command 0x%x frame %" PRId64 " front %u"
 voodoo_abort(void) "dropping the queue"
 voodoo_display(bool on) "%d"
+
+# voodoo2.c
+voodoo2_cmdfifo_packet(uint32_t addr, uint32_t cmd) "0x%06x: 0x%08x"
+voodoo2_cmdfifo_reg(uint32_t chips, uint32_t reg, uint32_t val) "chips 0x%x: 0x%03x <- 0x%08x"

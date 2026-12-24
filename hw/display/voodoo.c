@@ -1,7 +1,7 @@
 /*
- * 3dfx Voodoo Graphics (SST-1) emulation
+ * 3dfx Voodoo Graphics (SST-1) and Voodoo2 emulation
  *
- * This is a PCI card that only does 3D.  The monitor cable runs from the VGA
+ * These are PCI cards that only do 3D.  The monitor cable runs from the VGA
  * card through the Voodoo, which either passes the VGA picture through or
  * shows its own.  Here the Voodoo borrows the console of the VGA card while
  * it drives the monitor.
@@ -41,6 +41,7 @@
 #define CMD_REG             (0u << 30)
 #define CMD_LFB             (1u << 30)
 #define CMD_TEXTURE         (2u << 30)
+#define CMD_CMDFIFO         (3u << 30)
 #define CMD_KIND            (3u << 30)
 /* Which halves of the word a CMD_LFB writes */
 #define CMD_LFB_LOW         BIT(28)
@@ -425,8 +426,8 @@ static void voodoo_tmu_write(VoodooState *s, unsigned chips, unsigned reg,
 }
 
 /* Execute a write to one of the registers that go through the FIFO */
-static void voodoo_reg_write(VoodooState *s, unsigned chips, unsigned reg,
-                             uint32_t data)
+void voodoo_reg_write(VoodooState *s, unsigned chips, unsigned reg,
+                      uint32_t data)
 {
     if (reg >= R_TEXTURE_MODE) {
         voodoo_tmu_write(s, chips, reg, data);
@@ -467,6 +468,9 @@ static void voodoo_reg_write(VoodooState *s, unsigned chips, unsigned reg,
         if (data & BIT(0)) {
             voodoo_clear_stats(s);
         }
+        if (s->is_v2 && (data & BIT(1))) {
+            s->reg[R_FBI_TRIANGLES_OUT] = 0;
+        }
         break;
     case R_FASTFILL_CMD:
         voodoo_fastfill(s);
@@ -482,6 +486,62 @@ static void voodoo_reg_write(VoodooState *s, unsigned chips, unsigned reg,
         s->fog_blend[reg + 1] = extract32(data, 24, 8);
         break;
     default:
+        if (!s->is_v2) {
+            break;
+        }
+        switch (reg) {
+        case R_CHROMA_RANGE:
+        case R_S_SETUP_MODE ... R_S_VY:
+        case R_S_RED ... R_S_T_W1:
+        case R_BLT_SRC_BASE ... R_BLT_SRC_XY:
+        case R_BLT_ROP ... R_BLT_COLOR:
+            s->reg[reg] = data;
+            break;
+        case R_S_ARGB:
+        {
+            union { float f; uint32_t i; } u;
+            int i;
+
+            for (i = 0; i < 4; i++) {
+                static const uint8_t regs[] = {
+                    R_S_BLUE, R_S_GREEN, R_S_RED, R_S_ALPHA
+                };
+
+                u.f = extract32(data, i * 8, 8);
+                s->reg[regs[i]] = u.i;
+            }
+            break;
+        }
+        case R_S_DRAW_TRI_CMD:
+            voodoo2_draw_triangle(s);
+            break;
+        case R_S_BEGIN_TRI_CMD:
+            voodoo2_begin_triangle(s);
+            break;
+        case R_CMDFIFO_BUMP:
+            s->reg[reg] = data;
+            voodoo2_cmdfifo_bump(s, extract32(data, 0, 16));
+            break;
+        case R_CLUT_DATA:
+            /* Drivers write this through the command FIFO */
+            voodoo_clut_write(s, data);
+            break;
+        case R_USER_INTR_CMD:
+            qatomic_set(&s->user_irq_tag, extract32(data, 2, 8));
+            qemu_bh_schedule(s->user_irq_bh);
+            break;
+        case R_BLT_DST_XY:
+        case R_BLT_SIZE:
+        case R_BLT_COMMAND:
+            s->reg[reg] = data;
+            if (data & BIT(31)) {
+                voodoo2_blit_start(s);
+            }
+            break;
+        case R_BLT_DATA:
+            voodoo2_blit_data(s, data);
+            break;
+        }
         break;
     }
 }
@@ -506,6 +566,9 @@ static void voodoo_execute(VoodooState *s, const VoodooCmd *cmd)
         break;
     case CMD_TEXTURE:
         voodoo_texture_write(s, extract32(cmd->addr, 0, 21), cmd->data);
+        break;
+    case CMD_CMDFIFO:
+        voodoo2_cmdfifo_write(s, extract32(cmd->addr, 0, 18), cmd->data);
         break;
     }
 }
@@ -622,7 +685,10 @@ static void voodoo_wait(VoodooState *s, bool space)
         while (!voodoo_idle(s)) {
             g_usleep(100);
         }
+        qatomic_set(&s->cmdfifo_depth, 0);
+        qatomic_set(&s->cmdfifo_holes, 0);
         qatomic_set(&s->swaps_done, s->swaps_queued);
+        s->blt_active = false;
         qatomic_set(&s->abort, false);
     }
 #undef DONE
@@ -708,6 +774,11 @@ static void voodoo_init_write(VoodooState *s, unsigned reg, uint32_t data)
 
     trace_voodoo_init_write(reg * 4, data);
     switch (reg) {
+    case R_FBI_INIT5 ... R_FBI_INIT7:
+        if (!s->is_v2) {
+            break;
+        }
+        /* fall through */
     case R_FBI_INIT4:
     case R_FBI_INIT0 ... R_FBI_INIT3:
         if (!hw_init) {
@@ -719,6 +790,14 @@ static void voodoo_init_write(VoodooState *s, unsigned reg, uint32_t data)
                 voodoo_clear_stats(s);
                 s->reg[R_FBI_TRIANGLES_OUT] = 0;
                 qatomic_set(&s->swaps_done, s->swaps_queued);
+                qatomic_set(&s->cmdfifo_depth, 0);
+                qatomic_set(&s->cmdfifo_holes, 0);
+                s->blt_active = false;
+                /*
+                 * Glide for the Voodoo2 leaves a range enabled after its
+                 * tests, and depends on that the reset clears it.
+                 */
+                s->reg[R_CHROMA_RANGE] = 0;
                 s->front = 0;
                 voodoo_update_buffers(s);
             }
@@ -741,9 +820,108 @@ static void voodoo_init_write(VoodooState *s, unsigned reg, uint32_t data)
     case R_DAC_DATA:
         voodoo_dac_write(s, data);
         break;
+    case R_CMDFIFO_BASE ... R_CMDFIFO_HOLES:
+        if (!s->is_v2) {
+            break;
+        }
+        s->reg[reg] = data;
+        switch (reg) {
+        case R_CMDFIFO_BASE:
+            s->cmdfifo_base = extract32(data, 0, 10) << 12;
+            s->cmdfifo_end = MIN((extract32(data, 16, 10) + 1) << 12,
+                                 s->fb_pixels * 2);
+            s->cmdfifo_base = MIN(s->cmdfifo_base, s->cmdfifo_end);
+            break;
+        case R_CMDFIFO_RDPTR:
+            qatomic_set(&s->cmdfifo_rdptr, data / 4);
+            break;
+        case R_CMDFIFO_AMIN:
+            s->cmdfifo_amin = data;
+            break;
+        case R_CMDFIFO_AMAX:
+            s->cmdfifo_amax = data;
+            break;
+        case R_CMDFIFO_DEPTH:
+            qatomic_set(&s->cmdfifo_depth, extract32(data, 0, 16));
+            break;
+        case R_CMDFIFO_HOLES:
+            qatomic_set(&s->cmdfifo_holes, extract32(data, 0, 16));
+            break;
+        }
+        break;
     default:
         break;
     }
+}
+
+/* Interrupts (Voodoo2) */
+
+static void voodoo_update_irq(VoodooState *s)
+{
+    pci_set_irq(&s->pci, !!(s->intr_ctrl & INTR_PIN));
+}
+
+static void voodoo_arm_irq_timer(VoodooState *s)
+{
+    int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+    int64_t frame_ns = qatomic_read(&s->frame_ns);
+    int64_t start = voodoo_frame(s, now) * frame_ns;
+    int64_t blank_ns = frame_ns * qatomic_read(&s->blank_lines) /
+                       qatomic_read(&s->total_lines);
+
+    if (!(s->intr_ctrl & (INTR_VSYNC_RISING_EN | INTR_VSYNC_FALLING_EN))) {
+        timer_del(s->irq_timer);
+        return;
+    }
+    s->irq_falling = now < start + blank_ns;
+    timer_mod_ns(s->irq_timer,
+                 start + (s->irq_falling ? blank_ns : frame_ns));
+}
+
+static void voodoo_irq_timer(void *opaque)
+{
+    VoodooState *s = opaque;
+
+    if (s->irq_falling && (s->intr_ctrl & INTR_VSYNC_FALLING_EN)) {
+        s->intr_ctrl |= INTR_VSYNC_FALLING | INTR_PIN;
+    } else if (!s->irq_falling && (s->intr_ctrl & INTR_VSYNC_RISING_EN)) {
+        s->intr_ctrl |= INTR_VSYNC_RISING | INTR_PIN;
+    }
+    voodoo_update_irq(s);
+    voodoo_arm_irq_timer(s);
+}
+
+static void voodoo_user_irq_bh(void *opaque)
+{
+    VoodooState *s = opaque;
+
+    if (s->intr_ctrl & INTR_USER_EN) {
+        s->intr_ctrl = deposit32(s->intr_ctrl, INTR_USER_TAG_SHIFT, 8,
+                                 qatomic_read(&s->user_irq_tag));
+        s->intr_ctrl |= INTR_USER | INTR_PIN;
+        voodoo_update_irq(s);
+    }
+}
+
+static uint32_t voodoo_intr_access(VoodooState *s, bool write, uint32_t data)
+{
+    bool locked = bql_locked();
+    uint32_t ret;
+
+    if (!locked) {
+        bql_lock();
+    }
+    if (write) {
+        /* Writing the state bits as 0 clears them; so does bit 31 as 1 */
+        s->intr_ctrl = data & ~INTR_PIN;
+        voodoo_update_irq(s);
+        voodoo_arm_irq_timer(s);
+    }
+    ret = s->intr_ctrl;
+    if (!locked) {
+        bql_unlock();
+    }
+    return ret;
 }
 
 /* PCI aperture */
@@ -763,6 +941,11 @@ static unsigned voodoo_remap(unsigned reg)
     return (reg & 32) + 8 + index / 3 + (index % 3) * 8;
 }
 
+static bool voodoo_busy(const VoodooState *s)
+{
+    return !voodoo_idle(s) || (s->is_v2 && qatomic_read(&s->cmdfifo_depth));
+}
+
 static uint32_t voodoo_status(VoodooState *s)
 {
     uint32_t space, swaps, v;
@@ -774,11 +957,11 @@ static uint32_t voodoo_status(VoodooState *s)
      * otherwise.  The threads may need longer than that to wake up, so give
      * them some time.
      */
-    if (!voodoo_idle(s) && !qatomic_read(&s->swap_waiting)) {
+    if (voodoo_busy(s) && !qatomic_read(&s->swap_waiting)) {
         end = get_clock() + STATUS_WAIT_NS;
         do {
             cpu_relax();
-        } while (!voodoo_idle(s) && !qatomic_read(&s->swap_waiting) &&
+        } while (voodoo_busy(s) && !qatomic_read(&s->swap_waiting) &&
                  get_clock() < end);
     }
 
@@ -788,7 +971,7 @@ static uint32_t voodoo_status(VoodooState *s)
     if (voodoo_scanline(s, NULL)) {
         v |= BIT(6);            /* not in the vertical retrace */
     }
-    if (!voodoo_idle(s)) {
+    if (voodoo_busy(s)) {
         v |= BIT(7) | BIT(9);
         if (!qatomic_read(&s->swap_waiting)) {
             v |= BIT(8);        /* the texture units are busy as well */
@@ -802,17 +985,32 @@ static uint32_t voodoo_status(VoodooState *s)
 
 static uint32_t voodoo_reg_read(VoodooState *s, unsigned reg)
 {
+    uint32_t column, v;
+
     /* First those that work while the FIFO is busy */
     switch (reg) {
     case R_STATUS:
         return voodoo_status(s);
     case R_VRETRACE:
         return voodoo_scanline(s, NULL);
+    case R_HV_RETRACE:
+        v = voodoo_scanline(s, &column);
+        return v | column << 16;
+    case R_CMDFIFO_RDPTR:
+        return qatomic_read(&s->cmdfifo_rdptr) * 4;
+    case R_CMDFIFO_DEPTH:
+        return qatomic_read(&s->cmdfifo_depth);
+    case R_CMDFIFO_HOLES:
+        return qatomic_read(&s->cmdfifo_holes);
+    case R_CMDFIFO_BASE:
+    case R_CMDFIFO_AMIN:
+    case R_CMDFIFO_AMAX:
     case R_FBI_INIT0:
     case R_FBI_INIT3 ... R_VSYNC:
     case R_FBI_INIT4:
     case R_BACK_PORCH:
     case R_VIDEO_DIMENSIONS:
+    case R_FBI_INIT5 ... R_FBI_INIT7:
         /* These only change with io_lock held */
         return s->reg[reg];
     case R_FBI_INIT1:
@@ -831,6 +1029,10 @@ static uint32_t voodoo_reg_read(VoodooState *s, unsigned reg)
     case R_FBZ_COLOR_PATH ... R_CLIP_LOWY_HIGHY:
     case R_STIPPLE ... R_COLOR1:
         return s->reg[reg];
+    case R_FBI_SWAP_HISTORY:
+    case R_FBI_TRIANGLES_OUT:
+    case R_BLT_SRC_BASE ... R_BLT_COMMAND:
+        return s->is_v2 ? s->reg[reg] : 0;
     default:
         qemu_log_mask(LOG_GUEST_ERROR, "voodoo: read of register 0x%x\n",
                       reg * 4);
@@ -846,8 +1048,12 @@ static uint64_t voodoo_mmio_read(void *opaque, hwaddr addr, unsigned size)
     if (addr < 4 * MiB) {
         unsigned reg = extract32(addr, 2, 8);
 
-        QEMU_LOCK_GUARD(&s->io_lock);
-        v = voodoo_reg_read(s, reg);
+        if (s->is_v2 && reg == R_INTR_CTRL) {
+            v = voodoo_intr_access(s, false, 0);
+        } else {
+            QEMU_LOCK_GUARD(&s->io_lock);
+            v = voodoo_reg_read(s, reg);
+        }
         trace_voodoo_reg_read(reg * 4, v);
     } else if (addr < 8 * MiB) {
         QEMU_LOCK_GUARD(&s->io_lock);
@@ -857,9 +1063,13 @@ static uint64_t voodoo_mmio_read(void *opaque, hwaddr addr, unsigned size)
     return extract32(v, (addr & 3) * 8, size * 8);
 }
 
-static bool voodoo_reg_is_fifo(unsigned reg)
+static bool voodoo_reg_is_fifo(const VoodooState *s, unsigned reg)
 {
-    return reg < R_FBI_INIT4 || reg > R_FBI_INIT7;
+    if (reg >= R_FBI_INIT4 && reg <= R_FBI_INIT7) {
+        return false;
+    }
+    return !(reg >= R_CMDFIFO_BASE && reg <= R_CMDFIFO_HOLES) ||
+           reg == R_CMDFIFO_BUMP;
 }
 
 static void voodoo_reg_mmio_write(VoodooState *s, hwaddr addr, uint32_t data)
@@ -868,6 +1078,13 @@ static void voodoo_reg_mmio_write(VoodooState *s, hwaddr addr, uint32_t data)
     unsigned chips = extract32(addr, 10, 4);
 
     QEMU_LOCK_GUARD(&s->io_lock);
+    if ((addr & BIT(21)) && (s->reg[R_FBI_INIT7] & INIT7_CMDFIFO_ENABLE)) {
+        if (addr & BIT(18)) {
+            data = bswap32(data);
+        }
+        voodoo_queue(s, CMD_CMDFIFO | (addr & 0x3fffc), data);
+        return;
+    }
     if ((addr & BIT(20)) && (s->reg[R_FBI_INIT0] & INIT0_SWIZZLE_REGS)) {
         data = bswap32(data);
     }
@@ -876,7 +1093,7 @@ static void voodoo_reg_mmio_write(VoodooState *s, hwaddr addr, uint32_t data)
     }
     trace_voodoo_reg_write(chips, reg * 4, data);
 
-    if (!voodoo_reg_is_fifo(reg)) {
+    if (!voodoo_reg_is_fifo(s, reg)) {
         if (!chips || (chips & 1)) {
             voodoo_sync(s);
             voodoo_init_write(s, reg, data);
@@ -885,6 +1102,10 @@ static void voodoo_reg_mmio_write(VoodooState *s, hwaddr addr, uint32_t data)
     }
     if (reg == R_SWAPBUFFER_CMD) {
         qatomic_set(&s->swaps_queued, s->swaps_queued + 1);
+    }
+    if ((s->reg[R_FBI_INIT7] & INIT7_CMDFIFO_ENABLE) &&
+        reg != R_CMDFIFO_BUMP) {
+        return;
     }
     voodoo_queue(s, CMD_REG | (chips ? chips : 0xf) << 8 | reg, data);
 }
@@ -901,7 +1122,12 @@ static void voodoo_mmio_write(void *opaque, hwaddr addr, uint64_t val,
         data <<= (addr & 2) * 8;
     }
     if (addr < 4 * MiB) {
-        voodoo_reg_mmio_write(s, addr, data);
+        if (s->is_v2 && extract32(addr, 2, 8) == R_INTR_CTRL &&
+            !(addr & BIT(21))) {
+            voodoo_intr_access(s, true, data);
+        } else {
+            voodoo_reg_mmio_write(s, addr, data);
+        }
         return;
     }
 
@@ -926,6 +1152,17 @@ static const MemoryRegionOps voodoo_mmio_ops = {
         .max_access_size = 4,
     },
 };
+
+static uint32_t voodoo_config_read(PCIDevice *pci, uint32_t addr, int len)
+{
+    VoodooState *s = VOODOO_BASE(pci);
+
+    if (s->is_v2 && ranges_overlap(addr, len, VOODOO_PCI_SIPROCESS, 4)) {
+        /* The oscillators ran for the whole time and the PCI timer is at 0 */
+        pci_set_long(pci->config + VOODOO_PCI_SIPROCESS, 0x1770);
+    }
+    return pci_default_read_config(pci, addr, len);
+}
 
 static void voodoo_config_write(PCIDevice *pci, uint32_t addr, uint32_t val,
                                 int len)
@@ -1103,17 +1340,27 @@ static void voodoo_reset(DeviceState *dev)
     for (i = 0; i < 33; i++) {
         s->clut[i] = MIN(i * 8, 255) * 0x010101;
     }
+    memset(s->vert, 0, sizeof(s->vert));
+    s->num_verts = 0;
     s->front = 0;
+    s->cmdfifo_base = s->cmdfifo_end = 0;
+    s->cmdfifo_amin = s->cmdfifo_amax = 0;
+    s->cmdfifo_rdptr = s->cmdfifo_depth = s->cmdfifo_holes = 0;
+    s->blt_active = false;
     s->last_swap_frame = 0;
     s->swaps_done = s->swaps_queued = 0;
     voodoo_dac_reset(s);
     voodoo_update_buffers(s);
 
     qatomic_set(&s->init_enable, 0);
-    pci_set_long(s->pci.config + VOODOO_PCI_INIT_ENABLE, 0);
+    pci_set_long(s->pci.config + VOODOO_PCI_INIT_ENABLE,
+                 s->is_v2 ? 0x5000 : 0);
     qatomic_set(&s->want_display, false);
     qemu_mutex_unlock(&s->io_lock);
 
+    s->intr_ctrl = 0;
+    timer_del(s->irq_timer);
+    voodoo_update_irq(s);
     voodoo_update_display(s);
 }
 
@@ -1132,7 +1379,9 @@ static bool voodoo_post_load(void *opaque, int version_id, Error **errp)
     VoodooState *s = opaque;
     int i;
 
-    if (s->front > 2 || s->dac_wr_phase > 1 || s->dac_rd_phase > 1) {
+    if (s->front > 2 || s->dac_wr_phase > 1 || s->dac_rd_phase > 1 ||
+        s->cmdfifo_end > s->fb_pixels * 2 ||
+        s->cmdfifo_base > s->cmdfifo_end) {
         error_setg(errp, "voodoo: invalid state");
         return false;
     }
@@ -1144,6 +1393,7 @@ static bool voodoo_post_load(void *opaque, int version_id, Error **errp)
     s->swaps_done = s->swaps_queued;
     voodoo_update_buffers(s);
     qatomic_set(&s->want_display, s->reg[R_FBI_INIT0] & INIT0_VGA_PASS_OFF);
+    voodoo_arm_irq_timer(s);
     voodoo_update_display(s);
     s->full_update = true;
     return true;
@@ -1187,6 +1437,36 @@ static const VMStateDescription vmstate_voodoo_tmu = {
     }
 };
 
+static bool voodoo2_needed(void *opaque)
+{
+    VoodooState *s = opaque;
+
+    return s->is_v2;
+}
+
+static const VMStateDescription vmstate_voodoo2 = {
+    .name = "voodoo/voodoo2",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .needed = voodoo2_needed,
+    .fields = (const VMStateField[]) {
+        VMSTATE_UINT32_ARRAY(vert_words, VoodooState, VOODOO_VERTEX_WORDS),
+        VMSTATE_UINT32(num_verts, VoodooState),
+        VMSTATE_UINT32(cmdfifo_base, VoodooState),
+        VMSTATE_UINT32(cmdfifo_end, VoodooState),
+        VMSTATE_UINT32(cmdfifo_rdptr, VoodooState),
+        VMSTATE_UINT32(cmdfifo_amin, VoodooState),
+        VMSTATE_UINT32(cmdfifo_amax, VoodooState),
+        VMSTATE_UINT32(cmdfifo_depth, VoodooState),
+        VMSTATE_UINT32(cmdfifo_holes, VoodooState),
+        VMSTATE_UINT32(blt_x, VoodooState),
+        VMSTATE_UINT32(blt_y, VoodooState),
+        VMSTATE_BOOL(blt_active, VoodooState),
+        VMSTATE_UINT32(intr_ctrl, VoodooState),
+        VMSTATE_END_OF_LIST()
+    }
+};
+
 static const VMStateDescription vmstate_voodoo = {
     .name = "voodoo",
     .version_id = 1,
@@ -1216,6 +1496,10 @@ static const VMStateDescription vmstate_voodoo = {
         VMSTATE_VARRAY_UINT32(fb, VoodooState, fb_pixels, 0,
                               vmstate_info_uint16, uint16_t),
         VMSTATE_END_OF_LIST()
+    },
+    .subsections = (const VMStateDescription * const []) {
+        &vmstate_voodoo2,
+        NULL
     }
 };
 
@@ -1258,7 +1542,8 @@ static void voodoo_realize(PCIDevice *pci, Error **errp)
     s->blank_lines = 45;
 
     pci->config[PCI_INTERRUPT_PIN] = 1;
-    pci_set_long(pci->wmask + VOODOO_PCI_INIT_ENABLE, 0xfff);
+    pci_set_long(pci->wmask + VOODOO_PCI_INIT_ENABLE,
+                 s->is_v2 ? 0xfff00fff : 0xfff);
     pci_set_long(pci->wmask + VOODOO_PCI_SNOOP0, UINT32_MAX);
     pci_set_long(pci->wmask + VOODOO_PCI_SNOOP1, UINT32_MAX);
     pci_set_long(pci->wmask + VOODOO_PCI_SCRATCH, UINT32_MAX);
@@ -1277,6 +1562,8 @@ static void voodoo_realize(PCIDevice *pci, Error **errp)
     qemu_cond_init(&s->swap_cond);
     qemu_event_init(&s->fifo_sleeper.event, false);
     s->swap_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, voodoo_swap_timer, s);
+    s->irq_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, voodoo_irq_timer, s);
+    s->user_irq_bh = qemu_bh_new(voodoo_user_irq_bh, s);
     s->disp_bh = qemu_bh_new(voodoo_display_bh, s);
     if (!s->vga_pass) {
         s->own_con = qemu_graphic_console_create(DEVICE(pci), 0,
@@ -1307,6 +1594,8 @@ static void voodoo_exit(PCIDevice *pci)
     voodoo_raster_stop(s);
 
     timer_free(s->swap_timer);
+    timer_free(s->irq_timer);
+    qemu_bh_delete(s->user_irq_bh);
     qemu_bh_delete(s->disp_bh);
     qemu_event_destroy(&s->fifo_sleeper.event);
     qemu_cond_destroy(&s->sync_cond);
@@ -1330,6 +1619,19 @@ static const Property voodoo1_properties[] = {
     DEFINE_PROP_BOOL("vga-passthrough", VoodooState, vga_pass, true),
 };
 
+static const Property voodoo2_properties[] = {
+    DEFINE_PROP_UINT32("fbmem", VoodooState, fb_mb, 4),
+    DEFINE_PROP_UINT32("texmem", VoodooState, tmu_mb, 4),
+    DEFINE_PROP_UINT32("tmus", VoodooState, num_tmus, 2),
+    DEFINE_PROP_UINT32("render-threads", VoodooState, num_raster, 0),
+    DEFINE_PROP_BOOL("vga-passthrough", VoodooState, vga_pass, true),
+};
+
+static void voodoo2_instance_init(Object *obj)
+{
+    VOODOO_BASE(obj)->is_v2 = true;
+}
+
 static void voodoo_base_class_init(ObjectClass *klass, const void *data)
 {
     DeviceClass *dc = DEVICE_CLASS(klass);
@@ -1337,6 +1639,7 @@ static void voodoo_base_class_init(ObjectClass *klass, const void *data)
 
     k->realize = voodoo_realize;
     k->exit = voodoo_exit;
+    k->config_read = voodoo_config_read;
     k->config_write = voodoo_config_write;
     k->vendor_id = PCI_VENDOR_ID_3DFX;
     k->revision = 2;
@@ -1357,6 +1660,17 @@ static void voodoo1_class_init(ObjectClass *klass, const void *data)
     device_class_set_props(dc, voodoo1_properties);
 }
 
+static void voodoo2_class_init(ObjectClass *klass, const void *data)
+{
+    DeviceClass *dc = DEVICE_CLASS(klass);
+    PCIDeviceClass *k = PCI_DEVICE_CLASS(klass);
+
+    k->device_id = PCI_DEVICE_ID_3DFX_VOODOO2;
+    k->class_id = PCI_CLASS_DISPLAY_OTHER;
+    dc->desc = "3dfx Voodoo2";
+    device_class_set_props(dc, voodoo2_properties);
+}
+
 static const TypeInfo voodoo_types[] = {
     {
         .name = TYPE_VOODOO_BASE,
@@ -1373,6 +1687,11 @@ static const TypeInfo voodoo_types[] = {
         .name = TYPE_VOODOO1,
         .parent = TYPE_VOODOO_BASE,
         .class_init = voodoo1_class_init,
+    }, {
+        .name = TYPE_VOODOO2,
+        .parent = TYPE_VOODOO_BASE,
+        .instance_init = voodoo2_instance_init,
+        .class_init = voodoo2_class_init,
     },
 };
 
