@@ -1862,6 +1862,127 @@ static void test_cdrom_pio_large(void)
     cdrom_read_impl(BYTE_COUNT_LIMIT * 4 / ATAPI_BLOCK_SIZE, CDROM_PIO);
 }
 
+/*
+ * Send a 12 byte packet to device 0 and read up to len bytes of its answer.
+ * Returns the number of bytes, or -1 if the command failed.
+ */
+static int cdrom_packet_in(QTestState *qts, QPCIDevice *dev, QPCIBar ide_bar,
+                           const uint8_t *cdb, uint8_t *buf, int len)
+{
+    uint8_t data;
+    int i, size;
+
+    qpci_io_writeb(dev, ide_bar, reg_device, 0);
+    qpci_io_writeb(dev, ide_bar, reg_lba_middle, BYTE_COUNT_LIMIT & 0xff);
+    qpci_io_writeb(dev, ide_bar, reg_lba_high, BYTE_COUNT_LIMIT >> 8);
+    qpci_io_writeb(dev, ide_bar, reg_command, CMD_PACKET);
+    nsleep(qts, 400);
+    data = ide_wait_clear(qts, BSY);
+    assert_bit_set(data, DRQ | DRDY);
+
+    for (i = 0; i < 12; i += 2) {
+        qpci_io_writew(dev, ide_bar, reg_data, lduw_le_p(cdb + i));
+    }
+    data = ide_wait_clear(qts, BSY);
+    if (data & ERR) {
+        return -1;
+    }
+    assert_bit_set(data, DRQ | DRDY);
+    size = qpci_io_readb(dev, ide_bar, reg_lba_middle) |
+           qpci_io_readb(dev, ide_bar, reg_lba_high) << 8;
+    g_assert_cmpint(size, <=, len);
+
+    for (i = 0; i < size; i += 2) {
+        uint16_t word = qpci_io_readw(dev, ide_bar, reg_data);
+
+        buf[i] = word;
+        if (i + 1 < size) {
+            buf[i + 1] = word >> 8;
+        }
+    }
+    data = ide_wait_clear(qts, BSY);
+    assert_bit_clear(data, DRQ | ERR | DF);
+
+    return size;
+}
+
+static int cdrom_get_configuration(QTestState *qts, QPCIDevice *dev,
+                                   QPCIBar ide_bar, int request, int feature,
+                                   uint8_t *buf, int len)
+{
+    uint8_t cdb[12] = { 0x46, request };
+
+    stw_be_p(cdb + 2, feature);
+    stw_be_p(cdb + 7, len);
+    return cdrom_packet_in(qts, dev, ide_bar, cdb, buf, len);
+}
+
+static void test_cdrom_get_configuration(void)
+{
+    static const uint16_t features[] = {
+        0x0000, 0x0001, 0x0003, 0x0010, 0x001e, 0x001f
+    };
+    QTestState *qts;
+    QPCIDevice *dev;
+    QPCIBar bmdma_bar, ide_bar;
+    uint8_t buf[256];
+    int i, pos, size;
+
+    qts = ide_test_start(
+            "-drive if=none,file=%s,media=cdrom,format=raw,id=sr0,index=0 "
+            "-device ide-cd,drive=sr0,bus=ide.0", tmp_path[0]);
+    dev = get_pci_device(qts, &bmdma_bar, &ide_bar);
+
+    /* The first command reports the new medium */
+    cdrom_packet_in(qts, dev, ide_bar, (uint8_t[12]) { 0x5a }, buf, 256);
+
+    /* All features, in ascending order, and the length matches the data */
+    size = cdrom_get_configuration(qts, dev, ide_bar, 0, 0, buf, 256);
+    g_assert_cmpint(ldl_be_p(buf), ==, size - 4);
+    g_assert_cmpint(lduw_be_p(buf + 6), ==, 0x08); /* CD-ROM */
+    for (i = 0, pos = 8; pos < size; pos += 4 + buf[pos + 3], i++) {
+        g_assert_cmpint(i, <, ARRAY_SIZE(features));
+        g_assert_cmpint(lduw_be_p(buf + pos), ==, features[i]);
+    }
+    g_assert_cmpint(i, ==, ARRAY_SIZE(features));
+    g_assert_cmpint(pos, ==, size);
+
+    /* The medium is a CD, so all but the DVD feature are current */
+    size = cdrom_get_configuration(qts, dev, ide_bar, 1, 0, buf, 256);
+    for (i = 0, pos = 8; pos < size; pos += 4 + buf[pos + 3], i++) {
+        g_assert_cmpint(buf[pos + 2] & 1, ==, 1);
+        g_assert_cmpint(lduw_be_p(buf + pos), !=, 0x001f);
+    }
+    g_assert_cmpint(i, ==, ARRAY_SIZE(features) - 1);
+
+    /* The length is the same for a buffer that takes the header only */
+    size = cdrom_get_configuration(qts, dev, ide_bar, 0, 0, buf, 256);
+    g_assert_cmpint(cdrom_get_configuration(qts, dev, ide_bar, 0, 0, buf, 8),
+                    ==, 8);
+    g_assert_cmpint(ldl_be_p(buf), ==, size - 4);
+
+    /* One feature */
+    for (i = 0; i < ARRAY_SIZE(features); i++) {
+        size = cdrom_get_configuration(qts, dev, ide_bar, 2, features[i],
+                                       buf, 256);
+        g_assert_cmpint(size, ==, 8 + 4 + buf[11]);
+        g_assert_cmpint(ldl_be_p(buf), ==, size - 4);
+        g_assert_cmpint(lduw_be_p(buf + 8), ==, features[i]);
+    }
+
+    /* A feature which the drive does not have is not an error */
+    size = cdrom_get_configuration(qts, dev, ide_bar, 2, 0x0107, buf, 256);
+    g_assert_cmpint(size, ==, 8);
+    g_assert_cmpint(ldl_be_p(buf), ==, 4);
+
+    /* The reserved request type is one */
+    g_assert_cmpint(cdrom_get_configuration(qts, dev, ide_bar, 3, 0, buf, 256),
+                    ==, -1);
+
+    free_pci_device(dev);
+    ide_test_quit(qts);
+}
+
 static void test_cdrom_dma(void)
 {
     cdrom_read_impl(1, CDROM_DMA);
@@ -1953,6 +2074,8 @@ int main(int argc, char **argv)
 
     qtest_add_func("/ide/cdrom/pio", test_cdrom_pio);
     qtest_add_func("/ide/cdrom/pio_large", test_cdrom_pio_large);
+    qtest_add_func("/ide/cdrom/get_configuration",
+                   test_cdrom_get_configuration);
     qtest_add_func("/ide/cdrom/dma", test_cdrom_dma);
     qtest_add_func("/ide/cdrom/dma_large", test_cdrom_dma_large);
     qtest_add_func("/ide/cdrom/pio_raw", test_cdrom_pio_raw);

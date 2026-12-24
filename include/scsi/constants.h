@@ -316,6 +316,20 @@
 #define MMC_PROFILE_HDDVD_RW_DL         0x005A
 #define MMC_PROFILE_INVALID             0xFFFF
 
+/* Features which GET CONFIGURATION describes */
+#define MMC_FEATURE_PROFILE_LIST        0x0000
+#define MMC_FEATURE_CORE                0x0001
+#define MMC_FEATURE_REMOVABLE_MEDIUM    0x0003
+#define MMC_FEATURE_RANDOM_READABLE     0x0010
+#define MMC_FEATURE_CD_READ             0x001E
+#define MMC_FEATURE_DVD_READ            0x001F
+
+/* Request type of GET CONFIGURATION: which features to report */
+#define MMC_GET_CONFIG_ALL              0
+#define MMC_GET_CONFIG_CURRENT          1
+#define MMC_GET_CONFIG_ONE              2
+#define MMC_GET_CONFIG_RESERVED         3
+
 #define XCOPY_DESC_OFFSET 16
 #define IDENT_DESCR_TGT_DESCR_SIZE 32
 #define XCOPY_BLK2BLK_SEG_DESC_SIZE 28
