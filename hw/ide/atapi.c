@@ -887,110 +887,90 @@ static void cmd_get_configuration(IDEState *s, uint8_t *buf)
     ide_atapi_cmd_reply(s, len, max_len);
 }
 
+/* Mode page with the current values, returns its length or 0 if unknown */
+static int atapi_mode_page(IDEState *s, int code, uint8_t *p)
+{
+    int len;
+
+    switch (code) {
+    case MODE_PAGE_R_W_ERROR: /* error recovery */
+        len = 8;
+        memset(p, 0, len);
+        p[3] = 0x05;
+        break;
+    case MODE_PAGE_AUDIO_CTL:
+        len = 16;
+        memset(p, 0, len);
+        break;
+    case MODE_PAGE_CAPABILITIES:
+        len = 22;
+        memset(p, 0, len);
+        p[2] = 0x3b; /* read CDR/CDRW/DVDROM/DVDR/DVDRAM */
+        /*
+         * Claim PLAY_AUDIO capability (0x01) since some Linux
+         * code checks for this to automount media.
+         */
+        p[4] = 0x71;
+        p[5] = 3 << 5;
+        p[6] = (1 << 0) | (1 << 3) | (1 << 5);
+        if (s->tray_locked) {
+            p[6] |= 1 << 1;
+        }
+        /* p[7]: no volume & mute control, no changer */
+        stw_be_p(&p[8], 704); /* 4x read speed */
+        p[11] = 2; /* Two volume levels */
+        stw_be_p(&p[12], 512); /* 512k buffer */
+        stw_be_p(&p[14], 704); /* 4x read speed current */
+        break;
+    default:
+        return 0;
+    }
+
+    p[0] = code;
+    p[1] = len - 2;
+    return len;
+}
+
+/* The two sizes of the command differ in the header that precedes the page */
 static void cmd_mode_sense(IDEState *s, uint8_t *buf)
 {
-    int action, code;
-    int max_len;
+    bool is_mode_sense_6 = buf[0] == GPCMD_MODE_SENSE_6;
+    int header_len = is_mode_sense_6 ? 4 : 8;
+    int max_len = is_mode_sense_6 ? buf[4] : lduw_be_p(buf + 7);
+    int action = buf[2] >> 6;
+    int code = buf[2] & 0x3f;
+    int len;
 
-    max_len = lduw_be_p(buf + 7);
-    action = buf[2] >> 6;
-    code = buf[2] & 0x3f;
-
-    switch(action) {
+    switch (action) {
     case 0: /* current values */
-        switch(code) {
-        case MODE_PAGE_R_W_ERROR: /* error recovery */
-            stw_be_p(&buf[0], 16 - 2);
-            buf[2] = 0x70;
-            buf[3] = 0;
-            buf[4] = 0;
-            buf[5] = 0;
-            buf[6] = 0;
-            buf[7] = 0;
-
-            buf[8] = MODE_PAGE_R_W_ERROR;
-            buf[9] = 16 - 10;
-            buf[10] = 0x00;
-            buf[11] = 0x05;
-            buf[12] = 0x00;
-            buf[13] = 0x00;
-            buf[14] = 0x00;
-            buf[15] = 0x00;
-            ide_atapi_cmd_reply(s, 16, max_len);
-            break;
-        case MODE_PAGE_AUDIO_CTL:
-            stw_be_p(&buf[0], 24 - 2);
-            buf[2] = 0x70;
-            buf[3] = 0;
-            buf[4] = 0;
-            buf[5] = 0;
-            buf[6] = 0;
-            buf[7] = 0;
-
-            buf[8] = MODE_PAGE_AUDIO_CTL;
-            buf[9] = 24 - 10;
-            /* Fill with CDROM audio volume */
-            buf[17] = 0;
-            buf[19] = 0;
-            buf[21] = 0;
-            buf[23] = 0;
-
-            ide_atapi_cmd_reply(s, 24, max_len);
-            break;
-        case MODE_PAGE_CAPABILITIES:
-            stw_be_p(&buf[0], 30 - 2);
-            buf[2] = 0x70;
-            buf[3] = 0;
-            buf[4] = 0;
-            buf[5] = 0;
-            buf[6] = 0;
-            buf[7] = 0;
-
-            buf[8] = MODE_PAGE_CAPABILITIES;
-            buf[9] = 30 - 10;
-            buf[10] = 0x3b; /* read CDR/CDRW/DVDROM/DVDR/DVDRAM */
-            buf[11] = 0x00;
-
-            /* Claim PLAY_AUDIO capability (0x01) since some Linux
-               code checks for this to automount media. */
-            buf[12] = 0x71;
-            buf[13] = 3 << 5;
-            buf[14] = (1 << 0) | (1 << 3) | (1 << 5);
-            if (s->tray_locked) {
-                buf[14] |= 1 << 1;
-            }
-            buf[15] = 0x00; /* No volume & mute control, no changer */
-            stw_be_p(&buf[16], 704); /* 4x read speed */
-            buf[18] = 0; /* Two volume levels */
-            buf[19] = 2;
-            stw_be_p(&buf[20], 512); /* 512k buffer */
-            stw_be_p(&buf[22], 704); /* 4x read speed current */
-            buf[24] = 0;
-            buf[25] = 0;
-            buf[26] = 0;
-            buf[27] = 0;
-            buf[28] = 0;
-            buf[29] = 0;
-            ide_atapi_cmd_reply(s, 30, max_len);
-            break;
-        default:
-            goto error_cmd;
-        }
         break;
     case 1: /* changeable values */
-        goto error_cmd;
     case 2: /* default values */
-        goto error_cmd;
+        ide_atapi_cmd_error(s, ILLEGAL_REQUEST, ASC_INV_FIELD_IN_CMD_PACKET);
+        return;
     default:
     case 3: /* saved values */
         ide_atapi_cmd_error(s, ILLEGAL_REQUEST,
                             ASC_SAVING_PARAMETERS_NOT_SUPPORTED);
-        break;
+        return;
     }
-    return;
 
-error_cmd:
-    ide_atapi_cmd_error(s, ILLEGAL_REQUEST, ASC_INV_FIELD_IN_CMD_PACKET);
+    len = atapi_mode_page(s, code, buf + header_len);
+    if (!len) {
+        ide_atapi_cmd_error(s, ILLEGAL_REQUEST, ASC_INV_FIELD_IN_CMD_PACKET);
+        return;
+    }
+    len += header_len;
+
+    memset(buf, 0, header_len);
+    if (is_mode_sense_6) {
+        buf[0] = len - 1;
+        buf[1] = 0x70;
+    } else {
+        stw_be_p(&buf[0], len - 2);
+        buf[2] = 0x70;
+    }
+    ide_atapi_cmd_reply(s, len, max_len);
 }
 
 static void cmd_test_unit_ready(IDEState *s, uint8_t *buf)
@@ -1314,6 +1294,7 @@ static const struct AtapiCmd {
     [ 0x00 ] = { cmd_test_unit_ready,               CHECK_READY | NONDATA },
     [ 0x03 ] = { cmd_request_sense,                 ALLOW_UA },
     [ 0x12 ] = { cmd_inquiry,                       ALLOW_UA },
+    [ 0x1a ] = { cmd_mode_sense, /* (6) */          0 },
     [ 0x1b ] = { cmd_start_stop_unit,               NONDATA }, /* [1] */
     [ 0x1e ] = { cmd_prevent_allow_medium_removal,  NONDATA },
     [ 0x25 ] = { cmd_read_cdvd_capacity,            CHECK_READY },

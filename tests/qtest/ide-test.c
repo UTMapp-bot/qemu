@@ -1983,6 +1983,49 @@ static void test_cdrom_get_configuration(void)
     ide_test_quit(qts);
 }
 
+static void test_cdrom_mode_sense(void)
+{
+    static const uint8_t pages[] = { 0x01, 0x0e, 0x2a };
+    QTestState *qts;
+    QPCIDevice *dev;
+    QPCIBar bmdma_bar, ide_bar;
+    uint8_t buf6[256], buf10[256];
+    int i, size6, size10;
+
+    qts = ide_test_start(
+            "-drive if=none,file=%s,media=cdrom,format=raw,id=sr0,index=0 "
+            "-device ide-cd,drive=sr0,bus=ide.0", tmp_path[0]);
+    dev = get_pci_device(qts, &bmdma_bar, &ide_bar);
+
+    /* The first command reports the new medium */
+    cdrom_packet_in(qts, dev, ide_bar, (uint8_t[12]) { 0x5a }, buf10, 256);
+
+    for (i = 0; i < ARRAY_SIZE(pages); i++) {
+        uint8_t cdb6[12] = { 0x1a, 0, pages[i], 0, 255 };
+        uint8_t cdb10[12] = { 0x5a, 0, pages[i], 0, 0, 0, 0, 1, 0 };
+
+        size6 = cdrom_packet_in(qts, dev, ide_bar, cdb6, buf6, 256);
+        size10 = cdrom_packet_in(qts, dev, ide_bar, cdb10, buf10, 256);
+
+        g_assert_cmpint(buf6[0], ==, size6 - 1);
+        g_assert_cmpint(lduw_be_p(buf10), ==, size10 - 2);
+        g_assert_cmpint(buf6[1], ==, buf10[2]);
+
+        /* The same page follows the two different headers */
+        g_assert_cmpint(buf6[4], ==, pages[i]);
+        g_assert_cmpint(buf6[5], ==, size6 - 4 - 2);
+        g_assert_cmpmem(buf6 + 4, size6 - 4, buf10 + 8, size10 - 8);
+    }
+
+    /* Unknown page */
+    g_assert_cmpint(cdrom_packet_in(qts, dev, ide_bar,
+                                    (uint8_t[12]) { 0x1a, 0, 0x3e, 0, 255 },
+                                    buf6, 256), ==, -1);
+
+    free_pci_device(dev);
+    ide_test_quit(qts);
+}
+
 static void test_cdrom_dma(void)
 {
     cdrom_read_impl(1, CDROM_DMA);
@@ -2076,6 +2119,7 @@ int main(int argc, char **argv)
     qtest_add_func("/ide/cdrom/pio_large", test_cdrom_pio_large);
     qtest_add_func("/ide/cdrom/get_configuration",
                    test_cdrom_get_configuration);
+    qtest_add_func("/ide/cdrom/mode_sense", test_cdrom_mode_sense);
     qtest_add_func("/ide/cdrom/dma", test_cdrom_dma);
     qtest_add_func("/ide/cdrom/dma_large", test_cdrom_dma_large);
     qtest_add_func("/ide/cdrom/pio_raw", test_cdrom_pio_raw);
