@@ -1047,6 +1047,10 @@ int hvf_arch_put_registers(CPUState *cpu)
 
     aarch64_save_sp(env, arm_current_el(env));
 
+    /* First, as HVF decides when the timers expire when they are written */
+    ret = hv_vcpu_set_vtimer_offset(cpu->accel->fd, hvf_state->vtimer_offset);
+    assert_hvf_ok(ret);
+
     assert(write_cpustate_to_list(arm_cpu, false));
     for (i = 0, n = arm_cpu->cpreg_array_len; i < n; i++) {
         uint64_t kvm_id = arm_cpu->cpreg_indexes[i];
@@ -1136,9 +1140,6 @@ int hvf_arch_put_registers(CPUState *cpu)
         ret = hv_vcpu_set_sys_reg(cpu->accel->fd, hvf_id, val);
         assert_hvf_ok(ret);
     }
-
-    ret = hv_vcpu_set_vtimer_offset(cpu->accel->fd, hvf_state->vtimer_offset);
-    assert_hvf_ok(ret);
 
     return 0;
 }
