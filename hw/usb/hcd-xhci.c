@@ -43,6 +43,11 @@
 #define TRB_LINK_LIMIT  32
 #define COMMAND_LIMIT   256
 #define TRANSFER_LIMIT  256
+/*
+ * How far behind a busy isochronous endpoint may be and still catch up, in
+ * microframes: 32 ms, what usb-audio buffers.
+ */
+#define ISO_CATCHUP_LIMIT  256
 
 #define LEN_CAP         0x40
 #define LEN_OPER        (0x400 + 0x10 * XHCI_MAXPORTS)
@@ -1798,8 +1803,14 @@ static void xhci_calc_iso_kick(XHCIState *xhci, XHCITransfer *xfer,
          * from now would drop the time we are behind for good. Once the
          * ring was empty, the guest has a few intervals from then to go on
          * without a gap.
+         *
+         * After a stall that no buffer covers, do start over from now. The
+         * device could only drop what comes in a burst that long, and the
+         * guest would see its stream race ahead.
          */
         if (asap >= epctx->mfindex_last &&
+            asap <= epctx->mfindex_last +
+                    MAX(ISO_CATCHUP_LIMIT, epctx->interval * 4) &&
             (epctx->mfindex_idle < 0 ||
              asap <= MAX(epctx->mfindex_last, epctx->mfindex_idle) +
                      epctx->interval * 4)) {
