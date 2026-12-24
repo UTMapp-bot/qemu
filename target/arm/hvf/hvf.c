@@ -1286,6 +1286,8 @@ static bool hvf_arm_get_host_cpu_features(ARMHostCPUFeatures *ahcf)
     }
 
     if (hvf_nested_virt_enabled()) {
+        /* The feature registers of HVF describe a CPU without EL2 */
+        FIELD_DP64_IDREG(&host_isar, ID_AA64PFR0, EL2, 1);
         /* SME is not implemented with nested virt on the Apple side */
         FIELD_DP64_IDREG(&host_isar, ID_AA64PFR1, SME, 0);
     }
