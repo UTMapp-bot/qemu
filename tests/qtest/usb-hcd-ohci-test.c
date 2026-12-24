@@ -483,6 +483,33 @@ static void test_ohci_long_list(void *obj, void *data, QGuestAllocator *alloc)
     guest_free(alloc, t.hcca);
 }
 
+/* The frame number follows the clock, however late the controller runs */
+static void test_ohci_late_frames(void *obj, void *data,
+                                  QGuestAllocator *alloc)
+{
+    static const unsigned int frames[] = { 1, 50, 99, 101, 5000, 40000 };
+    OHCITransferTest t;
+    unsigned int i;
+
+    ohci_transfer_init(&t, obj, alloc);
+    for (i = 0; i < G_N_ELEMENTS(frames); i++) {
+        uint32_t frame = ohci_readl(&t, HC_FM_NUMBER);
+
+        qtest_clock_step(t.qts, (int64_t)frames[i] * FRAME_NS);
+        g_assert_cmpuint((ohci_readl(&t, HC_FM_NUMBER) - frame) & 0xffff, ==,
+                         frames[i]);
+        g_assert_cmpuint(ohci_mem_readw(&t, t.hcca + 0x80), ==,
+                         ohci_readl(&t, HC_FM_NUMBER));
+    }
+    /* and it still works */
+    ohci_get_device_descriptor(&t);
+
+    qpci_iounmap(t.pci, t.bar);
+    guest_free(alloc, t.data);
+    guest_free(alloc, t.desc);
+    guest_free(alloc, t.hcca);
+}
+
 static void test_ohci_hotplug(void *obj, void *data, QGuestAllocator *alloc)
 {
     usb_test_hotplug(global_qtest, "ohci", "1", NULL);
@@ -548,6 +575,8 @@ static void register_ohci_pci_test(void)
     qos_add_test("ohci_pci-general-to-iso", "pci-ohci", test_ohci_transfer,
                  &opts);
     qos_add_test("ohci_pci-long-list", "pci-ohci", test_ohci_long_list, &opts);
+    qos_add_test("ohci_pci-late-frames", "pci-ohci", test_ohci_late_frames,
+                 &opts);
 }
 
 libqos_init(register_ohci_pci_test);
