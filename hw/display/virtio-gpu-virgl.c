@@ -1539,7 +1539,39 @@ static void virtio_gpu_fence_poll(void *opaque)
     virgl_renderer_poll();
     virtio_gpu_process_cmdq(g);
     if (!QTAILQ_EMPTY(&g->cmdq) || !QTAILQ_EMPTY(&g->fenceq)) {
-        timer_mod(gl->fence_poll, qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL) + 10);
+        /*
+         * Without async fencing, virgl_renderer_poll() is the only place a
+         * retired renderer fence is discovered, so this period is a hard
+         * floor under every guest operation that blocks on a fence -- keep
+         * it at the millisecond-timer granularity.
+         *
+         * With async fencing, ring (venus/neptune context) fences retire
+         * through the proxy sync thread and async_fence_bh; the poll's job
+         * shrinks to discovering vrend/global fences, which still retire
+         * only from virgl_renderer_poll() (vrend's async path is EGL-only
+         * and disabled here).  While only ring fences are pending, relax to
+         * a slow tick -- it still runs process_cmdq and catches any global
+         * fence that appears; virgl_renderer_poll() skips proxy contexts
+         * under ASYNC_FENCE_CB, so it cannot rescue a missed ring-fence
+         * wake (the sync thread's poll on the worker socket covers worker
+         * death instead).  Any pending global fence keeps the 1 ms rate.
+         */
+        uint64_t period_ms = 1;
+        if (gl->async_fence_enabled) {
+            struct virtio_gpu_ctrl_command *cmd;
+            bool poll_needed = !QTAILQ_EMPTY(&g->cmdq);
+            QTAILQ_FOREACH(cmd, &g->fenceq, next) {
+                if (!(cmd->cmd_hdr.flags & VIRTIO_GPU_FLAG_INFO_RING_IDX)) {
+                    poll_needed = true;
+                    break;
+                }
+            }
+            if (!poll_needed) {
+                period_ms = 100;
+            }
+        }
+        timer_mod(gl->fence_poll,
+                  qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL) + period_ms);
     }
 }
 
@@ -1638,6 +1670,24 @@ static int virtio_gpu_virgl_init(VirtIOGPU *g)
 #ifdef HAVE_VIRGL_RENDERER_NEPTUNE
     if (virtio_gpu_neptune_enabled(g->parent_obj.conf)) {
         flags |= VIRGL_RENDERER_NEPTUNE | VIRGL_RENDERER_RENDER_SERVER;
+    }
+#endif
+
+#if VIRGL_CHECK_VERSION(1, 1, 2)
+    if (flags & VIRGL_RENDERER_RENDER_SERVER) {
+        /*
+         * Async fencing needs no EGL on the render-server path: the proxy
+         * retires fences on its own sync thread, fed by an eventfd/pipe the
+         * render worker writes per retire.  The qemu_egl_display gate above
+         * exists for vrend, whose async path does need EGL.  Without this,
+         * the only retire discovery for venus/neptune fences is the
+         * fence_poll timer -- a 1 ms floor under every guest fence wait.
+         */
+        virtio_gpu_3d_cbs.write_fence         = virgl_write_async_fence;
+        virtio_gpu_3d_cbs.write_context_fence = virgl_write_async_context_fence;
+        flags |= VIRGL_RENDERER_ASYNC_FENCE_CB;
+        flags |= VIRGL_RENDERER_THREAD_SYNC;
+        gl->async_fence_enabled = true;
     }
 #endif
 
