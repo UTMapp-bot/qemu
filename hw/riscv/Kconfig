@@ -53,6 +53,7 @@ config RISCV_VIRT
     imply VIRTIO_VGA
     imply TEST_DEVICES
     imply TPM_TIS_SYSBUS
+    imply TPM_CRB_SYSBUS
     select DEVICE_TREE
     select RISCV_NUMA
     select GOLDFISH_RTC
@@ -79,6 +80,7 @@ config RISCV_SERVER_PLATFORM_REF
     default y
     depends on RISCV64
     imply TPM_TIS_SYSBUS
+    imply TPM_CRB_SYSBUS
     select GOLDFISH_RTC
     select PCI_EXPRESS_GENERIC_BRIDGE
     select PCIE_DEVICES

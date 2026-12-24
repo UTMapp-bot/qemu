@@ -757,6 +757,7 @@ static void rvserver_ref_machine_class_init(ObjectClass *oc, const void *data)
     hc->plug = rvserver_machine_device_plug_cb;
 #ifdef CONFIG_TPM
     machine_class_allow_dynamic_sysbus_dev(mc, TYPE_TPM_TIS_SYSBUS);
+    machine_class_allow_dynamic_sysbus_dev(mc, TYPE_TPM_CRB_SYSBUS);
 #endif
 }
 
