@@ -69,6 +69,7 @@ static void pmac_ide_atapi_transfer_cb(void *opaque, int ret)
         MACIO_DPRINTF("DMA error: %d\n", ret);
         qemu_sglist_destroy(&s->sg);
         ide_atapi_io_error(s, ret);
+        m->dma_active = false;
         goto done;
     }
 
@@ -142,6 +143,7 @@ static void pmac_ide_transfer_cb(void *opaque, int ret)
         MACIO_DPRINTF("DMA error: %d\n", ret);
         qemu_sglist_destroy(&s->sg);
         ide_dma_error(s);
+        m->dma_active = false;
         goto done;
     }
 
@@ -216,6 +218,11 @@ static void pmac_ide_transfer(DBDMA_io *io)
     IDEState *s = ide_bus_active_if(&m->bus);
 
     MACIO_DPRINTF("\n");
+
+    if (!(s->status & (BUSY_STAT | DRQ_STAT))) {
+        /* The guest has reset the drive in the middle of a transfer */
+        m->dma_active = false;
+    }
 
     if (s->drive_kind == IDE_CD) {
         block_acct_start(blk_get_stats(s->blk), &s->acct, io->len,
@@ -368,6 +375,8 @@ static void macio_ide_reset(DeviceState *dev)
 {
     MACIOIDEState *d = MACIO_IDE(dev);
 
+    /* This cancels a transfer, which must not go on to the next descriptor */
+    d->dma_active = false;
     ide_bus_reset(&d->bus, IDE_RESET_HARDWARE);
 }
 
