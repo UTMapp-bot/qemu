@@ -451,22 +451,6 @@ void ide_atapi_dma_restart(IDEState *s)
     ide_atapi_cmd(s);
 }
 
-static inline uint8_t ide_atapi_set_profile(uint8_t *buf, uint8_t *index,
-                                            uint16_t profile)
-{
-    uint8_t *buf_profile = buf + 12; /* start of profiles */
-
-    buf_profile += ((*index) * 4); /* start of indexed profile */
-    stw_be_p(buf_profile, profile);
-    buf_profile[2] = ((buf_profile[0] == buf[6]) && (buf_profile[1] == buf[7]));
-
-    /* each profile adds 4 bytes to the response */
-    (*index)++;
-    buf[11] += 4; /* Additional Length */
-
-    return 4;
-}
-
 static int ide_dvd_read_structure(IDEState *s, int format,
                                   const uint8_t *packet, uint8_t *buf)
 {
@@ -797,35 +781,83 @@ static void cmd_inquiry(IDEState *s, uint8_t *buf)
     ide_atapi_cmd_reply(s, idx, max_len);
 }
 
+/* Feature descriptor for GET CONFIGURATION, returns its length */
+static int atapi_feature(IDEState *s, uint16_t feature, uint8_t *p)
+{
+    bool persistent = true;
+    bool current = true;
+    int version = 0;
+    int len;
+
+    switch (feature) {
+    case MMC_FEATURE_PROFILE_LIST:
+        len = 12;
+        stw_be_p(p + 4, MMC_PROFILE_DVD_ROM);
+        p[6] = media_is_dvd(s);
+        stw_be_p(p + 8, MMC_PROFILE_CD_ROM);
+        p[10] = media_is_cd(s);
+        break;
+    case MMC_FEATURE_CORE:
+        len = 12;
+        version = 2;
+        stl_be_p(p + 4, 2);     /* physical interface: ATAPI */
+        p[8] = 1;               /* DBE = 1, mandatory */
+        break;
+    case MMC_FEATURE_REMOVABLE_MEDIUM:
+        len = 8;
+        version = 2;
+        p[4] = 0x39; /* tray, load=1, eject=1, unlocked at powerup, lock=1 */
+        break;
+    case MMC_FEATURE_RANDOM_READABLE:
+        len = 12;
+        persistent = false;
+        current = media_present(s);
+        stl_be_p(p + 4, ATAPI_SECTOR_SIZE);
+        stw_be_p(p + 8, 1);     /* sectors per block */
+        break;
+    case MMC_FEATURE_CD_READ:
+        len = 8;                /* no C2 errors or CD-Text */
+        persistent = false;
+        current = media_is_cd(s);
+        break;
+    case MMC_FEATURE_DVD_READ:
+        len = 4;
+        persistent = false;
+        current = media_is_dvd(s);
+        break;
+    default:
+        g_assert_not_reached();
+    }
+
+    stw_be_p(p, feature);
+    p[2] = version << 2 | persistent << 1 | current;
+    p[3] = len - 4;
+    return len;
+}
+
 static void cmd_get_configuration(IDEState *s, uint8_t *buf)
 {
-    uint32_t len;
-    uint8_t index = 0;
-    int max_len;
+    static const uint16_t features[] = {
+        MMC_FEATURE_PROFILE_LIST,
+        MMC_FEATURE_CORE,
+        MMC_FEATURE_REMOVABLE_MEDIUM,
+        MMC_FEATURE_RANDOM_READABLE,
+        MMC_FEATURE_CD_READ,
+        MMC_FEATURE_DVD_READ,
+    };
+    int request = buf[1] & 3;
+    int start = lduw_be_p(buf + 2);
+    int max_len = lduw_be_p(buf + 7);
+    int len = 8;
+    int i;
 
-    /* only feature 0 is supported */
-    if (buf[2] != 0 || buf[3] != 0) {
+    if (request == MMC_GET_CONFIG_RESERVED) {
         ide_atapi_cmd_error(s, ILLEGAL_REQUEST,
                             ASC_INV_FIELD_IN_CMD_PACKET);
         return;
     }
 
-    /* XXX: could result in alignment problems in some architectures */
-    max_len = lduw_be_p(buf + 7);
-
-    /*
-     * XXX: avoid overflow for io_buffer if max_len is bigger than
-     *      the size of that buffer (dimensioned to max number of
-     *      sectors to transfer at once)
-     *
-     *      Only a problem if the feature/profiles grow.
-     */
-    if (max_len > BDRV_SECTOR_SIZE) {
-        /* XXX: assume 1 sector */
-        max_len = BDRV_SECTOR_SIZE;
-    }
-
-    memset(buf, 0, max_len);
+    memset(buf, 0, BDRV_SECTOR_SIZE);
     /*
      * the number of sectors from the media tells us which profile
      * to use as current.  0 means there is no media
@@ -836,11 +868,21 @@ static void cmd_get_configuration(IDEState *s, uint8_t *buf)
         stw_be_p(buf + 6, MMC_PROFILE_CD_ROM);
     }
 
-    buf[10] = 0x02 | 0x01; /* persistent and current */
-    len = 12; /* headers: 8 + 4 */
-    len += ide_atapi_set_profile(buf, &index, MMC_PROFILE_DVD_ROM);
-    len += ide_atapi_set_profile(buf, &index, MMC_PROFILE_CD_ROM);
-    stl_be_p(buf, len - 4); /* data length */
+    for (i = 0; i < ARRAY_SIZE(features); i++) {
+        int feature_len;
+
+        if (features[i] < start ||
+            (request == MMC_GET_CONFIG_ONE && features[i] != start)) {
+            continue;
+        }
+        feature_len = atapi_feature(s, features[i], buf + len);
+        if (request == MMC_GET_CONFIG_CURRENT && !(buf[len + 2] & 1)) {
+            memset(buf + len, 0, feature_len);
+            continue;
+        }
+        len += feature_len;
+    }
+    stl_be_p(buf, len - 4); /* data length, however much of it is asked for */
 
     ide_atapi_cmd_reply(s, len, max_len);
 }
