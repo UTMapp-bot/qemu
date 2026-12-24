@@ -233,6 +233,8 @@ static void macio_oldworld_init(Object *obj)
     qdev_prop_set_uint32(dev, "size", MACIO_NVRAM_SIZE);
     qdev_prop_set_uint32(dev, "it_shift", 4);
 
+    qdev_prop_set_bit(DEVICE(&s->screamer), "byte-swap", true);
+
     for (i = 0; i < 2; i++) {
         macio_init_ide(s, &os->ide[i], i);
     }
