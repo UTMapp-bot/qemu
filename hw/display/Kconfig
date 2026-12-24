@@ -70,6 +70,11 @@ config BOCHS_DISPLAY
     select VGA
     select EDID
 
+config VOODOO
+    bool
+    default y if PCI_DEVICES
+    depends on PCI
+
 config FRAMEBUFFER
     bool
 
