@@ -438,6 +438,51 @@ static void test_ohci_transfer(void *obj, void *data, QGuestAllocator *alloc)
     guest_free(alloc, t.hcca);
 }
 
+/* An endpoint can have more transfers in its list than fit into a frame */
+static void test_ohci_long_list(void *obj, void *data, QGuestAllocator *alloc)
+{
+    const uint8_t setup[8] = { 0x80, 6, 0, 1, 0, 0, 18, 0 };
+    const unsigned int transfers = 40;
+    uint32_t tail, tds;
+    OHCITransferTest t;
+    unsigned int i;
+
+    ohci_transfer_init(&t, obj, alloc);
+    tds = guest_alloc(alloc, 0x1000);
+    qtest_memwrite(t.qts, SETUP_BUF(&t), setup, sizeof(setup));
+    for (i = 0; i < transfers; i++) {
+        uint32_t td = tds + i * 0x30;
+
+        ohci_write_td(&t, td, TD_DP_SETUP, SETUP_BUF(&t), td + 0x10,
+                      SETUP_BUF(&t) + 7);
+        ohci_write_td(&t, td + 0x10, TD_DP_IN | (3 << 24), CTRL_BUF(&t),
+                      td + 0x20, CTRL_BUF(&t) + 17);
+        ohci_write_td(&t, td + 0x20, TD_DP_OUT | (3 << 24), 0, td + 0x30, 0);
+    }
+    tail = tds + transfers * 0x30;
+    ohci_write_ed(&t, CTRL_ED(&t), 64 << 16, tds, tail);
+    ohci_writel(&t, HC_COMMAND_STATUS, HC_CLF);
+
+    for (i = 0; i < 20; i++) {
+        /* This also checks that the controller has not stopped */
+        ohci_step(&t);
+        if ((ohci_mem_readl(&t, CTRL_ED(&t) + 8) & ~15U) == tail) {
+            break;
+        }
+    }
+    g_assert_cmpuint(i, <, 20);
+    for (i = 0; i < transfers * 3; i++) {
+        g_assert_cmpuint(TD_CC(ohci_mem_readl(&t, tds + i * 0x10)), ==,
+                         CC_NOERROR);
+    }
+
+    guest_free(alloc, tds);
+    qpci_iounmap(t.pci, t.bar);
+    guest_free(alloc, t.data);
+    guest_free(alloc, t.desc);
+    guest_free(alloc, t.hcca);
+}
+
 static void test_ohci_hotplug(void *obj, void *data, QGuestAllocator *alloc)
 {
     usb_test_hotplug(global_qtest, "ohci", "1", NULL);
@@ -502,6 +547,7 @@ static void register_ohci_pci_test(void)
     opts.arg = GUINT_TO_POINTER(OHCI_TEST_GENERAL_TO_ISO);
     qos_add_test("ohci_pci-general-to-iso", "pci-ohci", test_ohci_transfer,
                  &opts);
+    qos_add_test("ohci_pci-long-list", "pci-ohci", test_ohci_long_list, &opts);
 }
 
 libqos_init(register_ohci_pci_test);

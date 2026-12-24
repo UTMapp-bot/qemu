@@ -42,6 +42,8 @@
 /*#define OHCI_TIME_WARP 1*/
 
 #define ED_LINK_LIMIT 32
+/* transfer descriptors of an endpoint that are handled in a frame */
+#define TD_FRAME_LIMIT 32
 
 static int64_t usb_frame_time;
 static int64_t usb_bit_time;
@@ -1223,11 +1225,10 @@ static int ohci_service_ed_list(OHCIState *ohci, uint32_t head)
                 }
             }
 
-            if (ed_cnt++ > ED_LINK_LIMIT) {
-                qemu_log_mask(LOG_GUEST_ERROR,
-                              "ohci: Too many endpoint descriptors in loop\n");
-                ohci_die(ohci);
-                return 0;
+            /* More than a frame has time for, go on in the next one */
+            if (++ed_cnt >= TD_FRAME_LIMIT) {
+                trace_usb_ohci_td_limit(cur, ed.head & OHCI_DPTR_MASK);
+                break;
             }
         }
 
