@@ -151,6 +151,20 @@ static void screamer_dma_update_status(DBDMA_channel *ch, uint32_t len)
                      MEMTXATTRS_UNSPECIFIED);
 }
 
+/*
+ * On a flush, tell the guest how much an INPUT command has received. Only a
+ * command in progress has anything to report: after it, @ch->current is
+ * already the next one, or a stale copy if the guest moved the pointer.
+ */
+static void screamer_dma_flush_status(DBDMA_channel *ch)
+{
+    uint16_t cmd = le16_to_cpu(ch->current.command) & COMMAND_MASK;
+
+    if (ch->io.processing && (cmd == INPUT_MORE || cmd == INPUT_LAST)) {
+        screamer_dma_update_status(ch, ch->io.len);
+    }
+}
+
 /* Is the flush caused by the guest clearing RUN? */
 static bool screamer_dma_stopping(DBDMA_channel *ch)
 {
@@ -235,17 +249,9 @@ static void pmac_screamer_tx_flush(DBDMA_io *io)
 {
     ScreamerState *s = io->opaque;
     DBDMA_channel *ch = io->channel;
-    dbdma_cmd *current = &ch->current;
-    uint16_t cmd;
 
     SCREAMER_DPRINTF("DMA TX flush!\n");
-#if 0
-    cmd = le16_to_cpu(current->command) & COMMAND_MASK;
-    if (cmd == OUTPUT_MORE || cmd == OUTPUT_LAST ||
-        cmd == INPUT_MORE || cmd == INPUT_LAST) {
-        screamer_dma_update_status(ch, io->len);
-    }
-#endif
+    screamer_dma_flush_status(ch);
 
     /*
      * The guest is stopping the channel: abandon any deferred transfer.
@@ -259,11 +265,6 @@ static void pmac_screamer_tx_flush(DBDMA_io *io)
         s->tx_idle = true;
         timer_del(s->tx_timer);
         ch->io.processing = false;
-    }
-
-    cmd = le16_to_cpu(current->command) & COMMAND_MASK;
-    if (cmd == INPUT_MORE || cmd == INPUT_LAST) {
-        screamer_dma_update_status(ch, io->len);
     }
 }
 
@@ -310,10 +311,9 @@ static void pmac_screamer_rx_flush(DBDMA_io *io)
 {
     ScreamerState *s = io->opaque;
     DBDMA_channel *ch = io->channel;
-    dbdma_cmd *current = &ch->current;
-    uint16_t cmd;
 
     SCREAMER_DPRINTF("DMA RX flush!\n");
+    screamer_dma_flush_status(ch);
 
     /* The guest is stopping the channel: abandon the pending transfer */
     if (screamer_dma_stopping(ch)) {
@@ -321,12 +321,6 @@ static void pmac_screamer_rx_flush(DBDMA_io *io)
         timer_del(s->rx_timer);
         ch->io.processing = false;
     }
-#if 1
-    cmd = le16_to_cpu(current->command) & COMMAND_MASK;
-    if (cmd == INPUT_MORE || cmd == INPUT_LAST) {
-        screamer_dma_update_status(ch, io->len);
-    }
-#endif
 }
 
 void macio_screamer_register_dma(ScreamerState *s, void *dbdma, int txchannel, int rxchannel)
