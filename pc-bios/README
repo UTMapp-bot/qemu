@@ -77,7 +77,10 @@
   b64af41c3276f97f0e181920400ee056b9c88037), as an OpenSSL dependency on 32-bit
   ARM. Licensing information is given in "edk2-licenses.txt". The image files
   are described by the JSON documents in the "pc-bios/descriptors" directory,
-  which conform to the "docs/interop/firmware.json" schema.
+  which conform to the "docs/interop/firmware.json" schema. The variable store
+  templates "edk2-arm-vars.fd", "edk2-i386-vars.fd" and their "-secure"
+  variants are qcow2 images, so that VM snapshots can include them; the others
+  are raw.
 
 - OpenSBI (https://github.com/riscv/opensbi) aims to provide an open-source
   reference implementation of the RISC-V Supervisor Binary Interface (SBI)
