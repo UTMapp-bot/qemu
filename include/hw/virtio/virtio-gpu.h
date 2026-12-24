@@ -157,8 +157,21 @@ struct virtio_gpu_ctrl_command {
     struct virtio_gpu_ctrl_hdr cmd_hdr;
     uint32_t error;
     bool finished;
+    /* Set if process_cmd deferred completion; keep at cmdq head for resume. */
+    bool suspended;
     QTAILQ_ENTRY(virtio_gpu_ctrl_command) next;
 };
+
+/* virtqueue_pop() does not zero the element, so every popper must reset
+ * the per-command state that virtio_gpu_process_cmdq() reads. */
+static inline void virtio_gpu_ctrl_cmd_init(struct virtio_gpu_ctrl_command *cmd,
+                                            VirtQueue *vq)
+{
+    cmd->vq = vq;
+    cmd->error = 0;
+    cmd->finished = false;
+    cmd->suspended = false;
+}
 
 struct VirtIOGPUBase {
     VirtIODevice parent_obj;
