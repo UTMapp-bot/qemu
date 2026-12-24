@@ -37,6 +37,16 @@ bool hvf_tso_mode;
 static bool hvf_kernel_irqchip_override;
 static uint32_t hvf_ipa_granule_size;
 
+/* RAM that is not page aligned, so every access to it exits to QEMU */
+typedef struct HVFUnmappedRAM {
+    hwaddr start;
+    hwaddr size;
+    QLIST_ENTRY(HVFUnmappedRAM) next;
+} HVFUnmappedRAM;
+
+static QLIST_HEAD(, HVFUnmappedRAM) hvf_unmapped_ram =
+    QLIST_HEAD_INITIALIZER(hvf_unmapped_ram);
+
 void hvf_nested_virt_enable(bool nested_virt)
 {
     hvf_nested_virt = nested_virt;
@@ -157,6 +167,40 @@ void hvf_unprotect_dirty_range(hwaddr addr, size_t size)
                      HV_MEMORY_READ | HV_MEMORY_WRITE | HV_MEMORY_EXEC);
 }
 
+/* Whether @addr is in RAM that could not be mapped. Called with the BQL. */
+bool hvf_is_unmapped_ram(hwaddr addr)
+{
+    HVFUnmappedRAM *r;
+
+    QLIST_FOREACH(r, &hvf_unmapped_ram, next) {
+        if (addr >= r->start && addr - r->start < r->size) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static void hvf_track_unmapped_ram(hwaddr start, hwaddr size, bool add)
+{
+    HVFUnmappedRAM *r;
+
+    if (add) {
+        r = g_new(HVFUnmappedRAM, 1);
+        r->start = start;
+        r->size = size;
+        QLIST_INSERT_HEAD(&hvf_unmapped_ram, r, next);
+        return;
+    }
+
+    QLIST_FOREACH(r, &hvf_unmapped_ram, next) {
+        if (r->start == start && r->size == size) {
+            QLIST_REMOVE(r, next);
+            g_free(r);
+            return;
+        }
+    }
+}
+
 static void hvf_set_phys_mem(MemoryRegionSection *section, bool add)
 {
     MemoryRegion *area = section->mr;
@@ -189,6 +233,9 @@ static void hvf_set_phys_mem(MemoryRegionSection *section, bool add)
                         "is not aligned to the page size (0x%" PRIx64 ")",
                         gpa, gpa + size, memory_region_name(area),
                         hvf_stage2_page_size());
+        }
+        if (memory_region_is_ram(area)) {
+            hvf_track_unmapped_ram(gpa, size, add);
         }
         return;
     }

@@ -2578,22 +2578,25 @@ static int hvf_handle_exception(CPUState *cpu, hv_vcpu_exit_exception_t *excp)
             break;
         }
 
-        /* Handle dirty page logging for ram. */
-        if (iswrite) {
+        /*
+         * RAM that is mapped only faults on a write to a page whose dirty
+         * state is tracked, or because the range was unmapped for a moment
+         * while the memory topology changed. Either way, run the access
+         * again: it may well have no valid syndrome to emulate it from (a
+         * store pair or SIMD access from memcpy).
+         */
+        if (!hvf_is_unmapped_ram(ipa)) {
             hwaddr xlat;
             MemoryRegion *mr = address_space_translate(as, ipa, &xlat,
-                                                       NULL, true,
+                                                       NULL, iswrite,
                                                        MEMTXATTRS_UNSPECIFIED);
-            if (memory_region_is_ram(mr)) {
+            if (memory_region_is_ram(mr) && !(iswrite && mr->readonly)) {
                 uint64_t page_size = hvf_stage2_page_size();
-                intptr_t page_mask = -(intptr_t)page_size;
-                uint64_t ipa_page = ipa & page_mask;
+                uint64_t ipa_page = ipa & -page_size;
 
-                /* TODO: Inject exception to the guest. */
-                assert(!mr->readonly);
-
-                if (memory_region_get_dirty_log_mask(mr)) {
-                    memory_region_set_dirty(mr, xlat, page_size);
+                if (iswrite && memory_region_get_dirty_log_mask(mr)) {
+                    memory_region_set_dirty(mr, xlat - (ipa - ipa_page),
+                                            page_size);
                     hvf_unprotect_dirty_range(ipa_page, page_size);
                 }
 
@@ -2602,17 +2605,29 @@ static int hvf_handle_exception(CPUState *cpu, hv_vcpu_exit_exception_t *excp)
             }
         }
 
-        /*
-         * TODO: If s1ptw, this is an error in the guest os page tables.
-         * Inject the exception into the guest.
-         */
-        assert(!s1ptw);
+        if (!isv || s1ptw) {
+            /*
+             * Without a syndrome (a store pair, SIMD or SVE access) the
+             * access cannot be emulated, and page tables outside of RAM
+             * are an error of the guest. Report a synchronous external
+             * abort, as KVM does.
+             */
+            int cur_el, target_el;
 
-        /*
-         * TODO: ISV will be 0 for SIMD or SVE accesses.
-         * Inject the exception into the guest.
-         */
-        assert(isv);
+            cpu_synchronize_state(cpu);
+            cur_el = arm_current_el(env);
+            target_el = MAX(cur_el, 1);
+            if (cur_el == 0 && (arm_hcr_el2_eff(env) & HCR_TGE)) {
+                target_el = 2;
+            }
+            env->exception.vaddress = excp->virtual_address;
+            hvf_raise_exception(cpu, EXCP_DATA_ABORT,
+                                syn_data_abort_no_iss(cur_el == target_el, 0,
+                                                      1, 0, s1ptw, iswrite,
+                                                      0x10),
+                                target_el);
+            break;
+        }
 
         /*
          * Emulate MMIO.
@@ -2680,18 +2695,17 @@ static int hvf_handle_exception(CPUState *cpu, hv_vcpu_exit_exception_t *excp)
         break;
     case EC_AA64_SMC:
         cpu_synchronize_state(cpu);
-        if (arm_cpu->psci_conduit == QEMU_PSCI_CONDUIT_SMC) {
-            /* Secure Monitor Call exception, we need to advance $pc */
-            advance_pc = true;
+        /*
+         * Secure Monitor Call exception, we need to advance $pc. Accept it
+         * whatever the PSCI conduit is: Windows 10 makes trusted SMCCC
+         * calls without asking and does not boot when they are undefined.
+         */
+        advance_pc = true;
 
-            if (!hvf_handle_psci_call(cpu, &ret)) {
-                trace_hvf_unknown_smc(env->xregs[0]);
-                /* SMCCC 1.3 section 5.2 says every unknown SMCCC call returns -1 */
-                env->xregs[0] = -1;
-            }
-        } else {
+        if (!hvf_handle_psci_call(cpu, &ret)) {
             trace_hvf_unknown_smc(env->xregs[0]);
-            hvf_raise_exception(cpu, EXCP_UDEF, syn_uncategorized(), 1);
+            /* SMCCC 1.3 section 5.2 says every unknown SMCCC call returns -1 */
+            env->xregs[0] = -1;
         }
         break;
     case EC_INSNABORT: {
