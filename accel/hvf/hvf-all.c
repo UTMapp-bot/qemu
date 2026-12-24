@@ -33,6 +33,7 @@
 bool hvf_allowed;
 bool hvf_kernel_irqchip;
 bool hvf_nested_virt;
+bool hvf_tso_mode;
 static bool hvf_kernel_irqchip_override;
 static uint32_t hvf_ipa_granule_size;
 
@@ -324,7 +325,9 @@ static int hvf_accel_init(AccelState *as, MachineState *ms)
     if (mc->get_kernel_irqchip_default) {
         bool kernel_irqchip_default = mc->get_kernel_irqchip_default(ms);
         if (!hvf_kernel_irqchip_override) {
-            hvf_kernel_irqchip = kernel_irqchip_default;
+            /* only a preference: use the emulated GIC where HVF has none */
+            hvf_kernel_irqchip = kernel_irqchip_default &&
+                                 hvf_arch_irqchip_supported();
         }
     }
 
@@ -401,6 +404,18 @@ static void hvf_prop_set_ipa_granule_size(Object *obj, Visitor *v,
     hvf_ipa_granule_size = value;
 }
 
+#ifdef __aarch64__
+static bool hvf_get_tso(Object *obj, Error **errp)
+{
+    return hvf_tso_mode;
+}
+
+static void hvf_set_tso(Object *obj, bool value, Error **errp)
+{
+    hvf_tso_mode = value;
+}
+#endif
+
 static void hvf_accel_class_init(ObjectClass *oc, const void *data)
 {
     AccelClass *ac = ACCEL_CLASS(oc);
@@ -423,6 +438,12 @@ static void hvf_accel_class_init(ObjectClass *oc, const void *data)
                               NULL, NULL);
     object_class_property_set_description(oc, "ipa-granule-size",
         "Size of a single guest page");
+
+#ifdef __aarch64__
+    object_class_property_add_bool(oc, "tso", hvf_get_tso, hvf_set_tso);
+    object_class_property_set_description(oc, "tso",
+        "Set on/off to enable/disable total store ordering mode");
+#endif
 }
 
 static const TypeInfo hvf_accel_type = {

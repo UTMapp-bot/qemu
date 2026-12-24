@@ -12,6 +12,7 @@
 #include "qemu/osdep.h"
 #include "qemu/error-report.h"
 #include "qemu/log.h"
+#include "qemu/units.h"
 
 #include "system/runstate.h"
 #include "system/hvf.h"
@@ -21,7 +22,10 @@
 #include "cpregs.h"
 #include "cpu-sysregs.h"
 
+#include <TargetConditionals.h>
+#include <dlfcn.h>
 #include <mach/mach_time.h>
+#include <sys/sysctl.h>
 
 #include "system/address-spaces.h"
 #include "system/memory.h"
@@ -1126,6 +1130,10 @@ static void clamp_id_aa64mmfr0_parange_to_ipa_size(ARMISARegisters *isar)
             chosen_ipa_bit_size : hvf_arch_get_max_ipa_bit_size();
     uint64_t id_aa64mmfr0;
 
+    if (!ipa_size) {
+        return;
+    }
+
     /* Clamp down the PARange to the IPA size the kernel supports. */
     uint8_t index = round_down_to_parange_index(ipa_size);
     id_aa64mmfr0 = GET_IDREG(isar, ID_AA64MMFR0);
@@ -1266,20 +1274,83 @@ static bool hvf_arm_get_host_cpu_features(ARMHostCPUFeatures *ahcf)
     return r == HV_SUCCESS;
 }
 
+static hv_return_t hvf_vcpu_get_actlr(hv_vcpu_t vcpu, uint64_t *value)
+{
+#if defined(CONFIG_HVF_PRIVATE)
+    return _hv_vcpu_get_actlr(vcpu, value);
+#else
+    if (__builtin_available(macOS 15, *)) {
+        return hv_vcpu_get_sys_reg(vcpu, HV_SYS_REG_ACTLR_EL1, value);
+    }
+    return HV_UNSUPPORTED;
+#endif
+}
+
+static hv_return_t hvf_vcpu_set_actlr(hv_vcpu_t vcpu, uint64_t value)
+{
+#if defined(CONFIG_HVF_PRIVATE)
+    return _hv_vcpu_set_actlr(vcpu, value);
+#else
+    if (__builtin_available(macOS 15, *)) {
+        return hv_vcpu_set_sys_reg(vcpu, HV_SYS_REG_ACTLR_EL1, value);
+    }
+    return HV_UNSUPPORTED;
+#endif
+}
+
+/* The in-kernel GIC needs macOS 15 */
+bool hvf_arch_irqchip_supported(void)
+{
+#if TARGET_OS_OSX
+    if (__builtin_available(macOS 15.0, *)) {
+        return true;
+    }
+#endif
+    return false;
+}
+
+/* Returns 0 if the host cannot tell */
 uint32_t hvf_arch_get_default_ipa_bit_size(void)
 {
-    uint32_t default_ipa_size;
-    hv_return_t ret = hv_vm_config_get_default_ipa_size(&default_ipa_size);
-    assert_hvf_ok(ret);
+#if TARGET_OS_OSX
+    if (__builtin_available(macOS 13.0, *)) {
+        uint32_t default_ipa_size;
+        hv_return_t ret = hv_vm_config_get_default_ipa_size(&default_ipa_size);
+        assert_hvf_ok(ret);
 
-    return default_ipa_size;
+        return default_ipa_size;
+    }
+#endif
+    return 0;
+}
+
+static uint64_t hvf_sysctl_ipa_size(const char *name)
+{
+    uint64_t size = 0;
+    size_t len = sizeof(size);
+
+    return sysctlbyname(name, &size, &len, NULL, 0) ? 0 : size;
 }
 
 uint32_t hvf_arch_get_max_ipa_bit_size(void)
 {
-    uint32_t max_ipa_size;
-    hv_return_t ret = hv_vm_config_get_max_ipa_size(&max_ipa_size);
-    assert_hvf_ok(ret);
+    uint32_t max_ipa_size = 0;
+
+#if TARGET_OS_OSX
+    if (__builtin_available(macOS 13.0, *)) {
+        hv_return_t ret = hv_vm_config_get_max_ipa_size(&max_ipa_size);
+        assert_hvf_ok(ret);
+    }
+#endif
+
+    if (!max_ipa_size) {
+        /* ctz64(0) is 64, so a size that is not known does not limit */
+        max_ipa_size = MIN(ctz64(hvf_sysctl_ipa_size("kern.hv.ipa_size_16k")),
+                           ctz64(hvf_sysctl_ipa_size("kern.hv.ipa_size_4k")));
+        if (max_ipa_size == 64) {
+            return 0;
+        }
+    }
 
     /*
      * We clamp any IPA size we want to back the VM with to a valid PARange
@@ -1334,16 +1405,84 @@ static bool hvf_arm_el2_supported(void)
 }
 
 
+static hv_return_t hvf_set_ipa_granule(hv_vm_config_t config,
+                                       uint32_t ipa_granule_size)
+{
+    hv_return_t (*set_ipa_granule)(hv_vm_config_t, uint32_t);
+
+    /* macOS 26 introduces a public API for setting granule size */
+#if defined(__MAC_OS_X_VERSION_MAX_ALLOWED) && defined(__MAC_26_0) && \
+    __MAC_OS_X_VERSION_MAX_ALLOWED >= __MAC_26_0
+    if (__builtin_available(macOS 26, *)) {
+        switch (ipa_granule_size) {
+        case 4 * KiB:
+            return hv_vm_config_set_ipa_granule(config, HV_IPA_GRANULE_4KB);
+        case 16 * KiB:
+            return hv_vm_config_set_ipa_granule(config, HV_IPA_GRANULE_16KB);
+        default:
+            error_report("Unsupported granule size: 0x%x", ipa_granule_size);
+            return HV_UNSUPPORTED;
+        }
+    }
+#endif
+
+    /* older macOS need to use a private API */
+    set_ipa_granule = dlsym(RTLD_NEXT, "_hv_vm_config_set_ipa_granule");
+    if (set_ipa_granule) {
+        return set_ipa_granule(config, ipa_granule_size);
+    }
+    if (ipa_granule_size != qemu_real_host_page_size()) {
+        error_report("Failed to find _hv_vm_config_set_ipa_granule");
+        return HV_UNSUPPORTED;
+    }
+
+    return HV_SUCCESS;
+}
+
+static hv_return_t hvf_set_ipa_size(hv_vm_config_t config, uint32_t pa_range)
+{
+    hv_return_t (*set_ipa_size)(hv_vm_config_t, uint64_t);
+
+#if TARGET_OS_OSX
+    if (__builtin_available(macOS 13.0, *)) {
+        return hv_vm_config_set_ipa_size(config, pa_range);
+    }
+#endif
+
+    if (!pa_range) {
+        /* the machine could not tell what it needs either: use the default */
+        return HV_SUCCESS;
+    }
+
+    /* older macOS need to use a private API */
+    set_ipa_size = dlsym(RTLD_NEXT, "_hv_vm_config_set_ipa_size");
+    return set_ipa_size ? set_ipa_size(config, 1ULL << pa_range)
+                        : HV_UNSUPPORTED;
+}
+
 hv_return_t hvf_arch_vm_create(MachineState *ms, uint32_t pa_range)
 {
     hv_return_t ret;
     hv_vm_config_t config = hv_vm_config_create();
 
-    ret = hv_vm_config_set_ipa_size(config, pa_range);
+#if defined(CONFIG_HVF_PRIVATE)
+    if (hvf_tso_mode) {
+        _hv_vm_config_set_isa(config, HV_VM_CONFIG_ISA_PRIVATE);
+    }
+#endif
+
+    ret = hvf_set_ipa_size(config, pa_range);
     if (ret != HV_SUCCESS) {
         goto cleanup;
     }
     chosen_ipa_bit_size = pa_range;
+
+    if (hvf_get_ipa_granule_size()) {
+        ret = hvf_set_ipa_granule(config, hvf_get_ipa_granule_size());
+        if (ret != HV_SUCCESS) {
+            goto cleanup;
+        }
+    }
 
     if (__builtin_available(macOS 15.0, *)) {
         if (hvf_nested_virt_enabled()) {
@@ -1409,8 +1548,8 @@ int hvf_arch_init_vcpu(CPUState *cpu)
     if (__builtin_available(macOS 15.2, *)) {
         if (cpu_isar_feature(aa64_sme, arm_cpu)) {
             sregs_match_len += ARRAY_SIZE(hvf_sreg_list_sme2) + 1;
-        }
 
+            /* Not without SME, the ids are made up in hvf_sme_stubs.h */
 #define DEF_SYSREG_15_02(HVF_ID, ...) \
         g_assert(HVF_ID == KVMID_TO_HVF(KVMID_AA64_SYS_REG64(__VA_ARGS__)));
 #define DEF_SYSREG(...)
@@ -1422,6 +1561,7 @@ int hvf_arch_init_vcpu(CPUState *cpu)
 
 #undef DEF_SYSREG
 #undef DEF_SYSREG_15_02
+        }
     }
     env->aarch64 = true;
 
@@ -1501,9 +1641,25 @@ int hvf_arch_init_vcpu(CPUState *cpu)
     assert_hvf_ok(ret);
 
     clamp_id_aa64mmfr0_parange_to_ipa_size(&arm_cpu->isar);
-    ret = hv_vcpu_set_sys_reg(cpu->accel->fd, HV_SYS_REG_ID_AA64MMFR0_EL1,
-                              GET_IDREG(&arm_cpu->isar, ID_AA64MMFR0));
-    assert_hvf_ok(ret);
+#if !defined(CONFIG_HVF_PRIVATE) || TARGET_OS_OSX
+    /* There is only one IPA size before, and the register can not be set */
+    if (__builtin_available(macOS 13.0, *)) {
+        ret = hv_vcpu_set_sys_reg(cpu->accel->fd, HV_SYS_REG_ID_AA64MMFR0_EL1,
+                                  GET_IDREG(&arm_cpu->isar, ID_AA64MMFR0));
+        assert_hvf_ok(ret);
+    }
+#endif
+
+    /* enable TSO mode */
+    if (hvf_tso_mode) {
+        uint64_t actlr;
+
+        ret = hvf_vcpu_get_actlr(cpu->accel->fd, &actlr);
+        assert_hvf_ok(ret);
+        actlr |= ACTLR_EL1_TSO_ENABLE_MASK;
+        ret = hvf_vcpu_set_actlr(cpu->accel->fd, actlr);
+        assert_hvf_ok(ret);
+    }
 
     if (!hvf_irqchip_in_kernel()) {
         cpu->accel->wfi_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL,

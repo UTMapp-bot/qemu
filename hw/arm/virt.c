@@ -4177,6 +4177,11 @@ static int virt_get_physical_address_range(MachineState *ms,
 {
     VirtMachineState *vms = VIRT_MACHINE(ms);
 
+    /* Unknown max ipa size, we'll let the caller figure it out */
+    if (max_ipa_size == 0) {
+        return 0;
+    }
+
     /* We freeze the memory map to compute the highest gpa */
     virt_set_memmap(vms, max_ipa_size);
 

@@ -26,9 +26,11 @@ void hvf_arm_set_cpu_features_from_host(ARMCPU *cpu);
 /*
  * We need access to types from macOS SDK >=15.2, so expose stubs if the
  * headers are not available until we raise our minimum macOS version.
+ * The headers of the private iOS build have them, see hvf/hvf-private.c.
  */
-#ifdef __MAC_OS_X_VERSION_MAX_ALLOWED
-  #if (__MAC_OS_X_VERSION_MAX_ALLOWED >= 150200) && defined(__aarch64__)
+#if defined(__MAC_OS_X_VERSION_MAX_ALLOWED) || defined(CONFIG_HVF_PRIVATE)
+  #if (defined(CONFIG_HVF_PRIVATE) || \
+       (__MAC_OS_X_VERSION_MAX_ALLOWED >= 150200)) && defined(__aarch64__)
     #include "system/hvf_int.h"
 
     static inline bool hvf_arm_sme2_supported(void)

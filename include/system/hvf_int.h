@@ -25,6 +25,19 @@ typedef hv_vcpu_t hvf_vcpuid;
 typedef hv_vcpuid_t hvf_vcpuid;
 #endif
 
+#if defined(__aarch64__)
+#if defined(CONFIG_HVF_PRIVATE)
+extern hv_return_t _hv_vm_config_set_isa(hv_vm_config_t config, uint32_t isa);
+extern hv_return_t _hv_vcpu_get_actlr(hv_vcpu_t vcpu, uint64_t *value);
+extern hv_return_t _hv_vcpu_set_actlr(hv_vcpu_t vcpu, uint64_t value);
+
+#define HV_VM_CONFIG_ISA_PRIVATE (3)
+#define ACTLR_EL1_TSO_ENABLE_MASK ((1 << 1) | (1 << 9))
+#else
+#define ACTLR_EL1_TSO_ENABLE_MASK (1 << 1)
+#endif
+#endif
+
 typedef struct hvf_vcpu_caps {
     uint64_t vmx_cap_pinbased;
     uint64_t vmx_cap_procbased;
@@ -42,6 +55,7 @@ struct HVFState {
     QTAILQ_HEAD(, hvf_sw_breakpoint) hvf_sw_breakpoints;
 };
 extern HVFState *hvf_state;
+extern bool hvf_tso_mode;
 
 struct AccelCPUState {
     hvf_vcpuid fd;
@@ -64,6 +78,7 @@ uint32_t hvf_arch_get_max_ipa_bit_size(void);
 void hvf_kick_vcpu_thread(CPUState *cpu);
 uint32_t hvf_get_ipa_granule_size(void);
 uint64_t hvf_stage2_page_size(void);
+bool hvf_arch_irqchip_supported(void);
 
 /* Must be called by the owning thread */
 int hvf_arch_init_vcpu(CPUState *cpu);

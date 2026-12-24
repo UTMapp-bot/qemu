@@ -229,6 +229,11 @@ int hvf_arch_init(void)
     return 0;
 }
 
+bool hvf_arch_irqchip_supported(void)
+{
+    return false;
+}
+
 /* 48-bit on all Intel Macs. Function currently unused. */
 uint32_t hvf_arch_get_default_ipa_bit_size(void)
 {
