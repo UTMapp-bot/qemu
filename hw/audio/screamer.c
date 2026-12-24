@@ -23,6 +23,7 @@
  */
 
 #include "qemu/osdep.h"
+#include "qapi/error.h"
 #include "qemu/audio.h"
 #include "hw/core/hw-error.h"
 #include "hw/core/irq.h"
@@ -345,6 +346,10 @@ static void screamer_update_volume(ScreamerState *s)
     SCREAMER_DPRINTF("setting mute: %d, attenuation L: %d R: %d\n",
                      muted, att_left, att_right);
 
+    if (!s->voice) {
+        return;
+    }
+
     audio_be_set_volume_out_lr(s->audio_be, s->voice, muted,
                                (0xf - att_left) << 4, (0xf - att_right) << 4);
 }
@@ -357,6 +362,10 @@ static void screamer_update_settings(ScreamerState *s)
         .fmt = AUDIO_FORMAT_S16,
         .big_endian = true,
     };
+
+    if (!s->audio_be) {
+        return;
+    }
 
     s->voice = audio_be_open_out(s->audio_be, s->voice, s_spk, s,
                                  screamerspk_callback, &as);
@@ -399,9 +408,14 @@ static void screamer_reset(DeviceState *dev)
 static void screamer_realizefn(DeviceState *dev, Error **errp)
 {
     ScreamerState *s = SCREAMER(dev);
+    Error *local_err = NULL;
 
-    if (!audio_be_check(&s->audio_be, errp)) {
-        return;
+    /*
+     * The device is part of the board, so a machine without an audio
+     * backend has it too: the guest can play, and nobody hears it.
+     */
+    if (!audio_be_check(&s->audio_be, &local_err)) {
+        warn_reportf_err(local_err, "screamer: the guest's sound is off: ");
     }
 
     s->shift = 2;
