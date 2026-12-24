@@ -22,6 +22,22 @@ QEMU emulates the following PowerMac peripherals:
     audio backend; without one the chip is present but silent.
 
 
+Machine options for ``mac99``
+-----------------------------
+
+``via=cuda|pmu|pmu-adb``
+   The chip for the keyboard, the mouse and the power. The default is ``cuda``.
+
+``cpu-mhz=N``
+   The speed of the CPU that the guest is told, 900 by default. It does not
+   change how fast the guest runs.
+
+``core99-nvram=on|off``
+   NVRAM like that of a real machine, off by default. Mac OS X needs it to read
+   and set the variables, which the installer does in its last step. The
+   variables from ``-prom-env`` are back after each restart of the guest. A
+   saved state can only be loaded with the same setting.
+
 Missing devices
 ---------------
 

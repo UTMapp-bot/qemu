@@ -109,6 +109,7 @@ struct Core99MachineState {
 
     Core99ViaConfig via_config;
     uint32_t cpu_mhz;
+    bool core99_nvram;
 };
 
 static void fw_cfg_boot_set(void *opaque, const char *boot_device,
@@ -461,12 +462,18 @@ static void ppc_core99_init(MachineState *machine)
         nvram_addr = 0xFFE00000;
     }
     dev = qdev_new(TYPE_MACIO_NVRAM);
-    qdev_prop_set_uint32(dev, "size", MACIO_NVRAM_SIZE);
-    qdev_prop_set_uint32(dev, "it_shift", 1);
-    sysbus_realize_and_unref(SYS_BUS_DEVICE(dev), &error_fatal);
+    if (core99_machine->core99_nvram) {
+        qdev_prop_set_uint32(dev, "size", CORE99_NVRAM_SIZE);
+        qdev_prop_set_bit(dev, "core99-flash", true);
+        sysbus_realize_and_unref(SYS_BUS_DEVICE(dev), &error_fatal);
+    } else {
+        qdev_prop_set_uint32(dev, "size", MACIO_NVRAM_SIZE);
+        qdev_prop_set_uint32(dev, "it_shift", 1);
+        sysbus_realize_and_unref(SYS_BUS_DEVICE(dev), &error_fatal);
+        nvr = MACIO_NVRAM(dev);
+        pmac_format_nvram_partition(nvr, MACIO_NVRAM_SIZE);
+    }
     sysbus_mmio_map(SYS_BUS_DEVICE(dev), 0, nvram_addr);
-    nvr = MACIO_NVRAM(dev);
-    pmac_format_nvram_partition(nvr, MACIO_NVRAM_SIZE);
     /* No PCI init: the BIOS will do it */
 
     dev = qdev_new(TYPE_FW_CFG_MEM);
@@ -520,6 +527,9 @@ static void ppc_core99_init(MachineState *machine)
                    core99_machine->cpu_mhz * 1000000);
     fw_cfg_add_i32(fw_cfg, FW_CFG_PPC_BUSFREQ, BUSFREQ);
     fw_cfg_add_i32(fw_cfg, FW_CFG_PPC_NVRAM_ADDR, nvram_addr);
+    if (core99_machine->core99_nvram) {
+        fw_cfg_add_i32(fw_cfg, FW_CFG_PPC_NVRAM_FLAT, 1);
+    }
 
     /* MacOS NDRV VGA driver */
     filename = qemu_find_file(QEMU_FILE_TYPE_BIOS, NDRV_VGA_FILENAME);
@@ -597,6 +607,16 @@ static void core99_set_cpu_mhz(Object *obj, Visitor *v, const char *name,
     CORE99_MACHINE(obj)->cpu_mhz = value;
 }
 
+static bool core99_get_nvram(Object *obj, Error **errp)
+{
+    return CORE99_MACHINE(obj)->core99_nvram;
+}
+
+static void core99_set_nvram(Object *obj, bool value, Error **errp)
+{
+    CORE99_MACHINE(obj)->core99_nvram = value;
+}
+
 static void core99_machine_class_init(ObjectClass *oc, const void *data)
 {
     MachineClass *mc = MACHINE_CLASS(oc);
@@ -627,6 +647,11 @@ static void core99_machine_class_init(ObjectClass *oc, const void *data)
     object_class_property_set_description(oc, "cpu-mhz",
         "CPU speed in MHz that the guest is told, has no effect on the "
         "emulation");
+
+    object_class_property_add_bool(oc, "core99-nvram", core99_get_nvram,
+                                   core99_set_nvram);
+    object_class_property_set_description(oc, "core99-nvram",
+        "NVRAM like that of a real machine, for Mac OS X");
 }
 
 static char *core99_get_via_config(Object *obj, Error **errp)
