@@ -481,7 +481,7 @@ static uint64_t screamer_read(void *opaque, hwaddr addr, unsigned size)
     case CODEC_STAT_REG:
         if (s->codec_ctrl_regs[7] & 1) {
             /* Read back mode */
-            val = s->codec_ctrl_regs[(s->codec_ctrl_regs[7] >> 1) & 0xe];
+            val = s->codec_ctrl_regs[(s->codec_ctrl_regs[7] >> 1) & 0x7];
         } else {
             /* Return status register */
             val = s->regs[addr] & ~0xff00;
