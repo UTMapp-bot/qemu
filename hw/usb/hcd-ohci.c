@@ -44,6 +44,10 @@
 #define ED_LINK_LIMIT 32
 /* transfer descriptors of an endpoint that are handled in a frame */
 #define TD_FRAME_LIMIT 32
+/* frames to catch up with when the host was late, any more are skipped */
+#define LATE_FRAME_LIMIT 100
+/* and not too many at once, isochronous TDs compare signed 16-bit numbers */
+#define SKIP_FRAME_LIMIT 0x4000
 
 static int64_t usb_frame_time;
 static int64_t usb_bit_time;
@@ -1254,6 +1258,25 @@ static void ohci_sof(OHCIState *ohci)
     ohci_set_interrupt(ohci, OHCI_INTR_SF);
 }
 
+/*
+ * Number of frames that end now. More than one if the host has not run the
+ * controller for a while: going through all of them would keep the main loop
+ * busy for even longer, and forever if a frame takes more than 1 ms.
+ */
+static unsigned int ohci_frames_passed(OHCIState *ohci)
+{
+    int64_t late = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) - ohci->sof_time;
+    int64_t frames = late / usb_frame_time;
+
+    if (frames <= LATE_FRAME_LIMIT) {
+        return 1;
+    }
+    frames = MIN(frames, SKIP_FRAME_LIMIT);
+    trace_usb_ohci_frames_skipped(frames - 1);
+    ohci->sof_time += (frames - 1) * usb_frame_time;
+    return frames;
+}
+
 /* Process Control and Bulk lists. */
 static void ohci_process_lists(OHCIState *ohci)
 {
@@ -1280,6 +1303,7 @@ static void ohci_frame_boundary(void *opaque)
 {
     OHCIState *ohci = opaque;
     struct ohci_hcca hcca;
+    uint16_t old_frame_number;
 
     if (ohci_read_hcca(ohci, ohci->hcca, &hcca)) {
         trace_usb_ohci_hcca_read_error(ohci->hcca);
@@ -1311,12 +1335,13 @@ static void ohci_frame_boundary(void *opaque)
     ohci->frt = ohci->fit;
 
     /* Increment frame number and take care of endianness. */
-    ohci->frame_number = (ohci->frame_number + 1) & 0xffff;
+    old_frame_number = ohci->frame_number;
+    ohci->frame_number += ohci_frames_passed(ohci);
     hcca.frame = cpu_to_le16(ohci->frame_number);
     /* When the HC updates frame number, set pad to 0. Ref OHCI Spec 4.4.1*/
     hcca.pad = 0;
     /* FrameNumberOverflow happens when bit 15 of frame number changes */
-    if (ohci->frame_number == 0x8000 || ohci->frame_number == 0) {
+    if ((old_frame_number ^ ohci->frame_number) & 0x8000) {
         ohci_set_interrupt(ohci, OHCI_INTR_FNO);
     }
 

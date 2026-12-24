@@ -70,6 +70,7 @@ usb_ohci_mem_port_write(uint32_t size, const char *name, uint32_t port, uint32_t
 usb_ohci_mem_write_unaligned(uint32_t addr) "at 0x%x"
 usb_ohci_mem_write_bad_offset(uint32_t addr) "0x%x"
 usb_ohci_td_limit(uint32_t cur, uint32_t head) "ED @ 0x%.8x head=0x%.8x"
+usb_ohci_frames_skipped(int64_t frames) "%" PRId64 " frames"
 usb_ohci_process_lists(uint32_t head, uint32_t cur) "head 0x%x, cur 0x%x"
 usb_ohci_set_frame_interval(const char *name, uint16_t fi_x, uint16_t fi_u) "%s: FrameInterval = 0x%x (%u)"
 usb_ohci_hub_power_up(void) "powered up all ports"
