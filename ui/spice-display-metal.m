@@ -18,7 +18,6 @@
 @property (nonatomic, readonly) id<MTLTexture> renderTarget;
 @property (nonatomic, readonly) id<MTLCommandQueue> commandQueue;
 @property (nonatomic, nullable, retain) id<MTLTexture> scanoutTexture;
-@property (nonatomic, assign) CGRect scanoutRect;
 /* draws a scanout whose texel layout differs from the surface's (a 10-bit
  * fullscreen primary into the 8-bit surface): a blit copies raw bits */
 @property (nonatomic, nullable, retain) id<MTLRenderPipelineState> convertPipeline;
@@ -30,8 +29,6 @@
                        surface:(IOSurfaceRef)surface
                          width:(NSInteger)width
                         height:(NSInteger)height;
-- (void)scanoutTexture:(id<MTLTexture>)texture rect:(CGRect)rect;
-- (void)scanoutDisable;
 - (void)drawFrameAtRect:(CGRect)rect completion:(void (^)(void))completion;
 
 @end
@@ -79,21 +76,9 @@
     [super dealloc];
 }
 
-- (void)scanoutTexture:(id<MTLTexture>)texture rect:(CGRect)rect
-{
-    self.scanoutTexture = texture;
-    self.scanoutRect = rect;
-}
-
-- (void)scanoutDisable
-{
-    self.scanoutTexture = nil;
-    self.scanoutRect = CGRectMake(0, 0, 0, 0);
-}
-
 /* A full-screen triangle whose fragments read the source texel at the same
- * position the blit would copy from (destination pixel + scanout origin).
- * Scanout alpha carries nothing (DXGI ignores it), so the output is opaque. */
+ * position, as the blit copies it.  Scanout alpha carries nothing (DXGI
+ * ignores it), so the output is opaque. */
 static NSString *const convert_shader_source =
     @"#include <metal_stdlib>\n"
      "using namespace metal;\n"
@@ -103,9 +88,8 @@ static NSString *const convert_shader_source =
      "    return { float4(p * 2.0 - 1.0, 0.0, 1.0) };\n"
      "}\n"
      "fragment float4 convert_fs(V in [[stage_in]],\n"
-     "                           texture2d<float> src [[texture(0)]],\n"
-     "                           constant uint2 &origin [[buffer(0)]]) {\n"
-     "    return float4(src.read(uint2(in.pos.xy) + origin).rgb, 1.0);\n"
+     "                           texture2d<float> src [[texture(0)]]) {\n"
+     "    return float4(src.read(uint2(in.pos.xy)).rgb, 1.0);\n"
      "}\n";
 
 /* Formats the conversion may copy unencoded into the 8-bit surface: the
@@ -155,6 +139,11 @@ static bool convertible(MTLPixelFormat f)
     return self.convertPipeline;
 }
 
+/*
+ * The rect is the guest's flush, in framebuffer coordinates.  The surface
+ * holds the whole framebuffer, of which the client is told (through the
+ * monitor config) which part to show, so each texel keeps its position.
+ */
 - (void)drawFrameAtRect:(CGRect)rect completion:(void (^)(void))completion
 {
     @autoreleasepool {
@@ -166,13 +155,9 @@ static bool convertible(MTLPixelFormat f)
         MTLPixelFormat srcFormat = self.scanoutTexture.pixelFormat;
         /* the rect comes from the guest's flush: keep the scissor inside
          * the attachment, as Metal requires, and the reads inside the
-         * scanout texture past its origin */
-        NSUInteger ox = (NSUInteger)self.scanoutRect.origin.x;
-        NSUInteger oy = (NSUInteger)self.scanoutRect.origin.y;
-        NSUInteger srcw = self.scanoutTexture.width > ox ? self.scanoutTexture.width - ox : 0;
-        NSUInteger srch = self.scanoutTexture.height > oy ? self.scanoutTexture.height - oy : 0;
-        NSUInteger tw = MIN(self.renderTarget.width, srcw);
-        NSUInteger th = MIN(self.renderTarget.height, srch);
+         * scanout texture */
+        NSUInteger tw = MIN(self.renderTarget.width, self.scanoutTexture.width);
+        NSUInteger th = MIN(self.renderTarget.height, self.scanoutTexture.height);
         NSUInteger sx = MIN((NSUInteger)MAX(rect.origin.x, 0), tw);
         NSUInteger sy = MIN((NSUInteger)MAX(rect.origin.y, 0), th);
         NSUInteger sw = MIN((NSUInteger)MAX(rect.size.width, 0), tw - sx);
@@ -187,18 +172,15 @@ static bool convertible(MTLPixelFormat f)
                 pass.colorAttachments[0].storeAction = MTLStoreActionStore;
                 id<MTLRenderCommandEncoder> enc =
                     [commandBuffer renderCommandEncoderWithDescriptor:pass];
-                uint32_t origin[2] = { (uint32_t)self.scanoutRect.origin.x,
-                                       (uint32_t)self.scanoutRect.origin.y };
                 [enc setRenderPipelineState:self.convertPipeline];
                 [enc setScissorRect:(MTLScissorRect){ sx, sy, sw, sh }];
                 [enc setFragmentTexture:self.scanoutTexture atIndex:0];
-                [enc setFragmentBytes:origin length:sizeof(origin) atIndex:0];
                 [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
                 [enc endEncoding];
             }
         } else if (sw && sh) {
             id<MTLBlitCommandEncoder> blit = [commandBuffer blitCommandEncoder];
-            MTLOrigin origin = MTLOriginMake(ox + sx, oy + sy, 0);
+            MTLOrigin origin = MTLOriginMake(sx, sy, 0);
             MTLSize size = MTLSizeMake(sw, sh, 1);
 
             [blit copyFromTexture:self.scanoutTexture
@@ -209,7 +191,7 @@ static bool convertible(MTLPixelFormat f)
                         toTexture:self.renderTarget
                  destinationSlice:0
                  destinationLevel:0
-                destinationOrigin:MTLOriginMake(sx, sy, 0)];
+                destinationOrigin:origin];
 
             [blit endEncoding];
         }
@@ -272,18 +254,14 @@ void qemu_spice_display_metal_wait(SpiceDisplayMetalContext ctx)
 }
 
 void qemu_spice_display_metal_scanout_texture(SpiceDisplayMetalContext ctx,
-                                              MTLTexture_id tex, uint32_t x, uint32_t y,
-                                              uint32_t w, uint32_t h)
+                                              MTLTexture_id tex)
 {
-    CGRect rect = CGRectMake(x, y, w, h);
-
-    [(SpiceDisplayMetal *)ctx scanoutTexture:(id<MTLTexture>)tex
-                                        rect:rect];
+    [(SpiceDisplayMetal *)ctx setScanoutTexture:(id<MTLTexture>)tex];
 }
 
 void qemu_spice_display_metal_scanout_disable(SpiceDisplayMetalContext ctx)
 {
-    [(SpiceDisplayMetal *)ctx scanoutDisable];
+    [(SpiceDisplayMetal *)ctx setScanoutTexture:nil];
 }
 
 bool qemu_spice_display_metal_has_scanout(SpiceDisplayMetalContext ctx)

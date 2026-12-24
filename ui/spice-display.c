@@ -1904,8 +1904,7 @@ static void qemu_spice_gl_scanout_texture(DisplayChangeListener *dcl,
 #if defined(CONFIG_METAL)
     if (ssd->metal_context && native.type == SCANOUT_TEXTURE_NATIVE_TYPE_METAL) {
         qemu_spice_display_metal_scanout_texture(ssd->metal_context,
-                                                 native.handle,
-                                                 x, y, w, h);
+                                                 native.handle);
     } else if (ssd->metal_context) {
         qemu_spice_display_metal_scanout_disable(ssd->metal_context);
     }
