@@ -594,6 +594,8 @@ void DBDMA_register_channel(void *dbdma, int nchan, qemu_irq irq,
     ch->rw = rw;
     ch->flush = flush;
     ch->io.opaque = opaque;
+    /* A command that is in progress in a migration stream needs it, too */
+    ch->io.dma_end = dbdma_end;
 }
 
 static void dbdma_control_write(DBDMA_channel *ch)
