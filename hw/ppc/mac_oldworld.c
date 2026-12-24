@@ -236,6 +236,11 @@ static void ppc_heathrow_init(MachineState *machine)
     qdev_prop_set_chr(dev, "chrA", serial_hd(0));
     qdev_prop_set_chr(dev, "chrB", serial_hd(1));
 
+    if (machine->audiodev) {
+        dev = DEVICE(object_resolve_path_component(macio, "screamer"));
+        qdev_prop_set_string(dev, "audiodev", machine->audiodev);
+    }
+
     dinfo = drive_get(IF_MTD, 0, 0);
     if (dinfo) {
         dev = DEVICE(object_resolve_path_component(macio, "nvram"));
@@ -425,6 +430,7 @@ static void heathrow_class_init(ObjectClass *oc, const void *data)
     mc->default_nic = "ne2k_pci";
     mc->ignore_boot_device_suffixes = true;
     mc->default_ram_id = "ppc_heathrow.ram";
+    machine_add_audiodev_property(mc);
     fwc->get_dev_path = heathrow_fw_dev_path;
 }
 
