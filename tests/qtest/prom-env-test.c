@@ -90,6 +90,10 @@ int main(int argc, char *argv[])
 
     if (!strcmp(arch, "ppc")) {
         add_tests(ppc_machines);
+        if (qtest_has_machine("mac99")) {
+            qtest_add_data_func("prom-env/mac99/core99-nvram",
+                                "mac99,core99-nvram=on", test_machine);
+        }
     } else if (!strcmp(arch, "ppc64")) {
         add_tests(ppc_machines);
         if (g_test_slow()) {
