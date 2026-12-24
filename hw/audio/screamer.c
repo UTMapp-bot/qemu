@@ -358,8 +358,8 @@ static void screamer_update_settings(ScreamerState *s)
 static void screamer_update_volume(ScreamerState *s)
 {
     uint8_t muted = s->codec_ctrl_regs[0x1] & 0x80 ? 1 : 0;
-    uint8_t att_left = (s->codec_ctrl_regs[0x4] & 0xf);
-    uint8_t att_right = (s->codec_ctrl_regs[0x4] & 0x3c0) >> 6;
+    uint8_t att_left = (s->codec_ctrl_regs[0x4] & 0x3c0) >> 6;
+    uint8_t att_right = (s->codec_ctrl_regs[0x4] & 0xf);
 
     SCREAMER_DPRINTF("setting mute: %d, attenuation L: %d R: %d\n",
                      muted, att_left, att_right);
