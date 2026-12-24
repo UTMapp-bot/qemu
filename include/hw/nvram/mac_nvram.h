@@ -31,6 +31,10 @@
 
 #define MACIO_NVRAM_SIZE 0x2000
 
+/* The flash of a Core99 machine: one bank in use and one to write the next */
+#define CORE99_NVRAM_BANK_SIZE 0x2000
+#define CORE99_NVRAM_SIZE (2 * CORE99_NVRAM_BANK_SIZE)
+
 #define TYPE_MACIO_NVRAM "macio-nvram"
 OBJECT_DECLARE_SIMPLE_TYPE(MacIONVRAMState, MACIO_NVRAM)
 
@@ -41,6 +45,10 @@ struct MacIONVRAMState {
 
     uint32_t size;
     uint32_t it_shift;
+    bool core99_flash;
+
+    uint8_t flash_mode;
+    bool flash_unlocked;
 
     MemoryRegion mem;
     uint8_t *data;
