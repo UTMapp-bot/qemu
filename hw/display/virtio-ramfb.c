@@ -2,7 +2,7 @@
 #include "system/system.h"
 #include "hw/pci/pci.h"
 #include "ui/console.h"
-#include "hw/qdev-properties.h"
+#include "hw/core/qdev-properties.h"
 #include "virtio-ramfb.h"
 #include "qapi/error.h"
 #include "qom/object.h"
@@ -29,7 +29,7 @@ static void virtio_ramfb_invalidate_display(void *opaque)
     }
 }
 
-static void virtio_ramfb_text_update(void *opaque, console_ch_t *chardata)
+static void virtio_ramfb_text_update(void *opaque, uint32_t *chardata)
 {
     VirtIORAMFBBase *vramfb = opaque;
     VirtIOGPUBase *g = vramfb->vgpu;
@@ -39,16 +39,17 @@ static void virtio_ramfb_text_update(void *opaque, console_ch_t *chardata)
     }
 }
 
-static void virtio_ramfb_update_display(void *opaque)
+static bool virtio_ramfb_update_display(void *opaque)
 {
     VirtIORAMFBBase *vramfb = opaque;
     VirtIOGPUBase *g = vramfb->vgpu;
 
     if (g->enable) {
-        g->hw_ops->gfx_update(g);
-    } else {
-        ramfb_display_update(g->scanout[0].con, vramfb->ramfb);
+        return g->hw_ops->gfx_update(g);
     }
+
+    ramfb_display_update(g->scanout[0].con, vramfb->ramfb);
+    return true;
 }
 
 static void virtio_ramfb_ui_info(void *opaque, uint32_t idx, QemuUIInfo *info)
@@ -84,7 +85,7 @@ static const VMStateDescription vmstate_virtio_ramfb = {
     .name = "virtio-ramfb",
     .version_id = 2,
     .minimum_version_id = 2,
-    .fields = (VMStateField[]) {
+    .fields = (const VMStateField[]) {
         /* no pci stuff here, saving the virtio device will handle that */
         /* FIXME */
         VMSTATE_END_OF_LIST()
@@ -119,8 +120,8 @@ static void virtio_ramfb_realize(VirtIOPCIProxy *vpci_dev, Error **errp)
     }
 
     /* init ramfb */
-    vramfb->ramfb = ramfb_setup(errp);
-    graphic_console_set_hwops(g->scanout[0].con, &virtio_ramfb_ops, vramfb);
+    vramfb->ramfb = ramfb_setup(true, errp);
+    qemu_graphic_console_set_hwops(g->scanout[0].con, &virtio_ramfb_ops, vramfb);
 
     for (i = 0; i < g->conf.max_outputs; i++) {
         object_property_set_link(OBJECT(g->scanout[i].con), "device",
@@ -143,7 +144,7 @@ static const Property virtio_ramfb_base_properties[] = {
     DEFINE_VIRTIO_GPU_PCI_PROPERTIES(VirtIOPCIProxy),
 };
 
-static void virtio_ramfb_base_class_init(ObjectClass *klass, void *data)
+static void virtio_ramfb_base_class_init(ObjectClass *klass, const void *data)
 {
     DeviceClass *dc = DEVICE_CLASS(klass);
     VirtioPCIClass *k = VIRTIO_PCI_CLASS(klass);

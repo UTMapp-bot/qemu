@@ -1,6 +1,6 @@
 #include "qemu/osdep.h"
 #include "hw/pci/pci.h"
-#include "hw/qdev-properties.h"
+#include "hw/core/qdev-properties.h"
 #include "hw/virtio/virtio-gpu.h"
 #include "hw/display/vga.h"
 #include "qapi/error.h"
@@ -23,7 +23,7 @@ struct VirtIORAMFBGL {
 static void virtio_ramfb_gl_inst_initfn(Object *obj)
 {
     VirtIORAMFBGL *dev = VIRTIO_RAMFB_GL(obj);
-    
+
     virtio_instance_init_common(obj, &dev->vdev, sizeof(dev->vdev),
                                 TYPE_VIRTIO_GPU_GL);
     VIRTIO_RAMFB_BASE(dev)->vgpu = VIRTIO_GPU_BASE(&dev->vdev);

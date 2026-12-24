@@ -21,6 +21,7 @@
 #include "hw/virtio/virtio.h"
 #include "qemu/log.h"
 #include "system/vhost-user-backend.h"
+#include "qapi/qapi-types-virtio.h"
 
 #include "standard-headers/linux/virtio_gpu.h"
 #include "standard-headers/linux/virtio_ids.h"
@@ -50,7 +51,6 @@ struct virtio_gpu_simple_resource {
     uint64_t *addrs;
     struct iovec *iov;
     unsigned int iov_cnt;
-    uint32_t scanout_bitmask;
     pixman_image_t *image;
     qemu_pixman_shareable share_handle;
     uint64_t hostmem;
@@ -63,9 +63,19 @@ struct virtio_gpu_simple_resource {
     QTAILQ_ENTRY(virtio_gpu_simple_resource) next;
 };
 
+void
+virtio_gpu_simple_resource_init(struct virtio_gpu_simple_resource *res,
+                               uint32_t resource_id);
+
+struct virtio_gpu_simple_resource *
+virtio_gpu_simple_resource_new(uint32_t resource_id, uint32_t width,
+                               uint32_t height, uint32_t format);
+
+struct virtio_gpu_simple_resource *
+virtio_gpu_simple_resource_new_blob(uint32_t resource_id, uint64_t blob_size);
+
 struct virtio_gpu_framebuffer {
     pixman_format_code_t format;
-    uint32_t bytes_pp;
     uint32_t width, height;
     uint32_t stride;
     uint32_t offset;
@@ -74,6 +84,7 @@ struct virtio_gpu_framebuffer {
 struct virtio_gpu_scanout {
     QemuConsole *con;
     DisplaySurface *ds;
+    QemuDmaBuf *dmabuf;
     uint32_t width, height;
     int x, y;
     int invalidate;
@@ -100,6 +111,7 @@ enum virtio_gpu_base_conf_flags {
     VIRTIO_GPU_FLAG_RUTABAGA_ENABLED,
     VIRTIO_GPU_FLAG_VENUS_ENABLED,
     VIRTIO_GPU_FLAG_RESOURCE_UUID_ENABLED,
+    VIRTIO_GPU_FLAG_DRM_ENABLED,
     VIRTIO_GPU_FLAG_NEPTUNE_ENABLED,
 };
 
@@ -123,6 +135,8 @@ enum virtio_gpu_base_conf_flags {
     (_cfg.hostmem > 0)
 #define virtio_gpu_venus_enabled(_cfg) \
     (_cfg.flags & (1 << VIRTIO_GPU_FLAG_VENUS_ENABLED))
+#define virtio_gpu_drm_enabled(_cfg) \
+    (_cfg.flags & (1 << VIRTIO_GPU_FLAG_DRM_ENABLED))
 #define virtio_gpu_neptune_enabled(_cfg) \
     (_cfg.flags & (1 << VIRTIO_GPU_FLAG_NEPTUNE_ENABLED))
 
@@ -134,6 +148,7 @@ struct virtio_gpu_base_conf {
     /* mHz, used when the display reports none */
     uint32_t refresh_rate;
     uint64_t hostmem;
+    VirtIOGPUOutputList *outputs;
 };
 
 struct virtio_gpu_ctrl_command {
@@ -142,28 +157,8 @@ struct virtio_gpu_ctrl_command {
     struct virtio_gpu_ctrl_hdr cmd_hdr;
     uint32_t error;
     bool finished;
-    /* Set if process_cmd deferred completion; keep at cmdq head for resume. */
-    bool suspended;
-    /*
-     * Set if process_cmd took ownership of the command to complete it later
-     * (a mapped blob's teardown waits for the memory region to finalize):
-     * it leaves cmdq without a response and without blocking the queue.
-     */
-    bool deferred;
     QTAILQ_ENTRY(virtio_gpu_ctrl_command) next;
 };
-
-/* virtqueue_pop() does not zero the element, so every popper must reset
- * the per-command state that virtio_gpu_process_cmdq() reads. */
-static inline void virtio_gpu_ctrl_cmd_init(struct virtio_gpu_ctrl_command *cmd,
-                                            VirtQueue *vq)
-{
-    cmd->vq = vq;
-    cmd->error = 0;
-    cmd->finished = false;
-    cmd->suspended = false;
-    cmd->deferred = false;
-}
 
 struct VirtIOGPUBase {
     VirtIODevice parent_obj;
@@ -178,14 +173,6 @@ struct VirtIOGPUBase {
     int enable;
 
     MemoryRegion hostmem;
-    /*
-     * Lowest-priority RAM behind the blob subregions, enabled from a
-     * guest-initiated reset until the next machine reset (see
-     * virtio_gpu_hostmem_scratch_update()).
-     */
-    MemoryRegion hostmem_scratch;
-    bool hostmem_scratch_init;
-    bool hostmem_scratch_mapped;
 
     struct virtio_gpu_scanout scanout[VIRTIO_GPU_MAX_SCANOUTS];
 
@@ -201,26 +188,12 @@ struct VirtIOGPUBaseClass {
 
 #define VIRTIO_GPU_BASE_PROPERTIES(_state, _conf)                       \
     DEFINE_PROP_UINT32("max_outputs", _state, _conf.max_outputs, 1),    \
+    DEFINE_PROP_VIRTIO_GPU_OUTPUT_LIST("outputs", _state, _conf.outputs), \
     DEFINE_PROP_BIT("edid", _state, _conf.flags, \
                     VIRTIO_GPU_FLAG_EDID_ENABLED, true), \
     DEFINE_PROP_UINT32("xres", _state, _conf.xres, 1280), \
     DEFINE_PROP_UINT32("yres", _state, _conf.yres, 800), \
     DEFINE_PROP_UINT32("refresh_rate", _state, _conf.refresh_rate, 0)
-
-typedef struct VGPUDMABuf {
-    QemuDmaBuf *buf;
-    uint32_t scanout_id;
-    /* Source identity of the scanout request that created this dmabuf, so a
-     * re-present of the SAME underlying buffer -- including a flip chain
-     * alternating between a small set of buffers -- can switch scanout
-     * without a costly EGL/GL re-import (which churns/hangs the display
-     * thread). */
-    int src_fd;
-    uint32_t src_res_id;
-    uint32_t src_w, src_h, src_x, src_y;
-    uint32_t fb_w, fb_h, fb_stride, fb_format;
-    QTAILQ_ENTRY(VGPUDMABuf) next;
-} VGPUDMABuf;
 
 struct VirtIOGPU {
     VirtIOGPUBase parent_obj;
@@ -253,11 +226,6 @@ struct VirtIOGPU {
         uint32_t bytes_3d;
     } stats;
 
-    struct {
-        QTAILQ_HEAD(, VGPUDMABuf) bufs;
-        VGPUDMABuf *primary[VIRTIO_GPU_MAX_SCANOUTS];
-    } dmabuf;
-
     GArray *capset_ids;
 };
 
@@ -289,8 +257,6 @@ typedef enum {
     RS_RESET,       /* inited and reset pending, moves to start after reset */
 } RenderState;
 
-struct virtio_gpu_virgl_hostmem_region;
-
 struct VirtIOGPUGL {
     struct VirtIOGPU parent_obj;
 
@@ -300,14 +266,12 @@ struct VirtIOGPUGL {
     QEMUTimer *print_stats;
 
     QEMUBH *cmdq_resume_bh;
-    /* Hostmem regions whose MemoryRegion finalized; cmdq_resume_bh finishes
-     * their unmap (and any deferred unref) on the main loop. */
-    QTAILQ_HEAD(, virtio_gpu_virgl_hostmem_region) unmap_done_list;
 
     QEMUBH *async_fence_bh;
     QSLIST_HEAD(, virtio_gpu_virgl_context_fence) async_fenceq;
-    /* fences retire via async_fence_bh; fence_poll is only a watchdog */
-    bool async_fence_enabled;
+
+    MemoryRegion hostmem_background;
+    void *hostmem_mmap;
 };
 
 struct VhostUserGPU {
@@ -315,7 +279,7 @@ struct VhostUserGPU {
 
     VhostUserBackend *vhost;
     int vhost_gpu_fd; /* closed by the chardev */
-    CharBackend vhost_chr;
+    CharFrontend vhost_chr;
     QemuDmaBuf *dmabuf[VIRTIO_GPU_MAX_SCANOUTS];
     bool backend_blocked;
 };
@@ -357,6 +321,9 @@ struct VirtIOGPURutabaga {
             qemu_log_mask(LOG_GUEST_ERROR,                              \
                           "%s: command size incorrect %zu vs %zu\n",    \
                           __func__, virtiogpufillcmd_s_, sizeof(out));  \
+            memset(&out, 0, sizeof(out));                               \
+            virtio_gpu_ctrl_response_nodata(                            \
+                g, cmd, VIRTIO_GPU_RESP_ERR_INVALID_PARAMETER);         \
             return;                                                     \
         }                                                               \
     } while (0)
@@ -400,13 +367,17 @@ void virtio_gpu_cleanup_mapping(VirtIOGPU *g,
 void virtio_gpu_process_cmdq(VirtIOGPU *g);
 void virtio_gpu_device_realize(DeviceState *qdev, Error **errp);
 void virtio_gpu_reset(VirtIODevice *vdev);
-void virtio_gpu_resource_destroy(VirtIOGPU *g,
-                                 struct virtio_gpu_simple_resource *res,
-                                 Error **errp);
 void virtio_gpu_simple_process_cmd(VirtIOGPU *g, struct virtio_gpu_ctrl_command *cmd);
 void virtio_gpu_update_cursor_data(VirtIOGPU *g,
                                    struct virtio_gpu_scanout *s,
                                    uint32_t resource_id);
+
+bool virtio_gpu_check_scanout_bounds(uint32_t scanout_id, uint32_t resource_id,
+                                     uint32_t width, uint32_t height,
+                                     const struct virtio_gpu_rect *r,
+                                     uint32_t *error);
+
+void virtio_gpu_release_scanout_dmabuf(VirtIOGPU *g, int scanout_id);
 
 /**
  * virtio_gpu_scanout_blob_to_fb() - fill out fb based on scanout data
@@ -425,7 +396,7 @@ bool virtio_gpu_scanout_blob_to_fb(struct virtio_gpu_framebuffer *fb,
 
 /* virtio-gpu-udmabuf.c */
 bool virtio_gpu_have_udmabuf(void);
-void virtio_gpu_init_udmabuf(struct virtio_gpu_simple_resource *res);
+bool virtio_gpu_init_udmabuf(struct virtio_gpu_simple_resource *res);
 void virtio_gpu_fini_udmabuf(struct virtio_gpu_simple_resource *res);
 int virtio_gpu_update_dmabuf(VirtIOGPU *g,
                              uint32_t scanout_id,
@@ -439,18 +410,19 @@ void virtio_gpu_update_scanout(VirtIOGPU *g,
                                struct virtio_gpu_framebuffer *fb,
                                struct virtio_gpu_rect *r);
 void virtio_gpu_disable_scanout(VirtIOGPU *g, int scanout_id);
+void virtio_gpu_disable_scanout_for_resource(VirtIOGPU *g,
+                                             uint32_t resource_id);
 
 /* virtio-gpu-3d.c */
 void virtio_gpu_virgl_process_cmd(VirtIOGPU *g,
                                   struct virtio_gpu_ctrl_command *cmd);
 void virtio_gpu_virgl_fence_poll(VirtIOGPU *g);
 void virtio_gpu_virgl_reset_scanout(VirtIOGPU *g);
-void virtio_gpu_virgl_reset(VirtIOGPU *g);
+GArray *virtio_gpu_virgl_get_capsets(VirtIOGPU *g);
+void virtio_gpu_virgl_reset_async_fences(VirtIOGPU *g);
 void virtio_gpu_virgl_resource_destroy(VirtIOGPU *g,
                                        struct virtio_gpu_simple_resource *res,
                                        Error **errp);
-int virtio_gpu_virgl_init(VirtIOGPU *g);
-GArray *virtio_gpu_virgl_get_capsets(VirtIOGPU *g);
-void virtio_gpu_virgl_reset_async_fences(VirtIOGPU *g);
+bool virtio_gpu_virgl_update_render_state(VirtIOGPU *g);
 
 #endif

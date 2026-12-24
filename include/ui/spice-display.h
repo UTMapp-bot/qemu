@@ -32,7 +32,8 @@
 #include <IOSurface/IOSurfaceRef.h>
 #endif
 
-#if defined(CONFIG_OPENGL)
+#if defined(CONFIG_OPENGL) && defined(CONFIG_EGL) && \
+    (defined(CONFIG_GBM) || defined(CONFIG_IOSURFACE))
 #  define HAVE_SPICE_GL 1
 #  include "ui/egl-helpers.h"
 #  include "ui/egl-context.h"
@@ -134,6 +135,7 @@ struct SimpleSpiceDisplay {
     QEMUBH *gl_unblock_bh;
     QEMUTimer *gl_unblock_timer;
     QemuGLShader *gls;
+    GLuint gl_surface_mem_obj;
     int gl_updates;
     bool have_scanout;
     bool have_surface;
@@ -167,6 +169,9 @@ struct SimpleSpiceDisplay {
     egl_fb guest_fb;
     egl_fb blit_fb;
     egl_fb cursor_fb;
+    bool backing_y_0_top;
+    bool blit_scanout_texture;
+    bool new_scanout_texture;
     bool have_hot;
 #endif
 };
@@ -184,6 +189,9 @@ struct SimpleSpiceCursor {
     QXLCommandExt ext;
     QXLCursor cursor;
 };
+
+extern bool spice_remote_client;
+extern int spice_max_refresh_rate;
 
 int qemu_spice_rect_is_empty(const QXLRect* r);
 void qemu_spice_rect_union(QXLRect *dest, const QXLRect *r);
@@ -223,6 +231,8 @@ SpiceDisplayMetalContext qemu_spice_display_metal_create_context(IOSurfaceRef su
                                                                  uint32_t width,
                                                                  uint32_t height);
 void qemu_spice_display_metal_destroy_context(SpiceDisplayMetalContext ctx);
+/* Wait until the completion of every frame drawn so far was called */
+void qemu_spice_display_metal_wait(SpiceDisplayMetalContext ctx);
 /* IOSurface pixel format matching a scanout MTLTexture, 0 if unsupported. */
 uint32_t qemu_spice_display_metal_texture_fourcc(void *texture);
 void qemu_spice_display_metal_scanout_texture(SpiceDisplayMetalContext ctx,

@@ -23,6 +23,8 @@
  * fullscreen primary into the 8-bit surface): a blit copies raw bits */
 @property (nonatomic, nullable, retain) id<MTLRenderPipelineState> convertPipeline;
 @property (nonatomic, assign) BOOL convertPipelineFailed;
+/* the frames whose completion has not run yet */
+@property (nonatomic, readonly) dispatch_group_t frames;
 
 - (instancetype)initWithDevice:(id<MTLDevice>)device
                        surface:(IOSurfaceRef)surface
@@ -60,12 +62,16 @@
             [_renderTarget release];
             return nil;
         }
+        _frames = dispatch_group_create();
     }
     return self;
 }
 
 - (void)dealloc
 {
+    if (_frames) {
+        dispatch_release(_frames);
+    }
     [_scanoutTexture release];
     [_convertPipeline release];
     [_commandQueue release];
@@ -210,8 +216,11 @@ static bool convertible(MTLPixelFormat f)
             [blit endEncoding];
         }
 
+        dispatch_group_t frames = self.frames;
+        dispatch_group_enter(frames);
         [commandBuffer addCompletedHandler:^(id<MTLCommandBuffer> cb) {
             completion();
+            dispatch_group_leave(frames);
         }];
 
         [commandBuffer commit];
@@ -257,6 +266,11 @@ SpiceDisplayMetalContext qemu_spice_display_metal_create_context(IOSurfaceRef su
 void qemu_spice_display_metal_destroy_context(SpiceDisplayMetalContext ctx)
 {
     [(SpiceDisplayMetal *)ctx release];
+}
+
+void qemu_spice_display_metal_wait(SpiceDisplayMetalContext ctx)
+{
+    dispatch_group_wait([(SpiceDisplayMetal *)ctx frames], DISPATCH_TIME_FOREVER);
 }
 
 void qemu_spice_display_metal_scanout_texture(SpiceDisplayMetalContext ctx,
