@@ -108,6 +108,19 @@ void hid_set_next_idle(HIDState *hs)
     }
 }
 
+/*
+ * Some guests drop the edges of an absolute axis and stretch the rest over the
+ * screen. Fit the position into the part that such a guest keeps, so that its
+ * pointer ends up where the host's is.
+ */
+static int hid_abs_position(const HIDState *hs, int value)
+{
+    int edge = INPUT_EVENT_ABS_MAX * hs->abs_inset / 200;
+
+    return edge + (int64_t)value * (INPUT_EVENT_ABS_MAX - 2 * edge) /
+                  INPUT_EVENT_ABS_MAX;
+}
+
 static void hid_pointer_event(DeviceState *dev, QemuConsole *src,
                               QemuInputEvent *evt)
 {
@@ -135,9 +148,9 @@ static void hid_pointer_event(DeviceState *dev, QemuConsole *src,
 
     case INPUT_EVENT_KIND_ABS:
         if (evt->abs.axis == INPUT_AXIS_X) {
-            e->xdx = evt->abs.value;
+            e->xdx = hid_abs_position(hs, evt->abs.value);
         } else if (evt->abs.axis == INPUT_AXIS_Y) {
-            e->ydy = evt->abs.value;
+            e->ydy = hid_abs_position(hs, evt->abs.value);
         }
         break;
 

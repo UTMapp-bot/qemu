@@ -727,7 +727,12 @@ static void usb_hid_initfn(USBDevice *dev, int kind,
 
 static void usb_tablet_realize(USBDevice *dev, Error **errp)
 {
+    USBHIDState *us = USB_HID(dev);
 
+    if (us->hid.abs_inset > 50) {
+        error_setg(errp, "abs-inset must be between 0 and 50");
+        return;
+    }
     usb_hid_initfn(dev, HID_TABLET, &desc_tablet, &desc_tablet2, errp);
 }
 
@@ -797,6 +802,7 @@ static const Property usb_tablet_properties[] = {
         DEFINE_PROP_UINT32("usb_version", USBHIDState, usb_version, 2),
         DEFINE_PROP_STRING("display", USBHIDState, display),
         DEFINE_PROP_UINT32("head", USBHIDState, head, 0),
+        DEFINE_PROP_UINT8("abs-inset", USBHIDState, hid.abs_inset, 0),
 };
 
 static void usb_tablet_class_initfn(ObjectClass *klass, const void *data)

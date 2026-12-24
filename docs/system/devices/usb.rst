@@ -108,7 +108,10 @@ option or the ``device_add`` monitor command. Available devices are:
    Pointer device that uses absolute coordinates (like a touchscreen).
    This means QEMU is able to report the mouse position without having
    to grab the mouse. Also overrides the PS/2 mouse emulation when
-   activated.
+   activated. Mac OS X 10.5 cuts 15% off each axis of a tablet and stretches
+   the rest over the screen; ``abs-inset=15`` makes up for that. Do not set it
+   for guests that use the whole range, such as Mac OS X 10.4.0: their pointer
+   would not reach the edges of the screen.
 
 ``usb-storage,drive=drive_id``
    Mass storage device backed by drive_id (see the :ref:`disk images`
