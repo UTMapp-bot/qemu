@@ -1175,6 +1175,18 @@ void qemu_graphic_console_set_hwops(QemuConsole *con,
     con->hw = opaque;
 }
 
+/*
+ * For devices that take over the console of another one for some time, and
+ * have to put things back afterwards.
+ */
+void qemu_graphic_console_get_hwops(QemuConsole *con,
+                                    const GraphicHwOps **hw_ops,
+                                    void **opaque)
+{
+    *hw_ops = con->hw_ops;
+    *opaque = con->hw;
+}
+
 QemuConsole *qemu_graphic_console_create(DeviceState *dev, uint32_t head,
                                          const GraphicHwOps *hw_ops,
                                          void *opaque)
