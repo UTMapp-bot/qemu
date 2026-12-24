@@ -190,7 +190,8 @@ if spice.found()
   if quartzcore.found()
     spice_core_ss.add(quartzcore)
   endif
-  if metal.found()
+  # part of SPICE's GL support on macOS (HAVE_SPICE_GL)
+  if metal.found() and iosurface.found() and opengl.found() and egl.found()
     spice_core_ss.add(metal)
     spice_core_ss.add(files('spice-display-metal.m'))
   endif
