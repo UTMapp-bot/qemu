@@ -309,7 +309,7 @@ rutabaga_cmd_set_scanout(VirtIOGPU *g, struct virtio_gpu_ctrl_command *cmd)
     scanout = &vb->scanout[ss.scanout_id];
 
     if (ss.resource_id == 0) {
-        virtio_gpu_disable_scanout(g, ss.scanout_id);
+        virtio_gpu_cmd_disable_scanout(g, ss.scanout_id);
         return;
     }
 

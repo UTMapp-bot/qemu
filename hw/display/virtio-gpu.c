@@ -456,6 +456,18 @@ void virtio_gpu_release_scanout_dmabuf(VirtIOGPU *g, int scanout_id)
     qemu_console_gl_release_dmabuf(scanout->con, dmabuf);
 }
 
+void virtio_gpu_cmd_disable_scanout(VirtIOGPU *g, int scanout_id)
+{
+    /*
+     * Nothing was scanned out since the reset, so virtio-vga still shows the
+     * VGA framebuffer.  Leave it: Windows' viogpu3d disables the scanout many
+     * times during boot, long before the first frame of the desktop.
+     */
+    if (g->parent_obj.enable) {
+        virtio_gpu_disable_scanout(g, scanout_id);
+    }
+}
+
 void virtio_gpu_disable_scanout(VirtIOGPU *g, int scanout_id)
 {
     struct virtio_gpu_scanout *scanout = &g->parent_obj.scanout[scanout_id];
@@ -843,7 +855,7 @@ static void virtio_gpu_set_scanout(VirtIOGPU *g,
     }
 
     if (ss.resource_id == 0) {
-        virtio_gpu_disable_scanout(g, ss.scanout_id);
+        virtio_gpu_cmd_disable_scanout(g, ss.scanout_id);
         return;
     }
 
@@ -945,7 +957,7 @@ static void virtio_gpu_set_scanout_blob(VirtIOGPU *g,
     }
 
     if (ss.resource_id == 0) {
-        virtio_gpu_disable_scanout(g, ss.scanout_id);
+        virtio_gpu_cmd_disable_scanout(g, ss.scanout_id);
         return;
     }
 

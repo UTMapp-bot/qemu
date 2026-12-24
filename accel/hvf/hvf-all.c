@@ -19,6 +19,7 @@
 #include "exec/cpu-common.h"
 #include "system/address-spaces.h"
 #include "system/memory.h"
+#include "system/ramblock.h"
 #include "system/hvf.h"
 #include "system/hvf_int.h"
 #include "hw/core/cpu.h"
@@ -259,9 +260,12 @@ static void hvf_set_phys_mem(MemoryRegionSection *section, bool add)
     /*
      * mlockall() returns ENOSYS on macOS, and left alone the host compresses
      * guest RAM until every touch faults, so honour -overcommit mem-lock=on
-     * for each RAM mapping.
+     * for each RAM mapping.  Not for memory that a device brings itself, such
+     * as what is behind the hostmem BAR of virtio-gpu, which can be larger
+     * than the RAM of the host.
      */
     if (should_mlock(mlock_state) && memory_region_is_ram(area) &&
+        area->ram_block && !(area->ram_block->flags & RAM_PREALLOC) &&
         mlock(mem, size) < 0) {
         error_report_once("hvf: mlock of guest RAM failed: %s",
                           strerror(errno));
