@@ -1769,6 +1769,24 @@ static void hvf_raise_exception(CPUState *cpu, uint32_t excp,
     arm_cpu_do_interrupt(cpu);
 }
 
+/* The EL that takes an exception which no trap control routes elsewhere */
+static int hvf_exception_target_el(CPUARMState *env)
+{
+    int cur_el = arm_current_el(env);
+
+    if (cur_el == 0 && (arm_hcr_el2_eff(env) & HCR_TGE)) {
+        return 2;
+    }
+    return MAX(cur_el, 1);
+}
+
+/* The caller has called cpu_synchronize_state() */
+static void hvf_raise_undef(CPUState *cpu)
+{
+    hvf_raise_exception(cpu, EXCP_UDEF, syn_uncategorized(),
+                        hvf_exception_target_el(cpu_env(cpu)));
+}
+
 static void hvf_psci_cpu_off(ARMCPU *arm_cpu)
 {
     int32_t ret = arm_set_cpu_off(arm_cpu_mp_affinity(arm_cpu));
@@ -1950,7 +1968,7 @@ static int hvf_sysreg_access_pmu(CPUState *cpu, uint32_t reg, uint64_t *val,
          * as under TCG.
          */
         cpu_synchronize_state(cpu);
-        hvf_raise_exception(cpu, EXCP_UDEF, syn_uncategorized(), 1);
+        hvf_raise_undef(cpu);
         return 1;
     }
 
@@ -2150,7 +2168,7 @@ static int hvf_sysreg_read(CPUState *cpu, uint32_t reg, uint64_t syndrome,
                                     SYSREG_CRN(reg),
                                     SYSREG_CRM(reg),
                                     SYSREG_OP2(reg));
-    hvf_raise_exception(cpu, EXCP_UDEF, syn_uncategorized(), 1);
+    hvf_raise_undef(cpu);
     return 1;
 }
 
@@ -2316,7 +2334,7 @@ static int hvf_sysreg_write(CPUState *cpu, uint32_t reg, uint64_t syndrome,
                                      SYSREG_CRN(reg),
                                      SYSREG_CRM(reg),
                                      SYSREG_OP2(reg));
-    hvf_raise_exception(cpu, EXCP_UDEF, syn_uncategorized(), 1);
+    hvf_raise_undef(cpu);
     return 1;
 }
 
@@ -2613,7 +2631,8 @@ static int hvf_handle_exception(CPUState *cpu, hv_vcpu_exit_exception_t *excp)
         if (!hvf_find_sw_breakpoint(cpu, env->pc)) {
             /* Re-inject into the guest */
             ret = 0;
-            hvf_raise_exception(cpu, EXCP_BKPT, syn_aa64_bkpt(0), 1);
+            hvf_raise_exception(cpu, EXCP_BKPT, syn_aa64_bkpt(0),
+                                hvf_exception_target_el(env));
         }
         break;
     }
@@ -2700,10 +2719,7 @@ static int hvf_handle_exception(CPUState *cpu, hv_vcpu_exit_exception_t *excp)
 
             cpu_synchronize_state(cpu);
             cur_el = arm_current_el(env);
-            target_el = MAX(cur_el, 1);
-            if (cur_el == 0 && (arm_hcr_el2_eff(env) & HCR_TGE)) {
-                target_el = 2;
-            }
+            target_el = hvf_exception_target_el(env);
             env->exception.vaddress = excp->virtual_address;
             hvf_raise_exception(cpu, EXCP_DATA_ABORT,
                                 syn_data_abort_no_iss(cur_el == target_el, 0,
@@ -2778,7 +2794,7 @@ static int hvf_handle_exception(CPUState *cpu, hv_vcpu_exit_exception_t *excp)
             }
         } else {
             trace_hvf_unknown_hvc(env->pc, env->xregs[0]);
-            hvf_raise_exception(cpu, EXCP_UDEF, syn_uncategorized(), 1);
+            hvf_raise_undef(cpu);
         }
         break;
     case EC_AA64_SMC:
