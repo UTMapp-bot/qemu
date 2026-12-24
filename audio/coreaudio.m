@@ -49,7 +49,13 @@ typedef struct coreaudioVoiceOut {
     UInt32 device_frame_size;
     AudioDeviceIOProcID ioprocid;
     bool enabled;
-    bool primed;
+    QEMUBH *drained_bh;
+
+    /* protected by buf_mutex */
+    bool primed;                /* playing, see coreaudio_out_frames() */
+    size_t queued_frames;       /* while not primed: frames seen in the ring */
+    size_t quiet_frames;        /* and for how long there were as many */
+    bool draining;              /* disabled, but the ring is played out */
 } CoreaudioVoiceOut;
 
 static const AudioObjectPropertyAddress voice_out_addr = {
@@ -297,6 +303,53 @@ COREAUDIO_WRAPPER_FUNC(write, size_t, (HWVoiceOut *hw, void *buf, size_t size),
                        (hw, buf, size))
 #undef COREAUDIO_WRAPPER_FUNC
 
+static void coreaudio_out_unprime(CoreaudioVoiceOut *core)
+{
+    core->primed = false;
+    core->queued_frames = 0;
+    core->quiet_frames = 0;
+}
+
+/*
+ * Jitter buffer: how many of the queued frames to play in this period.
+ *
+ * Playing starts once half of the ring is queued (but at least one period),
+ * also after an underrun. Without the cushion, playback runs with about one
+ * buffer queued, and every late audio timer (the main loop also runs the vCPUs'
+ * I/O and virgl) costs a whole buffer of silence.
+ *
+ * A sound can be shorter than the cushion. It is played when the ring has
+ * not grown for as long as the cushion lasts, or when the voice is disabled.
+ * The last frames of a sound do not fill a period; they are played, too,
+ * and not left for the next sound.
+ */
+static size_t coreaudio_out_frames(CoreaudioVoiceOut *core)
+{
+    HWVoiceOut *hw = &core->hw;
+    size_t pending = hw->pending_emul / hw->info.bytes_per_frame;
+    size_t cushion = MAX(hw->samples / 2, core->device_frame_size);
+
+    if (!core->primed) {
+        if (pending != core->queued_frames) {
+            core->queued_frames = pending;
+            core->quiet_frames = 0;
+        } else {
+            core->quiet_frames += core->device_frame_size;
+        }
+        if (!pending || (pending < cushion && core->quiet_frames < cushion &&
+                         !core->draining)) {
+            return 0;
+        }
+        core->primed = true;
+    }
+
+    if (pending < core->device_frame_size) {
+        coreaudio_out_unprime(core);
+        return pending;
+    }
+    return core->device_frame_size;
+}
+
 /*
  * callback to feed audiooutput buffer. called without BQL.
  * allowed to lock "buf_mutex", but disallowed to have any other locks.
@@ -310,7 +363,6 @@ static OSStatus out_device_ioproc(
     const AudioTimeStamp *inOutputTime,
     void *hwptr)
 {
-    UInt32 frame_size, pending_frames;
     void *out = outOutputData->mBuffers[0].mData;
     HWVoiceOut *hw = hwptr;
     CoreaudioVoiceOut *core = hwptr;
@@ -326,31 +378,12 @@ static OSStatus out_device_ioproc(
         return 0;
     }
 
-    frame_size = core->device_frame_size;
-    pending_frames = hw->pending_emul / hw->info.bytes_per_frame;
-
-    /*
-     * Jitter buffer: start playing only once half of the ring is queued, and
-     * prime again after an underrun. Without the cushion, playback runs with
-     * about one buffer queued, and every late audio timer (the main loop also
-     * runs the vCPUs' I/O and virgl) costs a whole buffer of silence.
-     */
-    if (!core->primed && pending_frames < hw->samples / 2) {
-        inInputTime = 0;
-        coreaudio_voice_out_buf_unlock(core, "out_device_ioproc(priming)");
-        return 0;
+    /* Core Audio passes a buffer of silence, so what is not written is that */
+    len = coreaudio_out_frames(core) * hw->info.bytes_per_frame;
+    if (!len && core->draining) {
+        /* The device cannot be stopped from here, see init_out_device() */
+        qemu_bh_schedule(core->drained_bh);
     }
-    core->primed = true;
-
-    /* if there are not enough samples, set signal and return */
-    if (pending_frames < frame_size) {
-        core->primed = false;
-        inInputTime = 0;
-        coreaudio_voice_out_buf_unlock(core, "out_device_ioproc(empty)");
-        return 0;
-    }
-
-    len = frame_size * hw->info.bytes_per_frame;
     while (len) {
         size_t write_len, start;
 
@@ -487,6 +520,8 @@ static OSStatus init_out_device(CoreaudioVoiceOut *core)
     core->device_frame_size = device_frame_size;
     core->hw.samples = core->buffer_count * core->device_frame_size;
     audio_generic_initialize_buffer_out(&core->hw);
+    coreaudio_out_unprime(core);
+    core->draining = false;
     core->ioprocid = ioprocid;
 
     return 0;
@@ -557,6 +592,27 @@ static void update_out_device_playback_state(CoreaudioVoiceOut *core)
     }
 }
 
+/* The ring of a disabled voice has been played out: stop the device */
+static void coreaudio_drained_bh(void *opaque)
+{
+    CoreaudioVoiceOut *core = opaque;
+    bool drained;
+
+    if (coreaudio_voice_out_buf_lock(core, "coreaudio_drained_bh")) {
+        return;
+    }
+    /* The voice may have been enabled and disabled again since */
+    drained = core->draining && !core->hw.pending_emul;
+    if (drained) {
+        core->draining = false;
+    }
+    coreaudio_voice_out_buf_unlock(core, "coreaudio_drained_bh");
+
+    if (drained) {
+        update_out_device_playback_state(core);
+    }
+}
+
 /* called without BQL. */
 static OSStatus handle_voice_out_change(
     AudioObjectID in_object_id,
@@ -607,6 +663,7 @@ static int coreaudio_init_out(HWVoiceOut *hw, struct audsettings *as)
         qapi_AudiodevCoreaudioPerDirectionOptions_base(cpdo), as, 11610);
 
     core->buffer_count = cpdo->has_buffer_count ? cpdo->buffer_count : 4;
+    core->drained_bh = qemu_bh_new(coreaudio_drained_bh, core);
 
     status = AudioObjectAddPropertyListener(kAudioObjectSystemObject,
                                             &voice_out_addr,
@@ -615,6 +672,7 @@ static int coreaudio_init_out(HWVoiceOut *hw, struct audsettings *as)
     if (status != kAudioHardwareNoError) {
         coreaudio_playback_logerr(status,
                                   "Could not listen to voice property change");
+        qemu_bh_delete(core->drained_bh);
         return -1;
     }
 
@@ -628,6 +686,7 @@ static int coreaudio_init_out(HWVoiceOut *hw, struct audsettings *as)
                                       "Could not remove voice property change listener");
         }
 
+        qemu_bh_delete(core->drained_bh);
         return -1;
     }
 
@@ -649,6 +708,7 @@ static void coreaudio_fini_out (HWVoiceOut *hw)
     }
 
     fini_out_device(core);
+    qemu_bh_delete(core->drained_bh);
 
     /* destroy mutex */
     err = pthread_mutex_destroy(&core->buf_mutex);
@@ -662,10 +722,20 @@ static void coreaudio_enable_out(HWVoiceOut *hw, bool enable)
     CoreaudioVoiceOut *core = (CoreaudioVoiceOut *)hw;
 
     core->enabled = enable;
-    if (enable) {
-        core->primed = false;
+
+    if (coreaudio_voice_out_buf_lock(core, "coreaudio_enable_out")) {
+        return;
     }
-    update_out_device_playback_state(core);
+    if (enable && !core->draining) {
+        coreaudio_out_unprime(core);
+    }
+    core->draining = !enable;
+    coreaudio_voice_out_buf_unlock(core, "coreaudio_enable_out");
+
+    /* The device goes on until the ring is empty, see coreaudio_drained_bh() */
+    if (enable) {
+        update_out_device_playback_state(core);
+    }
 }
 
 static void audio_coreaudio_class_init(ObjectClass *klass, const void *data)
