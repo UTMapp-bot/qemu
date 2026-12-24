@@ -227,6 +227,12 @@ static void hvf_set_phys_mem(MemoryRegionSection *section, bool add)
     assert_hvf_ok(ret);
 }
 
+/* Whether the guest may write to the section without exiting to QEMU */
+static bool hvf_section_is_writable(MemoryRegionSection *section)
+{
+    return memory_region_is_ram(section->mr) && !section->mr->readonly;
+}
+
 static void hvf_log_start(MemoryListener *listener,
                           MemoryRegionSection *section, int old, int new)
 {
@@ -241,7 +247,13 @@ static void hvf_log_stop(MemoryListener *listener,
                          MemoryRegionSection *section, int old, int new)
 {
     assert(old != 0);
-    if (new == 0 && hvf_section_is_aligned(section)) {
+    /*
+     * ROMs and ROM devices are logged too, but must stay read-only: a write
+     * that does not exit never reaches the device, and a pflash is left
+     * waiting for commands it does not see.
+     */
+    if (new == 0 && hvf_section_is_aligned(section) &&
+        hvf_section_is_writable(section)) {
         hvf_unprotect_dirty_range(section->offset_within_address_space,
                                   int128_get64(section->size));
     }
