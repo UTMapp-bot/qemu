@@ -34,10 +34,114 @@
 #include "qemu/cutils.h"
 #include "qemu/module.h"
 #include "qemu/error-report.h"
+#include "qemu/uuid.h"
+#include "system/system.h"
 #include "trace.h"
 #include <zlib.h> /* for adler32 */
 
 #define DEF_SYSTEM_SIZE 0xc10
+
+/* What a read of the Core99 flash returns, or what the next write means */
+enum {
+    FLASH_READ_ARRAY,
+    FLASH_READ_STATUS,
+    FLASH_READ_ID,
+    FLASH_ERASE_SETUP,
+    FLASH_PROGRAM_SETUP,
+};
+
+/* Commands and values of the Sharp chip */
+#define FLASH_CMD_PROGRAM_ALT   0x10
+#define FLASH_CMD_ERASE_SETUP   0x20
+#define FLASH_CMD_PROGRAM       0x40
+#define FLASH_CMD_CLEAR_STATUS  0x50
+#define FLASH_CMD_READ_STATUS   0x70
+#define FLASH_CMD_READ_ID       0x90
+#define FLASH_CMD_ERASE_CONFIRM 0xd0
+#define FLASH_CMD_READ_ARRAY    0xff
+#define FLASH_STATUS_READY      0x80
+#define FLASH_ID_VENDOR         0xb0
+#define FLASH_ID_DEVICE         0x4b
+
+/*
+ * OpenBIOS writes to the chip as if it were RAM. So a byte is data until the
+ * guest has erased a bank. The commands which a driver uses up to then go to
+ * the start of a bank, where data would have the signature of a partition.
+ */
+static bool macio_nvram_is_command(MacIONVRAMState *s, hwaddr addr,
+                                   uint8_t value)
+{
+    if (s->flash_unlocked || s->flash_mode != FLASH_READ_ARRAY) {
+        return true;
+    }
+    if (addr % CORE99_NVRAM_BANK_SIZE) {
+        return false;
+    }
+    switch (value) {
+    case FLASH_CMD_ERASE_SETUP:
+    case FLASH_CMD_CLEAR_STATUS:
+    case FLASH_CMD_READ_ID:
+    case FLASH_CMD_READ_ARRAY:
+        return true;
+    default:
+        return false;
+    }
+}
+
+static void macio_nvram_flash_write(MacIONVRAMState *s, hwaddr addr,
+                                    uint8_t value)
+{
+    if (!macio_nvram_is_command(s, addr, value)) {
+        s->data[addr] = value;
+        return;
+    }
+
+    switch (s->flash_mode) {
+    case FLASH_ERASE_SETUP:
+        if (value == FLASH_CMD_ERASE_CONFIRM) {
+            addr -= addr % CORE99_NVRAM_BANK_SIZE;
+            memset(&s->data[addr], 0xff, CORE99_NVRAM_BANK_SIZE);
+            s->flash_unlocked = true;
+        }
+        s->flash_mode = FLASH_READ_STATUS;
+        return;
+    case FLASH_PROGRAM_SETUP:
+        s->data[addr] &= value;
+        s->flash_mode = FLASH_READ_STATUS;
+        return;
+    }
+
+    switch (value) {
+    case FLASH_CMD_ERASE_SETUP:
+        s->flash_mode = FLASH_ERASE_SETUP;
+        break;
+    case FLASH_CMD_PROGRAM:
+    case FLASH_CMD_PROGRAM_ALT:
+        s->flash_mode = FLASH_PROGRAM_SETUP;
+        break;
+    case FLASH_CMD_READ_STATUS:
+        s->flash_mode = FLASH_READ_STATUS;
+        break;
+    case FLASH_CMD_READ_ID:
+        s->flash_mode = FLASH_READ_ID;
+        break;
+    case FLASH_CMD_READ_ARRAY:
+        s->flash_mode = FLASH_READ_ARRAY;
+        break;
+    }
+}
+
+static uint8_t macio_nvram_flash_read(MacIONVRAMState *s, hwaddr addr)
+{
+    switch (s->flash_mode) {
+    case FLASH_READ_ARRAY:
+        return s->data[addr];
+    case FLASH_READ_ID:
+        return addr & 1 ? FLASH_ID_DEVICE : FLASH_ID_VENDOR;
+    default:
+        return FLASH_STATUS_READY;
+    }
+}
 
 /* macio style NVRAM device */
 static void macio_nvram_writeb(void *opaque, hwaddr addr,
@@ -47,6 +151,10 @@ static void macio_nvram_writeb(void *opaque, hwaddr addr,
 
     addr = (addr >> s->it_shift) & (s->size - 1);
     trace_macio_nvram_write(addr, value);
+    if (s->core99_flash) {
+        macio_nvram_flash_write(s, addr, value);
+        return;
+    }
     s->data[addr] = value;
     if (s->blk) {
         if (blk_pwrite(s->blk, addr, 1, &s->data[addr], 0) < 0) {
@@ -63,7 +171,7 @@ static uint64_t macio_nvram_readb(void *opaque, hwaddr addr,
     uint32_t value;
 
     addr = (addr >> s->it_shift) & (s->size - 1);
-    value = s->data[addr];
+    value = s->core99_flash ? macio_nvram_flash_read(s, addr) : s->data[addr];
     trace_macio_nvram_read(addr, value);
 
     return value;
@@ -79,6 +187,25 @@ static const MemoryRegionOps macio_nvram_ops = {
     .endianness = DEVICE_BIG_ENDIAN,
 };
 
+static bool macio_nvram_flash_needed(void *opaque)
+{
+    MacIONVRAMState *s = opaque;
+
+    return s->core99_flash;
+}
+
+static const VMStateDescription vmstate_macio_nvram_flash = {
+    .name = "macio_nvram/core99_flash",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .needed = macio_nvram_flash_needed,
+    .fields = (const VMStateField[]) {
+        VMSTATE_UINT8(flash_mode, MacIONVRAMState),
+        VMSTATE_BOOL(flash_unlocked, MacIONVRAMState),
+        VMSTATE_END_OF_LIST()
+    }
+};
+
 static const VMStateDescription vmstate_macio_nvram = {
     .name = "macio_nvram",
     .version_id = 1,
@@ -86,18 +213,42 @@ static const VMStateDescription vmstate_macio_nvram = {
     .fields = (const VMStateField[]) {
         VMSTATE_VBUFFER_UINT32(data, MacIONVRAMState, 0, NULL, size),
         VMSTATE_END_OF_LIST()
+    },
+    .subsections = (const VMStateDescription * const []) {
+        &vmstate_macio_nvram_flash,
+        NULL
     }
 };
 
+static void core99_nvram_format(MacIONVRAMState *s);
 
 static void macio_nvram_reset(DeviceState *dev)
 {
+    MacIONVRAMState *s = MACIO_NVRAM(dev);
+
+    if (s->core99_flash) {
+        /*
+         * The guest saves its variables over the bank which has those for
+         * OpenBIOS (-prom-env). The machine would not start again without
+         * them, so start with the original contents every time.
+         */
+        s->flash_mode = FLASH_READ_ARRAY;
+        s->flash_unlocked = false;
+        core99_nvram_format(s);
+    }
 }
 
 static void macio_nvram_realizefn(DeviceState *dev, Error **errp)
 {
     SysBusDevice *d = SYS_BUS_DEVICE(dev);
     MacIONVRAMState *s = MACIO_NVRAM(dev);
+
+    if (s->core99_flash &&
+        (s->size != CORE99_NVRAM_SIZE || s->it_shift || s->blk)) {
+        error_setg(errp, "core99-flash needs size=%d, it_shift=0 and no drive",
+                   CORE99_NVRAM_SIZE);
+        return;
+    }
 
     s->data = g_malloc0(s->size);
 
@@ -137,6 +288,7 @@ static void macio_nvram_unrealizefn(DeviceState *dev)
 static const Property macio_nvram_properties[] = {
     DEFINE_PROP_UINT32("size", MacIONVRAMState, size, 0),
     DEFINE_PROP_UINT32("it_shift", MacIONVRAMState, it_shift, 0),
+    DEFINE_PROP_BOOL("core99-flash", MacIONVRAMState, core99_flash, false),
     DEFINE_PROP_DRIVE("drive", MacIONVRAMState, blk),
 };
 
@@ -213,4 +365,105 @@ void pmac_format_nvram_partition(MacIONVRAMState *nvr, int len)
     pmac_format_nvram_partition_of(nvr, 0, len / 2);
     pmac_format_nvram_partition_osx(nvr, len / 2, len / 2);
 }
+
+/*
+ * Mac OS X reads the Open Firmware variables from a partition with the name
+ * "common". These are the defaults of a real machine. OpenBIOS has its own set
+ * in the other bank.
+ */
+static const char * const core99_osx_variables[] = {
+    "little-endian?=false",
+    "real-mode?=false",
+    "auto-boot?=true",
+    "diag-switch?=false",
+    "use-nvramrc?=false",
+    "boot-command=mac-boot",
+    "boot-args=",
+    "boot-device=hd:,\\\\:tbxi",
+    "boot-file=",
+    "boot-screen=",
+    "console-screen=",
+    "diag-device=enet",
+    "diag-file=",
+    "input-device=keyboard",
+    "output-device=screen",
+};
+
+/* Partitions of the bank for Mac OS X, after the 32 bytes of its header */
+#define CORE99_HEADER_SIZE      0x20
+#define CORE99_COMMON_SIZE      0x800
+/* Not 0x70, or OpenBIOS would take it for its own */
+#define CORE99_COMMON_SIGNATURE 0x71
+
+/*
+ * Binary value of a variable: a run of up to 127 bytes 0x00 or 0xff is
+ * replaced by 0xff and its length, which has bit 7 set for 0xff.
+ */
+static int core99_nvram_add_uuid(uint8_t *p, const QemuUUID *uuid)
+{
+    int end = sprintf((char *)p, "platform-uuid=");
+    int i = 0;
+
+    while (i < sizeof(uuid->data)) {
+        uint8_t value = uuid->data[i];
+        int run = 1;
+
+        if (value != 0x00 && value != 0xff) {
+            p[end++] = value;
+            i++;
+            continue;
+        }
+        while (i + run < sizeof(uuid->data) && uuid->data[i + run] == value) {
+            run++;
+        }
+        p[end++] = 0xff;
+        p[end++] = (value & 0x80) | run;
+        i += run;
+    }
+    p[end++] = '\0';
+
+    return end;
+}
+
+static void core99_nvram_format(MacIONVRAMState *s)
+{
+    uint8_t *bank = &s->data[CORE99_NVRAM_BANK_SIZE];
+    uint8_t *common = &bank[CORE99_HEADER_SIZE];
+    ChrpNvramPartHdr *part_header;
+    int i, end;
+
+    memset(s->data, 0, s->size);
+
+    /* Bank for OpenBIOS */
+    end = chrp_nvram_create_system_partition(s->data, DEF_SYSTEM_SIZE,
+                                             CORE99_NVRAM_BANK_SIZE - 16);
+    chrp_nvram_create_free_partition(&s->data[end],
+                                     CORE99_NVRAM_BANK_SIZE - end);
+
+    /* Bank for Mac OS X, which starts with a checksum and a generation */
+    part_header = (ChrpNvramPartHdr *)common;
+    part_header->signature = CORE99_COMMON_SIGNATURE;
+    pstrcpy(part_header->name, sizeof(part_header->name), "common");
+    end = sizeof(*part_header);
+    for (i = 0; i < ARRAY_SIZE(core99_osx_variables); i++) {
+        end += sprintf((char *)&common[end], "%s",
+                       core99_osx_variables[i]) + 1;
+    }
+    if (qemu_uuid_set) {
+        end += core99_nvram_add_uuid(&common[end], &qemu_uuid);
+    }
+    assert(end < CORE99_COMMON_SIZE);
+    chrp_nvram_finish_partition(part_header, CORE99_COMMON_SIZE);
+
+    end = CORE99_HEADER_SIZE + CORE99_COMMON_SIZE;
+    chrp_nvram_create_free_partition(&bank[end], CORE99_NVRAM_BANK_SIZE - end);
+
+    part_header = (ChrpNvramPartHdr *)bank;
+    part_header->signature = OSX_NVRAM_SIGNATURE;
+    pstrcpy(part_header->name, sizeof(part_header->name), "nvram");
+    chrp_nvram_finish_partition(part_header, CORE99_HEADER_SIZE);
+    stl_be_p(&bank[20], 1);
+    stl_be_p(&bank[16], adler32(1, &bank[20], CORE99_NVRAM_BANK_SIZE - 20));
+}
+
 type_init(macio_nvram_register_types)
