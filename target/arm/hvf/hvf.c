@@ -2653,7 +2653,8 @@ static int hvf_handle_exception(CPUState *cpu, hv_vcpu_exit_exception_t *excp)
         if (!hvf_find_sw_breakpoint(cpu, env->pc)) {
             /* Re-inject into the guest */
             ret = 0;
-            hvf_raise_exception(cpu, EXCP_BKPT, syn_aa64_bkpt(0),
+            hvf_raise_exception(cpu, EXCP_BKPT,
+                                syn_aa64_bkpt(syndrome & 0xffff),
                                 hvf_exception_target_el(env));
         }
         break;
