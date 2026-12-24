@@ -32,6 +32,7 @@
 #include "migration/vmstate.h"
 #include "qemu/error-report.h"
 #include "qemu/timer.h"
+#include "qemu/bswap.h"
 #include "hw/ppc/mac_dbdma.h"
 #include "system/system.h"
 #include "qemu/cutils.h"
@@ -106,9 +107,23 @@ static void screamer_tx_credit_update(ScreamerState *s, uint32_t limit)
     }
 }
 
+/* The samples in guest memory are little-endian if this is set */
+#define BYTE_SWAP_LE   0x1
+
+static void screamer_swap_samples(uint8_t *buf, size_t len)
+{
+    size_t i;
+
+    for (i = 0; i < len; i += 2) {
+        stw_be_p(buf + i, lduw_le_p(buf + i));
+    }
+}
+
 /* Copy guest frames into the ring; drop the oldest if the host lags */
 static void screamer_ring_write(ScreamerState *s, hwaddr addr, uint32_t frames)
 {
+    bool swap = s->has_byte_swap && (s->regs[BYTE_SWAP_REG] & BYTE_SWAP_LE);
+
     while (frames) {
         uint32_t n = MIN(frames, s->samples - s->wpos);
         MemTxResult res;
@@ -120,6 +135,10 @@ static void screamer_ring_write(ScreamerState *s, hwaddr addr, uint32_t frames)
             qemu_log_mask(LOG_GUEST_ERROR,
                           "screamer: TX DMA read failed at 0x%" HWADDR_PRIx
                           "\n", addr);
+        }
+        if (swap) {
+            screamer_swap_samples(&s->mixbuf[s->wpos << s->shift],
+                                  n << s->shift);
         }
         s->wpos = (s->wpos + n) % s->samples;
         s->fill += n;
@@ -641,6 +660,7 @@ static const VMStateDescription vmstate_screamer = {
 
 static const Property screamer_properties[] = {
     DEFINE_AUDIO_PROPERTIES(ScreamerState, audio_be),
+    DEFINE_PROP_BOOL("byte-swap", ScreamerState, has_byte_swap, false),
 };
 
 static void screamer_class_init(ObjectClass *oc, const void *data)

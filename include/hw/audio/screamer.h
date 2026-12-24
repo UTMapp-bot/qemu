@@ -46,6 +46,12 @@ struct ScreamerState {
     qemu_irq dma_tx_irq;
     qemu_irq dma_rx_irq;
 
+    /*
+     * Whether BYTE_SWAP_REG works. It does in the I/O chips of Old World
+     * Macs. KeyLargo has the register, but the samples stay big-endian.
+     */
+    bool has_byte_swap;
+
     AudioBackend *audio_be;
     SWVoiceOut *voice;
     uint8_t *mixbuf;        /* ring of TX frames waiting for the host */
