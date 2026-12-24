@@ -1159,13 +1159,25 @@ static CGLContextObj spice_cgl_create_context(CGLContextObj share)
         0
     };
 
-    CGLPixelFormatObj pix;
+    CGLPixelFormatObj pix = NULL;
+    CGLContextObj ctx = NULL;
+    CGLError err;
     GLint npix;
-    CGLChoosePixelFormat(attrs, &pix, &npix);
 
-    CGLContextObj ctx;
-    CGLCreateContext(pix, share, &ctx);
+    /* no match is not an error: it leaves pix NULL */
+    err = CGLChoosePixelFormat(attrs, &pix, &npix);
+    if (err != kCGLNoError || !pix) {
+        error_report("cgl: no pixel format for a core profile context: %s",
+                     CGLErrorString(err ?: kCGLBadPixelFormat));
+        return NULL;
+    }
+
+    err = CGLCreateContext(pix, share, &ctx);
     CGLReleasePixelFormat(pix);
+    if (err != kCGLNoError || !ctx) {
+        error_report("cgl: CGLCreateContext failed: %s", CGLErrorString(err));
+        return NULL;
+    }
 
     return ctx;
 }
@@ -2118,7 +2130,11 @@ static void qemu_spice_display_init_core_gl(void)
 {
 #ifdef HAVE_SPICE_MAC_CGL
     spice_gl_ctx = spice_cgl_create_context(NULL);
-    spice_cgl_make_context_current(spice_gl_ctx);
+    if (!spice_gl_ctx ||
+        spice_cgl_make_context_current(spice_gl_ctx) != kCGLNoError) {
+        error_report("SPICE GL failed to initialize a CGL context");
+        exit(1);
+    }
     spice_opengl = DISPLAY_GL_MODE_CORE;
 #else
     error_report("No backend to support SPICE Core GL");
