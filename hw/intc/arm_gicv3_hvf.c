@@ -832,6 +832,18 @@ static void hvf_gic_opaque_state_free(void *opaque)
     free(gic->state);
 }
 
+static int hvf_gic_opaque_state_pre_load(void *opaque)
+{
+    /* The list of subsections is the same for all kinds of GICv3 */
+    if (!object_dynamic_cast(OBJECT(opaque), TYPE_HVF_GICV3)) {
+        error_report("The VM was saved with the in-kernel GIC of HVF, and %s "
+                     "cannot load its state",
+                     object_get_typename(OBJECT(opaque)));
+        return -EINVAL;
+    }
+    return 0;
+}
+
 static int hvf_gic_opaque_state_restore(void *opaque, int version_id)
 {
     HVFGICv3State *gic = opaque;
@@ -840,9 +852,11 @@ static int hvf_gic_opaque_state_restore(void *opaque, int version_id)
         return 0;
     }
     err = hv_gic_set_state(gic->state, gic->size);
+    g_clear_pointer(&gic->state, g_free);
     if (err != HV_SUCCESS) {
-        error_report("hvf: vgic: failed to restore GIC state.");
-        return 1;
+        error_report("hvf: vgic: failed to restore GIC state: %s",
+                     hvf_return_string(err));
+        return -EINVAL;
     }
     return 0;
 }
@@ -853,6 +867,7 @@ const VMStateDescription vmstate_gicv3_hvf = {
     .minimum_version_id = 1,
     .needed = gicv3_is_hvf,
     .pre_save = hvf_gic_opaque_state_save,
+    .pre_load = hvf_gic_opaque_state_pre_load,
     .post_save = hvf_gic_opaque_state_free,
     .post_load = hvf_gic_opaque_state_restore,
     .version_id = 1,

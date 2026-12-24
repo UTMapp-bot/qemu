@@ -6,6 +6,7 @@
  *
  */
 #include "qemu/osdep.h"
+#include "qemu/error-report.h"
 #include "hw/intc/arm_gicv3_common.h"
 #include "migration/vmstate.h"
 #include "qemu/typedefs.h"
@@ -15,11 +16,20 @@ static bool needed_never(void *opaque)
     return false;
 }
 
+static int cannot_load(void *opaque)
+{
+    error_report("The VM was saved with the in-kernel GIC of HVF, which this "
+                 "QEMU does not support");
+    return -EINVAL;
+}
+
 const VMStateDescription vmstate_gicv3_hvf = {
     .name = "arm_gicv3/hvf_gic_state",
     .version_id = 1,
     .minimum_version_id = 1,
     .needed = needed_never,
-    .version_id = 1,
-    .minimum_version_id = 1,
+    .pre_load = cannot_load,
+    .fields = (const VMStateField[]) {
+        VMSTATE_END_OF_LIST()
+    },
 };
