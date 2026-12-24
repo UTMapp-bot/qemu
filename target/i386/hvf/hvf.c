@@ -160,8 +160,9 @@ static bool ept_emulation_fault(CPUState *cs, uint64_t gpa, uint64_t ept_qual)
         return false;
     }
 
-    if (!memory_region_is_ram(mr) &&
-        !(read && memory_region_is_romd(mr))) {
+    if (hvf_is_unmapped_ram(gpa) ||
+        (!memory_region_is_ram(mr) &&
+         !(read && memory_region_is_romd(mr)))) {
         return true;
     }
     return false;
@@ -241,6 +242,12 @@ uint32_t hvf_arch_get_max_ipa_bit_size(void)
 
 hv_return_t hvf_arch_vm_create(MachineState *ms, uint32_t pa_range)
 {
+    if (hvf_stage2_page_size() != qemu_real_host_page_size()) {
+        error_report("Only supported IPA granule size: 0x%" PRIxPTR,
+                     qemu_real_host_page_size());
+        return HV_UNSUPPORTED;
+    }
+
     return hv_vm_create(HV_VM_DEFAULT);
 }
 

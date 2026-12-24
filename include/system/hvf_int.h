@@ -62,6 +62,8 @@ hv_return_t hvf_arch_vm_create(MachineState *ms, uint32_t pa_range);
 uint32_t hvf_arch_get_default_ipa_bit_size(void);
 uint32_t hvf_arch_get_max_ipa_bit_size(void);
 void hvf_kick_vcpu_thread(CPUState *cpu);
+uint32_t hvf_get_ipa_granule_size(void);
+uint64_t hvf_stage2_page_size(void);
 
 /* Must be called by the owning thread */
 int hvf_arch_init_vcpu(CPUState *cpu);

@@ -11,6 +11,8 @@
 #include "qemu/osdep.h"
 #include "qemu/error-report.h"
 #include "qapi/error.h"
+#include "qapi/visitor.h"
+#include "qapi/error.h"
 #include "qapi/qapi-type-infos-common.h"
 #include "qapi/qapi-visit-common.h"
 #include "accel/accel-ops.h"
@@ -21,12 +23,18 @@
 #include "system/hvf_int.h"
 #include "hw/core/cpu.h"
 #include "hw/core/boards.h"
+#include "system/system.h"
 #include "trace.h"
+#ifdef HOST_X86_64
+#include <mach/mach.h>
+#include <mach/mach_vm.h>
+#endif
 
 bool hvf_allowed;
 bool hvf_kernel_irqchip;
 bool hvf_nested_virt;
 static bool hvf_kernel_irqchip_override;
+static uint32_t hvf_ipa_granule_size;
 
 void hvf_nested_virt_enable(bool nested_virt)
 {
@@ -61,10 +69,63 @@ void assert_hvf_ok_impl(hv_return_t ret, const char *file, unsigned int line,
     abort();
 }
 
+uint32_t hvf_get_ipa_granule_size(void)
+{
+    return hvf_ipa_granule_size;
+}
+
+/* The unit in which guest physical memory can be mapped and protected */
+uint64_t hvf_stage2_page_size(void)
+{
+    return hvf_ipa_granule_size ?: qemu_real_host_page_size();
+}
+
+static bool hvf_section_is_aligned(MemoryRegionSection *section)
+{
+    uint64_t page_size = hvf_stage2_page_size();
+
+    return QEMU_IS_ALIGNED(section->offset_within_address_space, page_size) &&
+           QEMU_IS_ALIGNED(int128_get64(section->size), page_size);
+}
+
+#ifdef HOST_X86_64
+/*
+ * Intel Hypervisor.framework refuses hv_vm_map() with HV_MEMORY_EXEC when the
+ * host mapping's maximum protection lacks execute.  virtio-gpu blobs shared
+ * from the render server are mapped read/write only, so check the host
+ * entries backing [mem, mem + size) and leave EXEC out for such memory.
+ */
+static bool hvf_host_mem_executable(void *mem, uint64_t size)
+{
+    mach_vm_address_t addr = (mach_vm_address_t)mem;
+    mach_vm_address_t end = addr + size;
+
+    while (addr < end) {
+        mach_vm_address_t start = addr;
+        mach_vm_size_t len = 0;
+        natural_t depth = 1;
+        vm_region_submap_info_data_64_t info;
+        mach_msg_type_number_t count = VM_REGION_SUBMAP_INFO_COUNT_64;
+
+        if (mach_vm_region_recurse(mach_task_self(), &start, &len, &depth,
+                                   (vm_region_recurse_info_t)&info,
+                                   &count) != KERN_SUCCESS ||
+            start > addr) {
+            return true;
+        }
+        if (!(info.max_protection & VM_PROT_EXECUTE)) {
+            return false;
+        }
+        addr = start + len;
+    }
+    return true;
+}
+#endif
+
 static void do_hv_vm_protect(hwaddr start, size_t size,
                              hv_memory_flags_t flags)
 {
-    intptr_t page_mask = qemu_real_host_page_mask();
+    intptr_t page_mask = -(intptr_t)hvf_stage2_page_size();
     hv_return_t ret;
 
     trace_hvf_vm_protect(start, size, flags,
@@ -75,6 +136,12 @@ static void do_hv_vm_protect(hwaddr start, size_t size,
     g_assert(!(size & ~page_mask));
 
     ret = hv_vm_protect(start, size, flags);
+#ifdef HOST_X86_64
+    if (ret != HV_SUCCESS && (flags & HV_MEMORY_EXEC)) {
+        /* Mapped without EXEC, see hvf_set_phys_mem() */
+        ret = hv_vm_protect(start, size, flags & ~HV_MEMORY_EXEC);
+    }
+#endif
     assert_hvf_ok(ret);
 }
 
@@ -94,7 +161,6 @@ static void hvf_set_phys_mem(MemoryRegionSection *section, bool add)
     MemoryRegion *area = section->mr;
     bool writable = !area->readonly && !area->rom_device;
     hv_memory_flags_t flags;
-    uint64_t page_size = qemu_real_host_page_size();
     uint64_t gpa = section->offset_within_address_space;
     uint64_t size = int128_get64(section->size);
     hv_return_t ret;
@@ -112,10 +178,18 @@ static void hvf_set_phys_mem(MemoryRegionSection *section, bool add)
         }
     }
 
-    if (!QEMU_IS_ALIGNED(size, page_size) ||
-        !QEMU_IS_ALIGNED(gpa, page_size)) {
-        /* Not page aligned, so we can not map as RAM */
-        add = false;
+    if (!hvf_section_is_aligned(section)) {
+        /*
+         * Not page aligned, so we can not map as RAM.  There is nothing to
+         * unmap either: hv_vm_unmap() would refuse such a range.
+         */
+        if (add) {
+            warn_report("hvf: cannot map 0x%" PRIx64 "-0x%" PRIx64 " (%s), it "
+                        "is not aligned to the page size (0x%" PRIx64 ")",
+                        gpa, gpa + size, memory_region_name(area),
+                        hvf_stage2_page_size());
+        }
+        return;
     }
 
     if (!add) {
@@ -127,6 +201,23 @@ static void hvf_set_phys_mem(MemoryRegionSection *section, bool add)
 
     flags = HV_MEMORY_READ | HV_MEMORY_EXEC | (writable ? HV_MEMORY_WRITE : 0);
     mem = memory_region_get_ram_ptr(area) + section->offset_within_region;
+
+#ifdef HOST_X86_64
+    if (!hvf_host_mem_executable(mem, size)) {
+        flags &= ~HV_MEMORY_EXEC;
+    }
+#endif
+
+    /*
+     * mlockall() returns ENOSYS on macOS, and left alone the host compresses
+     * guest RAM until every touch faults, so honour -overcommit mem-lock=on
+     * for each RAM mapping.
+     */
+    if (should_mlock(mlock_state) && memory_region_is_ram(area) &&
+        mlock(mem, size) < 0) {
+        error_report_once("hvf: mlock of guest RAM failed: %s",
+                          strerror(errno));
+    }
 
     trace_hvf_vm_map(gpa, size, mem, flags,
                      flags & HV_MEMORY_READ ?  'R' : '-',
@@ -140,7 +231,7 @@ static void hvf_log_start(MemoryListener *listener,
                           MemoryRegionSection *section, int old, int new)
 {
     assert(new != 0);
-    if (old == 0) {
+    if (old == 0 && hvf_section_is_aligned(section)) {
         hvf_protect_clean_range(section->offset_within_address_space,
                                 int128_get64(section->size));
     }
@@ -150,7 +241,7 @@ static void hvf_log_stop(MemoryListener *listener,
                          MemoryRegionSection *section, int old, int new)
 {
     assert(old != 0);
-    if (new == 0) {
+    if (new == 0 && hvf_section_is_aligned(section)) {
         hvf_unprotect_dirty_range(section->offset_within_address_space,
                                   int128_get64(section->size));
     }
@@ -159,13 +250,25 @@ static void hvf_log_stop(MemoryListener *listener,
 static void hvf_log_clear(MemoryListener *listener,
                           MemoryRegionSection *section)
 {
+    uint64_t page_size = hvf_stage2_page_size();
+    hwaddr start = section->offset_within_address_space;
+    hwaddr end = start + int128_get64(section->size);
+
+    if (hvf_is_unmapped_ram(start)) {
+        return;
+    }
+
     /*
      * The dirty page bits within section are being cleared.
      * Some number of those pages may have been dirtied and
      * the write permission enabled.  Reset the range read-only.
+     *
+     * Displays clear what they have drawn, which can end anywhere in a page.
+     * What is mapped consists of whole pages, so rounding stays within it.
      */
-    hvf_protect_clean_range(section->offset_within_address_space,
-                            int128_get64(section->size));
+    start = QEMU_ALIGN_DOWN(start, page_size);
+    end = QEMU_ALIGN_UP(end, page_size);
+    hvf_protect_clean_range(start, end - start);
 }
 
 static void hvf_region_add(MemoryListener *listener,
@@ -260,6 +363,32 @@ static void hvf_set_kernel_irqchip(Object *obj, int value,
     }
 }
 
+static void hvf_prop_get_ipa_granule_size(Object *obj, Visitor *v,
+                                          const char *name, void *opaque,
+                                          Error **errp)
+{
+    uint32_t value = hvf_ipa_granule_size;
+
+    visit_type_uint32(v, name, &value, errp);
+}
+
+static void hvf_prop_set_ipa_granule_size(Object *obj, Visitor *v,
+                                          const char *name, void *opaque,
+                                          Error **errp)
+{
+    uint32_t value;
+
+    if (!visit_type_uint32(v, name, &value, errp)) {
+        return;
+    }
+    if (value & (value - 1)) {
+        error_setg(errp, "ipa-granule-size must be a power of two.");
+        return;
+    }
+
+    hvf_ipa_granule_size = value;
+}
+
 static void hvf_accel_class_init(ObjectClass *oc, const void *data)
 {
     AccelClass *ac = ACCEL_CLASS(oc);
@@ -274,6 +403,14 @@ static void hvf_accel_class_init(ObjectClass *oc, const void *data)
                                    hvf_set_kernel_irqchip);
     object_class_property_set_description(oc, "kernel-irqchip",
         "Configure HVF irqchip");
+
+    object_class_property_add(oc, "ipa-granule-size", "uint32",
+                              &uint32_type_info,
+                              hvf_prop_get_ipa_granule_size,
+                              hvf_prop_set_ipa_granule_size,
+                              NULL, NULL);
+    object_class_property_set_description(oc, "ipa-granule-size",
+        "Size of a single guest page");
 }
 
 static const TypeInfo hvf_accel_type = {
