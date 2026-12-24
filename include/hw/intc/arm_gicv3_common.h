@@ -341,5 +341,6 @@ const char *gicv3_class_name(void);
 
 /* HVF vGIC-specific state: stubbed out on a build with HVF disabled */
 extern const VMStateDescription vmstate_gicv3_hvf;
+extern const VMStateDescription vmstate_gicv3_hvf_kernel_state;
 
 #endif
