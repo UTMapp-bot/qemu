@@ -196,12 +196,10 @@ static bool convertible(MTLPixelFormat f)
                 [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
                 [enc endEncoding];
             }
-        } else {
+        } else if (sw && sh) {
             id<MTLBlitCommandEncoder> blit = [commandBuffer blitCommandEncoder];
-            MTLOrigin origin = MTLOriginMake(self.scanoutRect.origin.x + rect.origin.x,
-                                             self.scanoutRect.origin.y + rect.origin.y,
-                                             0);
-            MTLSize size = MTLSizeMake(rect.size.width, rect.size.height, 1);
+            MTLOrigin origin = MTLOriginMake(ox + sx, oy + sy, 0);
+            MTLSize size = MTLSizeMake(sw, sh, 1);
 
             [blit copyFromTexture:self.scanoutTexture
                       sourceSlice:0
@@ -211,7 +209,7 @@ static bool convertible(MTLPixelFormat f)
                         toTexture:self.renderTarget
                  destinationSlice:0
                  destinationLevel:0
-                destinationOrigin:(MTLOrigin){rect.origin.x,rect.origin.y,0}];
+                destinationOrigin:MTLOriginMake(sx, sy, 0)];
 
             [blit endEncoding];
         }
