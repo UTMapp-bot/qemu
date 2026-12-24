@@ -236,10 +236,10 @@ void qemu_spice_display_metal_wait(SpiceDisplayMetalContext ctx);
 /* IOSurface pixel format matching a scanout MTLTexture, 0 if unsupported. */
 uint32_t qemu_spice_display_metal_texture_fourcc(void *texture);
 void qemu_spice_display_metal_scanout_texture(SpiceDisplayMetalContext ctx,
-                                              MTLTexture_id tex, uint32_t x, uint32_t y,
-                                              uint32_t w, uint32_t h);
+                                              MTLTexture_id tex);
 void qemu_spice_display_metal_scanout_disable(SpiceDisplayMetalContext ctx);
 bool qemu_spice_display_metal_has_scanout(SpiceDisplayMetalContext ctx);
+/* The rect is in framebuffer coordinates, as is the surface. */
 void qemu_spice_display_metal_draw_frame(SpiceDisplayMetalContext ctx,
                                          uint32_t x, uint32_t y, uint32_t w, uint32_t h,
                                          SpiceDisplayMetalCompletion completion,
