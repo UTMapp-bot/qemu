@@ -388,6 +388,11 @@ static int hvf_accel_init(AccelState *as, MachineState *ms)
                      " with com.apple.security.hypervisor entitlement?");
         exit(1);
     }
+    if (ret == HV_UNSUPPORTED) {
+        /* The machine must not see it with the next accelerator */
+        hvf_kernel_irqchip = false;
+        return -ENOTSUP;
+    }
     assert_hvf_ok(ret);
 
     as->gdbstub.sstep_flags = SSTEP_ENABLE | SSTEP_NOIRQ;

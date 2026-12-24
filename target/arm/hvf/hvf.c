@@ -1536,17 +1536,24 @@ hv_return_t hvf_arch_vm_create(MachineState *ms, uint32_t pa_range)
         }
     }
 
-    if (__builtin_available(macOS 15.0, *)) {
-        if (hvf_nested_virt_enabled()) {
-            if (!hvf_arm_el2_supported()) {
-                error_report("Nested virtualization not supported on this system.");
-                goto cleanup;
-            }
+    if (hvf_nested_virt_enabled()) {
+        ret = HV_UNSUPPORTED;
+        if (!hvf_arm_el2_supported()) {
+            error_report("nested virtualization needs macOS 15 and an M3 "
+                         "or later");
+            goto cleanup;
+        }
+        if (!hvf_irqchip_in_kernel()) {
+            /* Nothing else can interrupt the guest of a guest */
+            error_report("nested virtualization needs kernel-irqchip=on");
+            goto cleanup;
+        }
+        if (__builtin_available(macOS 15.0, *)) {
             ret = hv_vm_config_set_el2_enabled(config, true);
-            if (ret != HV_SUCCESS) {
-                error_report("Failed to enable nested virtualization.");
-                goto cleanup;
-            }
+        }
+        if (ret != HV_SUCCESS) {
+            error_report("failed to enable nested virtualization");
+            goto cleanup;
         }
     }
 
