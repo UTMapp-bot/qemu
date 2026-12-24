@@ -358,6 +358,11 @@ static void ppc_core99_init(MachineState *machine)
     qdev_prop_set_chr(dev, "chrA", serial_hd(0));
     qdev_prop_set_chr(dev, "chrB", serial_hd(1));
 
+    if (machine->audiodev) {
+        dev = DEVICE(object_resolve_path_component(macio, "screamer"));
+        qdev_prop_set_string(dev, "audiodev", machine->audiodev);
+    }
+
     pci_realize_and_unref(PCI_DEVICE(macio), pci_bus, &error_fatal);
 
     pic_dev = DEVICE(object_resolve_path_component(macio, "pic"));
@@ -586,6 +591,7 @@ static void core99_machine_class_init(ObjectClass *oc, const void *data)
 #endif
     mc->default_ram_id = "ppc_core99.ram";
     mc->ignore_boot_device_suffixes = true;
+    machine_add_audiodev_property(mc);
     fwc->get_dev_path = core99_fw_dev_path;
 }
 

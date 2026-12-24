@@ -18,6 +18,8 @@ QEMU emulates the following PowerMac peripherals:
  *  NE2000 PCI adapters
  *  Non Volatile RAM
  *  VIA-CUDA with ADB keyboard and mouse.
+ *  Screamer (AWACS) sound chip. ``-machine audiodev=ID`` selects its host
+    audio backend; without one the chip is present but silent.
 
 
 Missing devices
