@@ -76,10 +76,16 @@ static const char *s_spk = "screamer";
 #define SCREAMER_FIFO_FRAMES 128
 #define SCREAMER_TICK_NS     (1 * SCALE_MS)
 /*
- * Within a transfer, a late tick may catch up on frames that are already
- * due, up to this bound so one long host stall cannot drain a guest ring.
+ * A late tick catches up on the frames that are due already: what is dropped
+ * here is dropped for good, and the guest's sound plays slow. The bound is the
+ * smallest ring that a guest is known to use, the one of Mac OS 9, so a long
+ * stall cannot send a ring twice before the guest refills it.
+ *
+ * One tick sends half of that at most, as the Mac OS 9 driver starts over if
+ * both halves of its ring complete at once.
  */
-#define SCREAMER_TX_MAX_CREDIT (2 * SCREAMER_FIFO_FRAMES)
+#define SCREAMER_TX_MAX_CREDIT 1024
+#define SCREAMER_TX_MAX_BURST  (SCREAMER_TX_MAX_CREDIT / 2)
 
 /* Accrue TX credit for the virtual time elapsed, up to @limit frames */
 static void screamer_tx_credit_update(ScreamerState *s, uint32_t limit)
@@ -152,6 +158,13 @@ static bool screamer_dma_stopping(DBDMA_channel *ch)
            !(ch->regs[DBDMA_CONTROL] & RUN);
 }
 
+static void screamer_tx_wait(ScreamerState *s)
+{
+    s->tx_burst = 0;
+    timer_mod(s->tx_timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
+                           SCREAMER_TICK_NS);
+}
+
 /*
  * Move the frames that are due. TX DMA only ever runs from this timer:
  * dma_end() makes DBDMA start the next descriptor at once, so completing
@@ -161,16 +174,19 @@ static void screamer_tx_timer_cb(void *opaque)
 {
     ScreamerState *s = opaque;
     DBDMA_io *io = &s->io;
+    DBDMA_channel *ch = io->channel;
     uint32_t frames;
 
     screamer_tx_credit_update(s, SCREAMER_TX_MAX_CREDIT);
     frames = MIN(io->len >> s->shift, s->tx_credit);
+    frames = MIN(frames, SCREAMER_TX_MAX_BURST - s->tx_burst);
 
     if (frames) {
         screamer_ring_write(s, io->addr, frames);
         io->addr += frames << s->shift;
         io->len -= frames << s->shift;
         s->tx_credit -= frames;
+        s->tx_burst += frames;
 
         /* The frame counter counts frames sent to the codec */
         s->regs[FRAME_CNT_REG] += frames;
@@ -187,25 +203,32 @@ static void screamer_tx_timer_cb(void *opaque)
     if (io->len == 0) {
         SCREAMER_DPRINTF("-> End of transfer\n");
         io->dma_end(io);
+        /* A program that is at a NOP, say, will go on from a bottom half */
+        s->tx_idle = !(ch->regs[DBDMA_STATUS] & ACTIVE);
     } else {
-        timer_mod(s->tx_timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
-                               SCREAMER_TICK_NS);
+        screamer_tx_wait(s);
     }
 }
 
 static void pmac_screamer_tx(DBDMA_io *io)
 {
     ScreamerState *s = io->opaque;
-    /* An empty descriptor takes a tick, as a program can loop on one */
-    int64_t delay = io->len >> s->shift ? 0 : SCREAMER_TICK_NS;
+    bool empty = !(io->len >> s->shift);
 
     SCREAMER_DPRINTF("DMA TX transfer: addr %" HWADDR_PRIx
                      " len: %x\n", io->addr, io->len);
 
     memcpy(&s->io, io, sizeof(DBDMA_io));
     /* Time the channel spent idle only fills the FIFO */
-    screamer_tx_credit_update(s, SCREAMER_FIFO_FRAMES);
-    timer_mod(s->tx_timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + delay);
+    screamer_tx_credit_update(s, s->tx_idle ? SCREAMER_FIFO_FRAMES
+                                            : SCREAMER_TX_MAX_CREDIT);
+    s->tx_idle = false;
+    if (empty || s->tx_burst == SCREAMER_TX_MAX_BURST) {
+        /* An empty descriptor takes a tick, as a program can loop on one */
+        screamer_tx_wait(s);
+    } else {
+        timer_mod(s->tx_timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL));
+    }
 }
 
 static void pmac_screamer_tx_flush(DBDMA_io *io)
@@ -233,6 +256,7 @@ static void pmac_screamer_tx_flush(DBDMA_io *io)
     if (screamer_dma_stopping(ch)) {
         s->io.len = 0;
         s->tx_credit = MIN(s->tx_credit, SCREAMER_FIFO_FRAMES);
+        s->tx_idle = true;
         timer_del(s->tx_timer);
         ch->io.processing = false;
     }
@@ -398,6 +422,8 @@ static void screamer_reset(DeviceState *dev)
     memset(&s->rx_io, 0, sizeof(DBDMA_io));
     s->tx_last_ns = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
     s->tx_credit = 0;
+    s->tx_burst = 0;
+    s->tx_idle = true;
     s->wpos = 0;
     s->rpos = 0;
     s->fill = 0;
