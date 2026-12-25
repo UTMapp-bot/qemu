@@ -186,6 +186,17 @@ void ppc_translate_init(void)
     rcg_init_lookup();
 }
 
+/* The slow path of an FP instruction which runs on the host's FPU. */
+typedef struct HostFpSlowPath HostFpSlowPath;
+struct HostFpSlowPath {
+    QSIMPLEQ_ENTRY(HostFpSlowPath) next;
+    TCGLabel *label;
+    void (*gen)(DisasContext *ctx, const HostFpSlowPath *sp);
+    uint32_t opcode;
+    TCGv_i32 val;                   /* lfs: what was loaded */
+    target_ulong nip;               /* the next instruction */
+};
+
 /* internal defines */
 struct DisasContext {
     DisasContextBase base;
@@ -206,6 +217,9 @@ struct DisasContext {
     bool has_bhrb;
 #endif
     bool fpu_enabled;
+    bool fp_host;       /* FP arithmetic runs on the host's FPU */
+    bool fp_host_cvt;   /* and at least lfs does */
+    QSIMPLEQ_HEAD(, HostFpSlowPath) fp_slow_paths;
     bool altivec_enabled;
     bool vsx_enabled;
     bool spe_enabled;
@@ -5115,6 +5129,9 @@ static void ppc_tr_init_disas_context(DisasContextBase *dcbase, CPUState *cs)
         || env->mmu_model & POWERPC_MMU_64;
 
     ctx->fpu_enabled = (hflags >> HFLAGS_FP) & 1;
+    QSIMPLEQ_INIT(&ctx->fp_slow_paths);
+    ctx->fp_host_cvt = can_use_host_fp(ctx, hflags);
+    ctx->fp_host = ctx->fp_host_cvt && ((hflags >> HFLAGS_FP_HOST) & 1);
     ctx->spe_enabled = (hflags >> HFLAGS_SPE) & 1;
     ctx->altivec_enabled = (hflags >> HFLAGS_VR) & 1;
     ctx->vsx_enabled = (hflags >> HFLAGS_VSX) & 1;
@@ -5198,9 +5215,8 @@ static void ppc_tr_translate_insn(DisasContextBase *dcbase, CPUState *cs)
     }
 }
 
-static void ppc_tr_tb_stop(DisasContextBase *dcbase, CPUState *cs)
+static void ppc_tr_tb_exit(DisasContext *ctx)
 {
-    DisasContext *ctx = container_of(dcbase, DisasContext, base);
     DisasJumpType is_jmp = ctx->base.is_jmp;
     target_ulong nip = ctx->base.pc_next;
 
@@ -5273,6 +5289,14 @@ static void ppc_tr_tb_stop(DisasContextBase *dcbase, CPUState *cs)
     default:
         g_assert_not_reached();
     }
+}
+
+static void ppc_tr_tb_stop(DisasContextBase *dcbase, CPUState *cs)
+{
+    DisasContext *ctx = container_of(dcbase, DisasContext, base);
+
+    ppc_tr_tb_exit(ctx);
+    gen_host_fp_slow_paths(ctx);
 }
 
 static const TranslatorOps ppc_tr_ops = {
