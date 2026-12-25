@@ -345,6 +345,16 @@ void tcg_gen_cmpsel_vec(TCGCond cond, unsigned vece, TCGv_vec r,
                         TCGv_vec a, TCGv_vec b, TCGv_vec c, TCGv_vec d);
 
 /*
+ * Look up bytes in a table of two V128: byte i of @r is byte idx[i] of @a if
+ * that is below 16, byte idx[i] - 16 of @b if it is below 32, and otherwise 0.
+ * Bytes are counted in host memory order.  Not every host has this, and there
+ * is no expansion with other ops: use it only where tcg_can_emit_vec_op()
+ * accepts INDEX_op_tbl_vec with TCG_TYPE_V128 and MO_8.
+ */
+QEMU_ARG_NONNULL
+void tcg_gen_tbl_vec(TCGv_vec r, TCGv_vec a, TCGv_vec b, TCGv_vec idx);
+
+/*
  * IEEE binary floating point on the host's FPU, element by element: doubles
  * for MO_64 and singles for MO_32.  Results are rounded to nearest even, and
  * subnormal numbers are neither flushed nor treated as zero.  Host exception

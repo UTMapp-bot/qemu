@@ -932,6 +932,11 @@ specifies the length of the element (if applicable) in log2 8-bit units.
               v0[i] = (c1[i] cond c2[i]) ? v3[i] : v4[i].
           }
 
+   * - tbl_vec *v0*, *v1*, *v2*, *v3*
+
+     - | Look up bytes, with the index *v3*, in the 32 bytes of *v1* and *v2*.
+         An index of 32 or more gives 0.  V128 only, and optional.
+
    * - fp1_vec *v0*, *v1*, *op*
 
        fp2_vec *v0*, *v1*, *v2*, *op*
