@@ -52,6 +52,63 @@ tests += {
   }
 }
 
+# RCG runs x86 instructions as gadgets under TCTI, so these tests need a build
+# with it. Their cases come from the tables its gadgets are made from, and
+# what the gadgets do must be what TCG does without them.
+if get_option('tcg_threaded_interpreter')
+  rcg_gen = files('../../../../target/i386/tcg/rcg-gen.py')
+  rcg_deps = [files('rcg-test.h'),
+              files('../../../../tcg/aarch64-tcti/tcti_memory.py')]
+  rcg_cases = {}
+  foreach name, arg : {'rcg-insns': '--insn-tests',
+                       'rcg-random': '--insn-tests',
+                       'rcg-jcc': '--jcc-tests',
+                       'rcg-faults': '--fault-tests',
+                       'rcg-faults-jcc': '--jcc-fault-tests'}
+    rcg_cases += {name: custom_target(name + '.h',
+                                      input: rcg_gen,
+                                      output: name + '.h',
+                                      depend_files: rcg_deps,
+                                      command: [python, '@INPUT@', '--check',
+                                                arg, '@OUTPUT@'])}
+  endforeach
+
+  # The linker defines rcg_mem, as rcg-test.h's RCG_MEM explains. Most of the
+  # time goes to the tests' own code, so optimize it.
+  rcg_cflags = [cflags, '-O1', '-I', meson.current_build_dir(),
+                '-Wl,--defsym=rcg_mem=0x3000000']
+  # What the instructions with a gadget need: AVX needs XSAVE, and QEMU wants
+  # XSAVEOPT, or another CPUID 0xD.1 feature, before it lets the guest set
+  # CR4.OSXSAVE.
+  rcg_cpu = ['-cpu', 'qemu64,+xsave,+xsaveopt,+avx,+ssse3,+sse4.1,+avx2,' +
+                     '+adx,+bmi1,+bmi2,+abm,+fma,+movbe']
+  prog_rcg_diff = find_program('./rcg-diff.sh')
+
+  # Each also runs with the gadgets for hosts without LRCPC or LSE2.
+  foreach suffix, accel : {'': 'tcg', '-plain': 'tcg,tcti-ordered=off'}
+    foreach name, cases : rcg_cases
+      setup = {
+        'qemu_args': ['-accel', accel, rcg_cpu, qemu_def_args],
+        'timeout': 1200,
+      }
+      if suffix == ''
+        setup += {'cflags': [rcg_cflags], 'depends': [cases]}
+      else
+        setup += {'test_name': name + suffix}
+      endif
+      # TCTI swaps in another gadget where both ways of a Jcc end in a
+      # goto_tb; without chaining, the plain ones run.
+      if name.endswith('jcc')
+        setup += {'qemu_args': ['-d', 'nochain', setup['qemu_args']]}
+      endif
+      if not name.startswith('rcg-faults')
+        setup += {'wrapper': [prog_rcg_diff]}
+      endif
+      tests += {name + '.c': setup}
+    endforeach
+  endforeach
+endif
+
 if 'qemu-system-x86_64' in emulators
   tcg_tests += {
     'x86_64-softmmu': {
