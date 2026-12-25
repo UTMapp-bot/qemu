@@ -139,6 +139,7 @@ meson_options_help() {
   printf "%s\n" '  guest-agent-msi Build MSI package for the QEMU Guest Agent'
   printf "%s\n" '  hmp             HMP monitor support'
   printf "%s\n" '  hv-balloon      hv-balloon driver (requires Glib 2.68+ GTree API)'
+  printf "%s\n" '  hvdbt           x86-64 engine for TCG on Apple silicon (tcg,hybrid=on)'
   printf "%s\n" '  hvf             HVF acceleration support'
   printf "%s\n" '  iconv           Font glyph conversion support'
   printf "%s\n" '  igvm            Independent Guest Virtual Machine (IGVM) file support'
@@ -362,6 +363,8 @@ _meson_option_parse() {
     --disable-hmp) printf "%s" -Dhmp=disabled ;;
     --enable-hv-balloon) printf "%s" -Dhv_balloon=enabled ;;
     --disable-hv-balloon) printf "%s" -Dhv_balloon=disabled ;;
+    --enable-hvdbt) printf "%s" -Dhvdbt=enabled ;;
+    --disable-hvdbt) printf "%s" -Dhvdbt=disabled ;;
     --enable-hvf) printf "%s" -Dhvf=enabled ;;
     --disable-hvf) printf "%s" -Dhvf=disabled ;;
     --enable-hvf-private) printf "%s" -Dhvf_private=true ;;
