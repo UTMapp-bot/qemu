@@ -94,6 +94,18 @@ uint64_t physical_memory_test_and_clear_dirty(ram_addr_t start,
                                               unsigned client,
                                               unsigned long *bmap);
 
+typedef struct RAMDirtyRange {
+    ram_addr_t start, length;
+} RAMDirtyRange;
+
+/*
+ * As physical_memory_test_and_clear_dirty() for several ranges of a RAMBlock,
+ * which are sorted and not empty, but goes through the TLBs only once.
+ */
+uint64_t physical_memory_test_and_clear_dirty_ranges(const RAMDirtyRange *ranges,
+                                                     size_t count,
+                                                     unsigned client);
+
 DirtyBitmapSnapshot *
 physical_memory_snapshot_and_clear_dirty(MemoryRegion *mr, hwaddr offset,
                                          hwaddr length, unsigned client);
