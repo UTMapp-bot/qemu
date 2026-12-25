@@ -587,7 +587,7 @@ static bool do_helper_bs_rcg(DisasContext *ctx, arg_A_tb *a,
 
 static bool trans_FSEL(DisasContext *ctx, arg_A *a)
 {
-    TCGv_i64 t0, t1, t2;
+    TCGv_i64 t0, t1, t2, r;
 
     REQUIRE_INSNS_FLAGS(ctx, FLOAT_FSEL);
     REQUIRE_FPU(ctx);
@@ -603,8 +603,14 @@ static bool trans_FSEL(DisasContext *ctx, arg_A *a)
     get_fpr(t1, a->frb);
     get_fpr(t2, a->frc);
 
-    gen_helper_FSEL(t0, t0, t1, t2);
-    set_fpr(a->frt, t0);
+    /* frc if fra >= 0, which -0 is, and frb if not, or if fra is a NaN */
+    r = tcg_temp_new_i64();
+    tcg_gen_movcond_i64(TCG_COND_GE, r, t0, tcg_constant_i64(0), t2, t1);
+    tcg_gen_shli_i64(t0, t0, 1);
+    tcg_gen_movcond_i64(TCG_COND_EQ, r, t0, tcg_constant_i64(0), t2, r);
+    tcg_gen_movcond_i64(TCG_COND_GTU, r, t0, tcg_constant_i64(0x7ffull << 53),
+                        t1, r);
+    set_fpr(a->frt, r);
     if (a->rc) {
         gen_set_cr1_from_fpscr(ctx);
     }
@@ -1291,10 +1297,40 @@ static void gen_lfiwzx(DisasContext *ctx)
     set_fpr(rD(ctx->opcode), t0);
 }
 
+/* SINGLE() in the Power ISA, which helper_tosingle() has too */
+static void gen_tosingle(TCGv_i32 dst, TCGv_i64 src)
+{
+    TCGv_i64 exp = tcg_temp_new_i64();
+    TCGv_i64 normal = tcg_temp_new_i64();
+    TCGv_i64 tiny = tcg_temp_new_i64();
+    TCGv_i64 t = tcg_temp_new_i64();
+
+    /* No denormalization required, for infinities and NaNs too */
+    tcg_gen_shri_i64(t, src, 62);
+    tcg_gen_extract_i64(normal, src, 29, 30);
+    tcg_gen_deposit_i64(normal, normal, t, 30, 2);
+
+    /*
+     * A single denormal: shift the fraction with its implicit bit.  All of
+     * it is shifted out for zero, and for numbers too small for a single.
+     */
+    tcg_gen_extract_i64(exp, src, 52, 11);
+    tcg_gen_subfi_i64(t, 896 + 30, exp);
+    tcg_gen_umin_i64(t, t, tcg_constant_i64(63));
+    tcg_gen_deposit_i64(tiny, src, tcg_constant_i64(1), 52, 12);
+    tcg_gen_shr_i64(tiny, tiny, t);
+    tcg_gen_shri_i64(t, src, 63);
+    tcg_gen_deposit_i64(tiny, tiny, t, 31, 1);
+
+    tcg_gen_movcond_i64(TCG_COND_GTU, t, exp, tcg_constant_i64(896),
+                        normal, tiny);
+    tcg_gen_extrl_i64_i32(dst, t);
+}
+
 static void gen_qemu_st32fs(DisasContext *ctx, TCGv_i64 src, TCGv addr)
 {
     TCGv_i32 tmp = tcg_temp_new_i32();
-    gen_helper_tosingle(tmp, src);
+    gen_tosingle(tmp, src);
     tcg_gen_qemu_st_i32(tmp, addr, ctx->mem_idx, DEF_MEMOP(MO_UL));
 }
 
