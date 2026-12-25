@@ -9,6 +9,7 @@
 
 #include "qemu/osdep.h"
 #include "ati_int.h"
+#include "ati_r100.h"
 #include "ati_regs.h"
 #include "qemu/log.h"
 #include "ui/pixel_ops.h"
@@ -331,6 +332,11 @@ void ati_2d_blt(ATIVGAState *s)
 {
     ATI2DCtx ctx;
     uint32_t src_source = s->regs.dp_mix & DP_SRC_SOURCE;
+
+    if (s->r100) {
+        ati_r100_blt(s);
+        return;
+    }
 
     /* Finish any active HOST_DATA blits before starting a new blit */
     ati_host_data_finish(s);
