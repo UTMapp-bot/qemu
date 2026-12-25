@@ -128,6 +128,34 @@ static uint32_t hreg_compute_pmu_hflags_mask(CPUPPCState *env)
     return hflags_mask;
 }
 
+/*
+ * Whether FP arithmetic can run on the host's FPU, which rounds to nearest
+ * and does not report exceptions cheaply:
+ *
+ *  - no exception is enabled, and the rounding mode is the usual one;
+ *  - XX and FX are set already, and so an inexact result changes nothing but
+ *    FI, which the next instruction overwrites.  A program gets there with
+ *    its first inexact result and normally stays there, as both are sticky.
+ *
+ * The instructions which clear any of this write FPSCR explicitly and end
+ * their TB.  An FP instruction which sets XX and FX does not update hflags:
+ * the bit follows with the next change of MSR.
+ *
+ * CPUs with VSX or decimal FP have many more users of FPSCR and are left out.
+ */
+static bool hreg_fp_host_ok(CPUPPCState *env)
+{
+#if defined(CONFIG_TCG) && !defined(CONFIG_USER_ONLY)
+    const target_ulong mask = FP_ENABLES | FP_NI | FP_RN | FP_XX | FP_FX;
+
+    return (env->fpscr & mask) == (FP_XX | FP_FX)
+        && (env->insns_flags & PPC_FLOAT)
+        && !(env->insns_flags2 & (PPC2_VSX | PPC2_DFP));
+#else
+    return false;
+#endif
+}
+
 static uint32_t hreg_compute_hflags_value(CPUPPCState *env)
 {
     target_ulong msr = env->msr;
@@ -178,6 +206,9 @@ static uint32_t hreg_compute_hflags_value(CPUPPCState *env)
     }
     if ((ppc_flags & POWERPC_FLAG_TM) && (msr & (1ull << MSR_TM))) {
         hflags |= 1 << HFLAGS_TM;
+    }
+    if (hreg_fp_host_ok(env)) {
+        hflags |= 1 << HFLAGS_FP_HOST;
     }
     if (env->spr[SPR_LPCR] & LPCR_GTSE) {
         hflags |= 1 << HFLAGS_GTSE;
@@ -260,6 +291,13 @@ void hreg_update_pmu_hflags(CPUPPCState *env)
     env->hflags |= hreg_compute_pmu_hflags_value(env);
 }
 
+/* The same for a change of FPSCR */
+void hreg_update_fp_host_hflag(CPUPPCState *env)
+{
+    env->hflags &= ~(1 << HFLAGS_FP_HOST);
+    env->hflags |= hreg_fp_host_ok(env) << HFLAGS_FP_HOST;
+}
+
 #ifdef CONFIG_TCG
 /* ppc_translate_init() describes this in tcg_lookup_key. */
 TCGTBCPUState ppc_get_tb_cpu_state(CPUState *cs)
@@ -269,6 +307,11 @@ TCGTBCPUState ppc_get_tb_cpu_state(CPUState *cs)
 
 #ifdef CONFIG_DEBUG_TCG
     uint32_t hflags_rebuilt = hreg_compute_hflags_value(env);
+
+    /* This one may be set late, see hreg_fp_host_ok(). */
+    if (!(hflags_current & (1 << HFLAGS_FP_HOST))) {
+        hflags_rebuilt &= ~(1 << HFLAGS_FP_HOST);
+    }
     if (unlikely(hflags_current != hflags_rebuilt)) {
         cpu_abort(env_cpu(env),
                   "TCG hflags mismatch (current:0x%08x rebuilt:0x%08x)\n",

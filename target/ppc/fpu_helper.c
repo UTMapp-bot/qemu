@@ -796,21 +796,6 @@ FPU_HELPER(FMULS, float64r32_mul, mul_flags_handler)
 FPU_HELPER(FDIV, float64_div, div_flags_handler)
 FPU_HELPER(FDIVS, float64r32_div, div_flags_handler)
 
-/* fsel - fsel. */
-uint64_t HELPER(FSEL)(uint64_t a, uint64_t b, uint64_t c)
-{
-    CPU_DoubleU fa;
-
-    fa.ll = a;
-
-    if ((!float64_is_neg(fa.d) || float64_is_zero(fa.d)) &&
-        !float64_is_any_nan(fa.d)) {
-        return c;
-    } else {
-        return b;
-    }
-}
-
 #ifndef CONFIG_USER_ONLY
 /*
  * Run an instruction by its helper, with the FP status reset: up to where TCG
@@ -895,7 +880,6 @@ void ppc_fpscr_sync_slow(CPUPPCState *env)
     env->fp_deferred.word = 0;
 }
 
-#ifdef CONFIG_TCG_THREADED_INTERPRETER
 typedef union HostDouble {
     double d;
     uint64_t ll;
@@ -985,6 +969,26 @@ static bool fp_exact_zero(int op, HostDouble a, HostDouble b, HostDouble c,
     return true;
 }
 
+/* The result of what is in fp_deferred, where the host's may be wrong. */
+uint64_t HELPER(fp_host_slow)(CPUPPCState *env)
+{
+    int op = env->fp_deferred.op;
+    HostDouble a = { .ll = env->fp_deferred.a };
+    HostDouble b = { .ll = env->fp_deferred.b };
+    HostDouble c = { .ll = env->fp_deferred.c };
+    uint64_t ret;
+
+    if (fp_exact_zero(op, a, b, c, &ret)) {
+        return ret;
+    }
+    env->fp_deferred.op = PPC_FP_NONE;
+    ret = run_fp_op(env, op, a.ll, b.ll, c.ll, 0);
+    HELPER(compute_fprf_float64)(env, ret);
+    do_float_check_status(env, true, 0);
+    return ret;
+}
+
+#ifdef CONFIG_TCG_THREADED_INTERPRETER
 /*
  * What RCG's gadgets for FP instructions call if the result of the host's FPU
  * may be wrong, or not all there is to do: does what TCG's ops for the
@@ -1040,6 +1044,21 @@ void HELPER(rcg_fcmp)(CPUPPCState *env, uint32_t ordered, uint32_t crf,
 }
 #endif /* CONFIG_TCG_THREADED_INTERPRETER */
 #endif /* !CONFIG_USER_ONLY */
+
+/* fsel - fsel. */
+uint64_t HELPER(FSEL)(uint64_t a, uint64_t b, uint64_t c)
+{
+    CPU_DoubleU fa;
+
+    fa.ll = a;
+
+    if ((!float64_is_neg(fa.d) || float64_is_zero(fa.d)) &&
+        !float64_is_any_nan(fa.d)) {
+        return c;
+    } else {
+        return b;
+    }
+}
 
 uint32_t HELPER(FTDIV)(uint64_t fra, uint64_t frb)
 {
