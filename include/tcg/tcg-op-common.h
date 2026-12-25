@@ -526,6 +526,48 @@ QEMU_ARG_NONNULL
 void tcg_gen_cmpsel_vec(TCGCond cond, unsigned vece, TCGv_vec r,
                         TCGv_vec a, TCGv_vec b, TCGv_vec c, TCGv_vec d);
 
+/*
+ * IEEE binary floating point on the host's FPU, element by element: doubles
+ * for MO_64 and singles for MO_32.  Results are rounded to nearest even, and
+ * subnormal numbers are neither flushed nor treated as zero.  Host exception
+ * flags are not reported, and what a NaN operand or an invalid operation
+ * gives depends on the host: the front end must look at the values where that
+ * matters.  Not every host has these, and there is no expansion with other
+ * ops: use them only where tcg_can_emit_vec_op() accepts the opcode
+ * (fp1_vec, fp2_vec and fpmadd_vec come together).
+ */
+typedef enum TCGFpOp1 {
+    TCG_FP_SQRT,
+    TCG_FP_TO_SINT,     /* round toward zero, saturate; NaN gives 0 */
+    TCG_FP_TO_UINT,
+    TCG_FP_FROM_SINT,
+    TCG_FP_FROM_UINT,
+    TCG_FP_F64_TO_F32,  /* V64 and MO_64 only; the single is in the low half */
+    TCG_FP_F32_TO_F64,
+} TCGFpOp1;
+
+typedef enum TCGFpOp2 {
+    TCG_FP_ADD,
+    TCG_FP_SUB,
+    TCG_FP_MUL,
+    TCG_FP_DIV,
+} TCGFpOp2;
+
+/* a * b + c with one rounding */
+typedef enum TCGFpMaddFlags {
+    TCG_FP_NEG_C = 1,       /* negate c first */
+    TCG_FP_NEG_RESULT = 2,  /* negate the rounded result */
+} TCGFpMaddFlags;
+
+QEMU_ARG_NONNULL
+void tcg_gen_fp1_vec(TCGFpOp1 op, unsigned vece, TCGv_vec r, TCGv_vec a);
+QEMU_ARG_NONNULL
+void tcg_gen_fp2_vec(TCGFpOp2 op, unsigned vece, TCGv_vec r,
+                     TCGv_vec a, TCGv_vec b);
+QEMU_ARG_NONNULL
+void tcg_gen_fpmadd_vec(unsigned flags, unsigned vece, TCGv_vec r,
+                        TCGv_vec a, TCGv_vec b, TCGv_vec c);
+
 QEMU_ARG_NONNULL
 void tcg_gen_ld_vec(TCGv_vec r, TCGv_ptr base, TCGArg offset);
 QEMU_ARG_NONNULL
