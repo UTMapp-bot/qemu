@@ -254,6 +254,16 @@ typedef struct KernelPage {
     uint16_t sel[6];            /* not CS and SS */
 } KernelPage;
 
+/*
+ * What a segment register has besides the selector, since it was loaded.  The
+ * descriptor can be another one now, or that of another process.
+ */
+typedef struct HvdbtSegment {
+    uint32_t base;              /* those of FS and GS are in registers */
+    uint32_t limit;             /* in bytes */
+    uint32_t flags;             /* the high word of the descriptor */
+} HvdbtSegment;
+
 /* State of a vCPU at EL1.  The host accesses it while the vCPU is stopped. */
 typedef struct HvdbtCpu {
     uint64_t x[31];             /* at EL0 */
@@ -267,6 +277,7 @@ typedef struct HvdbtCpu {
     uint64_t gdt_base, idt_base, ldt_base, tss_base;
     uint32_t gdt_limit, idt_limit, ldt_limit, tss_limit;
     uint16_t sel[6];            /* ES CS SS DS FS GS */
+    HvdbtSegment seg[6];
     uint16_t tr, ldtr;
     uint32_t cpl;
     uint32_t compat;            /* 32-bit code */
