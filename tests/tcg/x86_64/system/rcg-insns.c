@@ -16,7 +16,8 @@
  * them, the memory the case can reach, and the RIP offset of any #DE or #GP
  * it raised, are hashed, and a case prints its hash.
  *
- * rcg-diff.sh runs the test with RCG and without, and compares the two.
+ * rcg-diff.sh runs the test with RCG and without, and compares the two. The
+ * tests of i386 build this too, for the cases of 32-bit code.
  */
 
 #include "rcg-test.h"
@@ -104,7 +105,8 @@ int main(void)
 #ifdef RCG_RANDOM
         rcg_randomize();
 #endif
-        ml_printf("%s: %lx\n", rcg_insn_cases[i].name, run(&rcg_insn_cases[i]));
+        ml_printf("%s: %llx\n", rcg_insn_cases[i].name,
+                  (unsigned long long)run(&rcg_insn_cases[i]));
     }
     return 0;
 }
