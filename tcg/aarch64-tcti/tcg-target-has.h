@@ -18,8 +18,11 @@
 
 #define TCG_TARGET_HAS_extr_i64_i32     0
 
-// The helpers do 128-bit accesses for us.
-#define TCG_TARGET_HAS_qemu_ldst_i128   0
+/*
+ * 128-bit guest loads and stores are one LDP/STP gadget, which is single-copy
+ * atomic only with LSE2; without it, TCG splits them or calls a helper.
+ */
+#define TCG_TARGET_HAS_qemu_ldst_i128   (cpuinfo & CPUINFO_LSE2)
 
 // We have no gadgets for the TSTEQ and TSTNE conditions.
 #define TCG_TARGET_HAS_tst              0
@@ -31,9 +34,7 @@
 #define TCG_TARGET_lea_sh_valid(type, sh)          0
 #define TCG_TARGET_lea_imm_valid(type, imm)        0
 
-//
-// Supported optional vector instructions.
-//
+/* Supported optional vector instructions. */
 
 #define TCG_TARGET_HAS_v64              1
 #define TCG_TARGET_HAS_v128             1
