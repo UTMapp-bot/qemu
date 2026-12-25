@@ -105,6 +105,17 @@ static void do_fstt(X86Access *ac, target_ulong ptr, floatx80 f)
 
 /* x87 FPU helpers */
 
+/*
+ * The precision control only applies to the results of FADD, FSUB, FMUL, FDIV
+ * and FSQRT. Everything else, like loads, has the full precision.
+ */
+static FloatX80RoundPrec tmp_maximise_precision(float_status *st)
+{
+    FloatX80RoundPrec old = get_floatx80_rounding_precision(st);
+    set_floatx80_rounding_precision(floatx80_precision_x, st);
+    return old;
+}
+
 static inline double floatx80_to_double(CPUX86State *env, floatx80 a)
 {
     union {
@@ -122,9 +133,13 @@ static inline floatx80 double_to_floatx80(CPUX86State *env, double a)
         float64 f64;
         double d;
     } u;
+    FloatX80RoundPrec old = tmp_maximise_precision(&env->fp_status);
+    floatx80 ret;
 
     u.d = a;
-    return float64_to_floatx80(u.f64, &env->fp_status);
+    ret = float64_to_floatx80(u.f64, &env->fp_status);
+    set_floatx80_rounding_precision(old, &env->fp_status);
+    return ret;
 }
 
 static void fpu_set_exception(CPUX86State *env, int mask)
@@ -240,6 +255,7 @@ static void fpu_raise_exception(CPUX86State *env, uintptr_t retaddr)
 
 void HELPER(flds_FT0)(CPUX86State *env, uint32_t val)
 {
+    FloatX80RoundPrec old_prec = tmp_maximise_precision(&env->fp_status);
     int old_flags = save_exception_flags(env);
     union {
         float32 f;
@@ -249,10 +265,12 @@ void HELPER(flds_FT0)(CPUX86State *env, uint32_t val)
     u.i = val;
     FT0 = float32_to_floatx80(u.f, &env->fp_status);
     merge_exception_flags(env, old_flags);
+    set_floatx80_rounding_precision(old_prec, &env->fp_status);
 }
 
 void HELPER(fldl_FT0)(CPUX86State *env, uint64_t val)
 {
+    FloatX80RoundPrec old_prec = tmp_maximise_precision(&env->fp_status);
     int old_flags = save_exception_flags(env);
     union {
         float64 f;
@@ -262,15 +280,20 @@ void HELPER(fldl_FT0)(CPUX86State *env, uint64_t val)
     u.i = val;
     FT0 = float64_to_floatx80(u.f, &env->fp_status);
     merge_exception_flags(env, old_flags);
+    set_floatx80_rounding_precision(old_prec, &env->fp_status);
 }
 
 void HELPER(fildl_FT0)(CPUX86State *env, int32_t val)
 {
+    FloatX80RoundPrec old = tmp_maximise_precision(&env->fp_status);
+
     FT0 = int32_to_floatx80(val, &env->fp_status);
+    set_floatx80_rounding_precision(old, &env->fp_status);
 }
 
 void HELPER(flds_ST0)(CPUX86State *env, uint32_t val)
 {
+    FloatX80RoundPrec old_prec = tmp_maximise_precision(&env->fp_status);
     int old_flags = save_exception_flags(env);
     int new_fpstt;
     union {
@@ -284,10 +307,12 @@ void HELPER(flds_ST0)(CPUX86State *env, uint32_t val)
     env->fpstt = new_fpstt;
     env->fptags[new_fpstt] = 0; /* validate stack entry */
     merge_exception_flags(env, old_flags);
+    set_floatx80_rounding_precision(old_prec, &env->fp_status);
 }
 
 void HELPER(fldl_ST0)(CPUX86State *env, uint64_t val)
 {
+    FloatX80RoundPrec old_prec = tmp_maximise_precision(&env->fp_status);
     int old_flags = save_exception_flags(env);
     int new_fpstt;
     union {
@@ -301,13 +326,7 @@ void HELPER(fldl_ST0)(CPUX86State *env, uint64_t val)
     env->fpstt = new_fpstt;
     env->fptags[new_fpstt] = 0; /* validate stack entry */
     merge_exception_flags(env, old_flags);
-}
-
-static FloatX80RoundPrec tmp_maximise_precision(float_status *st)
-{
-    FloatX80RoundPrec old = get_floatx80_rounding_precision(st);
-    set_floatx80_rounding_precision(floatx80_precision_x, st);
-    return old;
+    set_floatx80_rounding_precision(old_prec, &env->fp_status);
 }
 
 void HELPER(fildl_ST0)(CPUX86State *env, int32_t val)
@@ -846,6 +865,7 @@ void HELPER(fninit)(CPUX86State *env)
 void HELPER(fbld_ST0)(CPUX86State *env, target_ulong ptr)
 {
     X86Access ac;
+    FloatX80RoundPrec old;
     floatx80 tmp;
     uint64_t val;
     unsigned int v;
@@ -858,7 +878,9 @@ void HELPER(fbld_ST0)(CPUX86State *env, target_ulong ptr)
         v = access_ldb(&ac, ptr + i);
         val = (val * 100) + ((v >> 4) * 10) + (v & 0xf);
     }
+    old = tmp_maximise_precision(&env->fp_status);
     tmp = int64_to_floatx80(val, &env->fp_status);
+    set_floatx80_rounding_precision(old, &env->fp_status);
     if (access_ldb(&ac, ptr + 9) & 0x80) {
         tmp = floatx80_chs(tmp);
     }
@@ -2339,9 +2361,11 @@ void HELPER(fsincos)(CPUX86State *env)
 
 void HELPER(frndint)(CPUX86State *env)
 {
+    FloatX80RoundPrec old = tmp_maximise_precision(&env->fp_status);
     int old_flags = save_exception_flags(env);
     ST0 = floatx80_round_to_int(ST0, &env->fp_status);
     merge_exception_flags(env, old_flags);
+    set_floatx80_rounding_precision(old, &env->fp_status);
 }
 
 void HELPER(fscale)(CPUX86State *env)

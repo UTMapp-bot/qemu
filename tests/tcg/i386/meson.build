@@ -15,6 +15,7 @@ tests += {
   'test-i386-f2xm1.c': {},
   'test-i386-fbstp.c': {},
   'test-i386-fisttp.c': {},
+  'test-i386-fld-pc.c': {},
   'test-i386-fldcst.c': {},
   'test-i386-fp-exceptions.c': {},
   # TODO: original test-i386-fprem test was comparing output between qemu and
