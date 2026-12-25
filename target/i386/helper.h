@@ -214,6 +214,6 @@ DEF_HELPER_1(rdrand, tl, env)
 
 #ifdef CONFIG_TCG_THREADED_INTERPRETER
 /* REP MOVS and REP STOS a page at a time; see string_helper.c. */
-DEF_HELPER_4(rep_movs, i32, env, i32, i32, s32)
-DEF_HELPER_3(rep_stos, i32, env, i32, i32)
+DEF_HELPER_2(rep_movs, i32, env, i32)
+DEF_HELPER_2(rep_stos, i32, env, i32)
 #endif
