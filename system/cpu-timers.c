@@ -71,6 +71,26 @@ int64_t cpu_get_ticks(void)
     return ticks;
 }
 
+/* Of the host, at the last cpu_disable_ticks() */
+static struct {
+    int64_t ticks, clock;
+} disabled_at;
+
+int64_t cpu_get_ticks_offset(void)
+{
+    int64_t offset;
+
+    qemu_spin_lock(&timers_state.vm_clock_lock);
+    /* This corrects the offset if the host ticks went backwards. */
+    cpu_get_ticks_locked();
+    offset = timers_state.cpu_ticks_offset;
+    if (!timers_state.cpu_ticks_enabled) {
+        offset -= cpu_get_host_ticks();
+    }
+    qemu_spin_unlock(&timers_state.vm_clock_lock);
+    return offset;
+}
+
 int64_t cpu_get_clock_locked(void)
 {
     int64_t time;
@@ -127,9 +147,27 @@ void cpu_disable_ticks(void)
     seqlock_write_lock(&timers_state.vm_clock_seqlock,
                        &timers_state.vm_clock_lock);
     if (timers_state.cpu_ticks_enabled) {
-        timers_state.cpu_ticks_offset += cpu_get_host_ticks();
-        timers_state.cpu_clock_offset = cpu_get_clock_locked();
+        disabled_at.ticks = cpu_get_host_ticks();
+        disabled_at.clock = get_clock();
+        timers_state.cpu_ticks_offset += disabled_at.ticks;
+        timers_state.cpu_clock_offset += disabled_at.clock;
         timers_state.cpu_ticks_enabled = 0;
+    }
+    seqlock_write_unlock(&timers_state.vm_clock_seqlock,
+                         &timers_state.vm_clock_lock);
+}
+
+void cpu_disable_ticks_later(void)
+{
+    seqlock_write_lock(&timers_state.vm_clock_seqlock,
+                       &timers_state.vm_clock_lock);
+    if (!timers_state.cpu_ticks_enabled) {
+        int64_t ticks = cpu_get_host_ticks(), clock = get_clock();
+
+        timers_state.cpu_ticks_offset += MAX(ticks - disabled_at.ticks, 0);
+        timers_state.cpu_clock_offset += MAX(clock - disabled_at.clock, 0);
+        disabled_at.ticks = MAX(ticks, disabled_at.ticks);
+        disabled_at.clock = MAX(clock, disabled_at.clock);
     }
     seqlock_write_unlock(&timers_state.vm_clock_seqlock,
                          &timers_state.vm_clock_lock);
