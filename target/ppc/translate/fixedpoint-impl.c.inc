@@ -343,8 +343,9 @@ static bool trans_STQCX(DisasContext *ctx, arg_STQCX *a)
 /* Load/Store Multiple Word */
 static bool do_ldst_multiple(DisasContext *ctx, arg_D *a, bool store)
 {
-    TCGv ea;
-    TCGv_i32 reg;
+    int reg = a->rt;
+    TCGv ea, addr;
+    TCGv_i64 t;
 
     REQUIRE_INSNS_FLAGS(ctx, INTEGER);
 
@@ -356,14 +357,40 @@ static bool do_ldst_multiple(DisasContext *ctx, arg_D *a, bool store)
 
     gen_set_access_type(ctx, ACCESS_INT);
 
-    reg = tcg_constant_i32(a->rt);
     ea = do_ea_calc(ctx, a->ra, tcg_constant_tl(a->si));
 
-    /* Call the appropriate helper function */
-    if (store) {
-        gen_helper_STMW(tcg_env, ea, reg);
-    } else {
-        gen_helper_LMW(tcg_env, ea, reg);
+    if (!store && a->ra >= reg) {
+        /*
+         * An invalid form.  The helper loads nothing if one of the words
+         * faults, and so rA is still there when the instruction starts again.
+         */
+        gen_helper_LMW(tcg_env, ea, tcg_constant_i32(reg));
+        return true;
+    }
+
+    /*
+     * Two words at a time.  After a fault the instruction starts again and
+     * repeats the accesses before, which the architecture allows.
+     */
+    addr = tcg_temp_new();
+    t = tcg_temp_new_i64();
+    if (reg & 1) {
+        if (store) {
+            gen_qemu_st32(ctx, cpu_gpr[reg], ea);
+        } else {
+            gen_qemu_ld32u(ctx, cpu_gpr[reg], ea);
+        }
+        reg++;
+    }
+    for (; reg < 32; reg += 2) {
+        gen_addr_add(ctx, addr, ea, (reg - a->rt) * 4);
+        if (store) {
+            tcg_gen_concat_tl_i64(t, cpu_gpr[reg + 1], cpu_gpr[reg]);
+            gen_qemu_st64_i64(ctx, t, addr);
+        } else {
+            gen_qemu_ld64_i64(ctx, t, addr);
+            tcg_gen_extr_i64_tl(cpu_gpr[reg + 1], cpu_gpr[reg], t);
+        }
     }
 
     return true;
