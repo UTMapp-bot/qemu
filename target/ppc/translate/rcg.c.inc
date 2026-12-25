@@ -470,6 +470,130 @@ static bool rcg_stfiwx(DisasContext *ctx, int frs, int ra, int rb)
     return true;
 }
 
+/*
+ * An AltiVec instruction with the primary opcode 4, as the opcode in @ctx says
+ * it: only the decoder must have found it valid and enabled. There are too many
+ * for each of the functions that emit them to name the gadget.
+ */
+static bool rcg_altivec(DisasContext *ctx)
+{
+    static const uint64_t lanes[] = {
+        0x0706050403020100ull, 0x0f0e0d0c0b0a0908ull
+    };
+    uint32_t insn = ctx->opcode, xo = insn & 0x7ff;
+    int g = rcg_altivec_ops[xo], uim = rA(insn);
+    RCGInsn r = { };
+
+    if (opc1(insn) != 4 || !rcg_ok(ctx)) {
+        return false;
+    }
+    rcg_word(&r, RCG_W_VD, avr_full_offset(rD(insn)));
+    rcg_word(&r, RCG_W_V1, avr_full_offset(rA(insn)));
+    rcg_word(&r, RCG_W_V2, avr_full_offset(rB(insn)));
+    rcg_word(&r, RCG_W_V3, avr_full_offset(rC(insn)));
+    if (!g) {
+        if ((insn & 0x3f) == 44) {
+            /* The bytes from the uimm'th of {vA, vB} on, from its high end */
+            g = RCG(VSLDOI);
+            for (int i = 0; i < 2; i++) {
+                r.table[i] = lanes[i] + (16 - VSH(insn)) * 0x0101010101010101ull;
+            }
+            r.has_table = true;
+        } else {
+            switch (xo) {
+            case 452:
+                g = RCG(VSL);
+                break;
+            case 708:
+                g = RCG(VSR);
+                break;
+            case 1036:
+            case 1100:
+                g = xo == 1036 ? RCG(VSLO) : RCG(VSRO);
+                memcpy(r.table, lanes, sizeof(lanes));
+                r.has_table = true;
+                break;
+            case 524:
+                g = RCG(VSPLTB);
+                rcg_word(&r, RCG_W_V2,
+                         avr_full_offset(rB(insn)) + 15 - (uim & 15));
+                break;
+            case 588:
+                g = RCG(VSPLTH);
+                rcg_word(&r, RCG_W_V2,
+                         avr_full_offset(rB(insn)) + 14 - (uim & 7) * 2);
+                break;
+            case 652:
+                g = RCG(VSPLTW);
+                rcg_word(&r, RCG_W_V2,
+                         avr_full_offset(rB(insn)) + 12 - (uim & 3) * 4);
+                break;
+            case 780:
+            case 844:
+            case 908:
+                g = RCG(VSPLTI);
+                rcg_word(&r, RCG_W_IMM,
+                         dup_const((xo - 780) / 64, SIMM5(insn)));
+                break;
+            case 778:
+            case 842:
+                /* The scale is 2 to minus uim. */
+                g = xo == 778 ? RCG(VCFUX) : RCG(VCFSX);
+                rcg_word(&r, RCG_W_IMM, (127 - uim) << 23);
+                break;
+            case 906:
+            case 970:
+                g = xo == 906 ? RCG(VCTUXS) : RCG(VCTSXS);
+                rcg_word(&r, RCG_W_IMM, (127 + uim) << 23);
+                break;
+            default:
+                return false;
+            }
+        }
+    }
+    rcg_put(ctx, g, &r);
+    return true;
+}
+
+/* lvsr if @right, else lvsl */
+static bool rcg_shift_control(DisasContext *ctx, bool right, int vrt, int ra,
+                              int rb)
+{
+    /* The bytes 0 to 15 and 16 to 31, from the vector's high end on */
+    uint64_t base = right ? 0x1011121314151617ull : 0x0001020304050607ull;
+    RCGInsn r = { };
+
+    if (!rcg_ok(ctx)) {
+        return false;
+    }
+    rcg_word(&r, RCG_W_VD, avr_full_offset(vrt));
+    rcg_base(&r, ra);
+    rcg_src(&r, RCG_W_S2, rb);
+    rcg_word(&r, RCG_W_IMM, base);
+    rcg_word(&r, RCG_W_MASK, base + 0x0808080808080808ull);
+    rcg_word(&r, RCG_W_SH, right ? -0x0101010101010101ll : 0x0101010101010101ll);
+    rcg_put(ctx, rcg_form(ctx, RCG(LVS), false, false), &r);
+    return true;
+}
+
+/* lvx and stvx: the gadgets reverse the bytes, not the access. */
+static bool rcg_vector_load_store(DisasContext *ctx, bool store, int vrt,
+                                  int ra, int rb)
+{
+    MemOp memop = MO_128 | MO_ATOM_IFALIGN_PAIR;
+    int g = ctx->default_tcg_memop_mask & MO_BSWAP
+            ? (store ? RCG(STVX_BE) : RCG(LVX_BE))
+            : (store ? RCG64(STVX_LE) : RCG64(LVX_LE));
+    RCGInsn r = { };
+
+    if (!g || !rcg_access_ok(ctx, memop, 0)) {
+        return false;
+    }
+    rcg_word(&r, store ? RCG_W_V3 : RCG_W_VD, avr_full_offset(vrt));
+    rcg_put_access(ctx, g, &r, ra, rb, 0, false, memop, ACCESS_INT);
+    return true;
+}
+
 /* LR = nip */
 static bool rcg_set_lr(DisasContext *ctx, target_ulong nip)
 {
@@ -584,6 +708,9 @@ static void rcg_init_lookup(void)
 #define rcg_fp_compare(...) false
 #define rcg_fp_load_store(...) false
 #define rcg_stfiwx(...) false
+#define rcg_altivec(...) false
+#define rcg_shift_control(...) false
+#define rcg_vector_load_store(...) false
 #define rcg_set_lr(...) false
 #define rcg_jump_to(...) false
 #define rcg_branch(...) false

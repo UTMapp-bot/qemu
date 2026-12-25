@@ -36,8 +36,9 @@ ppc_ss.add(when: 'CONFIG_TCG', if_true: gen)
 # in rcg-gen.py.
 if get_option('tcg_threaded_interpreter')
   rcg_ppc = {}
-  foreach t, files_of_t : {'ppc': ['ppc_int', 'ppc_mem', 'ppc_fp'],
-                           'ppc64': ['ppc64_int', 'ppc64_mem', 'ppc64_fp']}
+  foreach t, files_of_t : {'ppc': ['ppc_int', 'ppc_mem', 'ppc_fp', 'ppc_vec'],
+                           'ppc64': ['ppc64_int', 'ppc64_mem',
+                                     'ppc64_fp', 'ppc64_vec']}
     rcg_outputs = ['rcg-table-@0@.c.inc'.format(t)]
     foreach f : files_of_t
       rcg_outputs += 'rcg_gadgets_@0@.c'.format(f)
