@@ -3458,13 +3458,6 @@ void HELPER(ldmxcsr)(CPUX86State *env, uint32_t val)
     cpu_set_mxcsr(env, val);
 }
 
-void HELPER(enter_mmx)(CPUX86State *env)
-{
-    env->fpstt = 0;
-    *(uint32_t *)(env->fptags) = 0;
-    *(uint32_t *)(env->fptags + 4) = 0;
-}
-
 void HELPER(emms)(CPUX86State *env)
 {
     /* set to empty state */
