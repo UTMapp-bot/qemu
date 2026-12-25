@@ -31,6 +31,19 @@ void cpu_disable_ticks(void);
 int64_t cpu_get_ticks(void);
 
 /*
+ * What to add to cpu_get_host_ticks() for cpu_get_ticks(). While the ticks are
+ * disabled this is only right for the moment.
+ */
+int64_t cpu_get_ticks_offset(void);
+
+/*
+ * For a vCPU which counts by itself, and goes on for a moment after
+ * cpu_disable_ticks(): as if that was called now. So the ticks do not go back,
+ * and stay in step with the clock. The caller holds the BQL.
+ */
+void cpu_disable_ticks_later(void);
+
+/*
  * Returns the monotonic time elapsed in VM, i.e.,
  * the time between vm_start and vm_stop
  */
