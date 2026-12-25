@@ -65,7 +65,8 @@ if get_option('tcg_threaded_interpreter')
                                       input: rcg_gen,
                                       output: name + '.h',
                                       depend_files: rcg_deps,
-                                      command: [python, '@INPUT@', '--check',
+                                      command: [python, '@INPUT@', '--target',
+                                                'x86_64', '--check',
                                                 '--tests', cases,
                                                 '@OUTPUT@'])}
   endforeach

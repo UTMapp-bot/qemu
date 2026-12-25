@@ -9,11 +9,27 @@
  * not taken goes to TCG, in the same TB.
  */
 
-#if defined(TARGET_X86_64) && defined(TCG_HAVE_RCG)
+#ifdef TCG_HAVE_RCG
 
 #include "host/cpuinfo.h"
 #include "tcg/rcg-insn.h"
+#ifdef TARGET_X86_64
 #include "tcg/rcg-table.c.inc"
+#else
+#include "tcg/rcg-table-i386.c.inc"
+#endif
+
+/* The index of each gadget in rcg_fused_setter. */
+static GHashTable *rcg_setter_table;
+
+static void rcg_init(void)
+{
+    rcg_setter_table = g_hash_table_new(NULL, NULL);
+    for (int i = 0; i < RCG_NB_FUSED; i++) {
+        g_hash_table_insert(rcg_setter_table, (gpointer)rcg_fused_setter[i],
+                            GINT_TO_POINTER(i));
+    }
+}
 
 /* The gadgets' fast paths are built for TCTI's page size. */
 QEMU_BUILD_BUG_ON(TARGET_PAGE_BITS != TCTI_TLB_PAGE_BITS);
@@ -330,18 +346,19 @@ static int rcg_form(char a, char b)
 }
 
 /*
- * Returns the memory operand's shape, as gen_lea_modrm_1() forms the
- * address in 64-bit code. *seg is the segment whose base gen_lea_v_seg()
- * adds, which in 64-bit code is FS or GS only, else -1. Under CF_PCREL, a
- * RIP-relative address is env's eip plus a displacement, so it takes the
- * base-only shape.
+ * Returns the memory operand's shape, as gen_lea_modrm_1() forms the address.
+ * *seg is the segment whose base gen_lea_v_seg() adds, or -1: FS or GS, and
+ * outside 64-bit code also CS, and any other if not all of them have a base
+ * of 0. Under CF_PCREL, a RIP-relative address is env's eip plus a
+ * displacement, so it takes the base-only shape.
  */
 static RCGShape rcg_shape(DisasContext *s, X86DecodedInsn *decode, int *seg)
 {
     AddressParts *a = &decode->mem;
     int ovr = s->override >= 0 ? s->override : a->def_seg;
 
-    *seg = ovr >= R_FS ? ovr : -1;
+    *seg = ovr >= R_FS || (ovr == R_CS ? !CODE64(s) : ovr >= 0 && ADDSEG(s))
+           ? ovr : -1;
     if (a->base == -2) {
         return tb_cflags(s->base.tb) & CF_PCREL ? RCG_EA_B : RCG_EA_D;
     }
@@ -451,7 +468,7 @@ static int rcg_cc_index(CCOp cc_op)
 static TCGOp *rcg_fused_setter_op(DisasContext *s, int *setter)
 {
     TCGOp *op, *srct = NULL;
-    const void *gadget;
+    gpointer index;
 
     if (tcg_last_op() != s->base.insn_start) {
         return NULL;
@@ -465,17 +482,15 @@ static TCGOp *rcg_fused_setter_op(DisasContext *s, int *setter)
             break;
         }
     }
-    gadget = tcg_rich_gadget(op);
-    for (int i = 0; gadget && i < RCG_NB_FUSED; i++) {
-        if (rcg_fused_setter[i] == gadget) {
-            if (srct) {
-                tcg_op_remove(tcg_ctx, srct);
-            }
-            *setter = i;
-            return op;
-        }
+    if (!g_hash_table_lookup_extended(rcg_setter_table, tcg_rich_gadget(op),
+                                      NULL, &index)) {
+        return NULL;
     }
-    return NULL;
+    if (srct) {
+        tcg_op_remove(tcg_ctx, srct);
+    }
+    *setter = GPOINTER_TO_INT(index);
+    return op;
 }
 
 /*
@@ -804,13 +819,13 @@ static int rcg_operands(DisasContext *s, X86DecodedInsn *decode, RCGOp op,
             /* An unsigned count, as gen_RET takes it. */
             uint16_t adjust = decode->e.op1 == X86_TYPE_I ? decode->immediate
                                                           : 0;
-            *imm = adjust + 8;
+            *imm = adjust + (1 << mo_pushpop(s, s->dflag));
         } else if (op == RCG_OP_CALL) {
             *imm = s->pc - s->pc_save;
         }
-        /* Only a 64-bit return address and target. */
+        /* Not a 16-bit return address or target. */
         *ot = op == RCG_OP_JMP ? second->ot : mo_pushpop(s, s->dflag);
-        if (*ot != MO_64) {
+        if (*ot != (CODE64(s) ? MO_64 : MO_32)) {
             return -1;
         }
         return second ? rcg_form(rcg_kind(s, second), 0) : RCG_FORM_I;
@@ -820,7 +835,7 @@ static int rcg_operands(DisasContext *s, X86DecodedInsn *decode, RCGOp op,
         int form;
 
         *ot = mo_pushpop(s, s->dflag);
-        if (*ot != MO_64) {
+        if (*ot != (CODE64(s) ? MO_64 : MO_32)) {
             return -1;
         }
         form = rcg_form(rcg_kind(s, o), 0);
@@ -934,9 +949,9 @@ static int rcg_operands(DisasContext *s, X86DecodedInsn *decode, RCGOp op,
         return a == 'x' && b ? rcg_form(a, b) : -1;
     }
     case RCG_KIND_LEAVE:
-        /* Only a 64-bit RBP. */
+        /* Not a 16-bit BP. */
         *ot = mo_pushpop(s, s->dflag);
-        return *ot == MO_64 ? RCG_FORM_R : -1;
+        return *ot == (CODE64(s) ? MO_64 : MO_32) ? RCG_FORM_R : -1;
     case RCG_KIND_BT: {
         char a = rcg_kind(s, first), b = rcg_kind(s, second);
 
@@ -1230,7 +1245,7 @@ static bool rcg_emit(DisasContext *s, X86DecodedInsn *decode)
     const RCGFacts *facts;
     uint64_t imm = 0;
     int form, shape = 0, seg = -1;
-    bool rotate_left = false, by_cl, may_fault;
+    bool rotate_left = false, by_cl, may_fault, has_ea;
     const RCGSlot *slot;
     const RCGGadget *g;
     RCGInsn insn = { };
@@ -1241,19 +1256,19 @@ static bool rcg_emit(DisasContext *s, X86DecodedInsn *decode)
      * Nor APX's encodings, which name 32 registers, and may write a third
      * operand or leave the flags alone.
      */
-    if (!CODE64(s) ||
-        (s->prefix & (PREFIX_LOCK | PREFIX_REX2 | PREFIX_EVEX))) {
+    if (s->prefix & (PREFIX_LOCK | PREFIX_REX2 | PREFIX_EVEX)) {
         return false;
     }
     /*
-     * In 64-bit code the address size changes only how a memory operand's
-     * address is formed. The stack address is always 64-bit
-     * (mo_stacksize()), and RCG has no gadget for the instructions that
-     * use registers at the address size: string instructions, XLAT, LOOP
-     * and JRCXZ.
+     * The address size changes only how a memory operand's address is formed:
+     * gadgets have 64-bit ones in 64-bit code, and 32-bit ones in other code.
+     * The size of a stack address is mo_stacksize()'s, and RCG has no gadget
+     * for the instructions that use registers at the address size: string
+     * instructions, XLAT, LOOP and JRCXZ.
      */
-    if (s->aflag != MO_64 && (decode->op[0].has_ea || decode->op[1].has_ea ||
-                              decode->op[2].has_ea)) {
+    has_ea = decode->op[0].has_ea || decode->op[1].has_ea ||
+             decode->op[2].has_ea;
+    if (has_ea && s->aflag != (CODE64(s) ? MO_64 : MO_32)) {
         return false;
     }
     if (gen == gen_Jcc || gen == gen_SETcc || gen == gen_CMOVcc) {
@@ -1298,8 +1313,9 @@ static bool rcg_emit(DisasContext *s, X86DecodedInsn *decode)
     may_fault = slot->access || facts->raises;
 
     /*
-     * The gadget for the width, the address's shape and whether a segment
-     * base is added. Each gadget's ordered twin follows it.
+     * The gadget for the width, the address's shape, how large addresses are
+     * and whether a segment base is added. Each gadget's ordered twin follows
+     * it.
      */
     if (slot->nb_shapes > 1) {
         shape = rcg_shape(s, decode, &seg);
@@ -1308,7 +1324,21 @@ static bool rcg_emit(DisasContext *s, X86DecodedInsn *decode)
             seg = -1;
         }
     }
-    g = &slot->gadgets[((ot * slot->nb_shapes + shape) * 2 + (seg >= 0)) * 2];
+    if (facts->stack && !CODE64(s)) {
+        /*
+         * The stack segment may have a base too, which only the gadgets
+         * without a memory operand can add.
+         */
+        if (!SS32(s) || (has_ea && ADDSEG(s))) {
+            return false;
+        }
+        if (ADDSEG(s)) {
+            seg = R_SS;
+        }
+    }
+    g = &slot->gadgets[(((ot * slot->nb_shapes + shape) * 2 +
+                         (slot->access && !CODE64(s))) * 2 +
+                        (seg >= 0)) * 2];
     /*
      * Check before emitting a barrier, so an instruction left to TCG gets
      * none. A gadget that accesses memory always has an ordered twin, so
@@ -1492,7 +1522,7 @@ static bool rcg_emit(DisasContext *s, X86DecodedInsn *decode)
              * Under CF_PCREL a RIP-relative address is cpu_eip, the eip at
              * pc_save, plus disp - pc_save, as gen_lea_modrm_1() computes.
              */
-            v = a->disp;
+            v = (target_long)a->disp;
             if (a->base == -2 && shape == RCG_EA_B) {
                 v -= s->pc_save;
             }
@@ -1502,7 +1532,7 @@ static bool rcg_emit(DisasContext *s, X86DecodedInsn *decode)
             rcg_in_tl(&insn, cpu_seg_base[seg]);
             break;
         case RCG_W_IMM:
-            v = imm;
+            v = (target_long)imm;
             break;
         case RCG_W_OI:
             v = make_memop_idx(memop, s->mem_index);
@@ -1629,6 +1659,10 @@ static bool rcg_translate(DisasContext *s, X86DecodedInsn *decode)
 }
 
 #else
+
+static void rcg_init(void)
+{
+}
 
 static bool rcg_translate(DisasContext *s, X86DecodedInsn *decode)
 {

@@ -56,7 +56,10 @@ static TCGTBCPUState x86_get_tb_cpu_state(CPUState *cs)
     uint32_t flags, cs_base;
     vaddr pc;
 
-    /* tcg_x86_init() describes the 64-bit case in tcg_lookup_key. */
+    /*
+     * tcg_x86_init() describes one of the cases in tcg_lookup_key: that of
+     * 64-bit code, or the other for the i386 target, which has only that.
+     */
     flags = env->hflags | (env->eflags & X86_TB_EFLAGS_MASK);
     if (env->hflags & HF_CS64_MASK) {
         cs_base = 0;
