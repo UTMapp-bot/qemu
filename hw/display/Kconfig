@@ -158,3 +158,10 @@ config MAC_PVG_PCI
     bool
     depends on MAC_PVG && PCI
     default y if PCI_DEVICES
+
+config ATI_R300
+    bool
+    default y if PCI_DEVICES
+    depends on PCI
+    select DDC
+    select BITBANG_I2C
