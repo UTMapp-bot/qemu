@@ -1068,10 +1068,8 @@ void physical_memory_set_dirty_range(ram_addr_t start, ram_addr_t length,
  * @return:
  * - Number of dirty guest pages found within [start, start + length).
  */
-uint64_t physical_memory_test_and_clear_dirty(ram_addr_t start,
-                                              ram_addr_t length,
-                                              unsigned client,
-                                              unsigned long *bmap)
+static uint64_t clear_dirty_bits(ram_addr_t start, ram_addr_t length,
+                                 unsigned client, unsigned long *bmap)
 {
     DirtyMemoryBlocks *blocks;
     unsigned long end, page, start_page;
@@ -1117,11 +1115,40 @@ uint64_t physical_memory_test_and_clear_dirty(ram_addr_t start,
         memory_region_clear_dirty_bitmap(ramblock->mr, mr_offset, mr_size);
     }
 
+    return num_dirty;
+}
+
+uint64_t physical_memory_test_and_clear_dirty(ram_addr_t start,
+                                              ram_addr_t length,
+                                              unsigned client,
+                                              unsigned long *bmap)
+{
+    uint64_t num_dirty = clear_dirty_bits(start, length, client, bmap);
+
     if (num_dirty) {
         physical_memory_dirty_bits_cleared(start, length);
     }
-
     return num_dirty;
+}
+
+uint64_t physical_memory_test_and_clear_dirty_ranges(const RAMDirtyRange *ranges,
+                                                     size_t count,
+                                                     unsigned client)
+{
+    ram_addr_t end = 0;
+    uint64_t dirty = 0;
+
+    for (size_t i = 0; i < count; i++) {
+        assert(ranges[i].length && ranges[i].start >= end);
+        end = ranges[i].start + ranges[i].length;
+        dirty += clear_dirty_bits(ranges[i].start, ranges[i].length, client,
+                                  NULL);
+    }
+    if (dirty) {
+        physical_memory_dirty_bits_cleared(ranges[0].start,
+                                           end - ranges[0].start);
+    }
+    return dirty;
 }
 
 static void physical_memory_clear_dirty_range(ram_addr_t addr, ram_addr_t length)
