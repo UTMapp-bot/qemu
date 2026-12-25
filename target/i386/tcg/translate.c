@@ -1460,25 +1460,28 @@ static void do_gen_rep(DisasContext *s, MemOp ot, TCGv dshift,
      * below; see string_helper.c. The loop stays for everything else, and for
      * a backwards copy, which the helper hands back untouched.
      *
-     * Only where the loop could run at all, for the same reasons; only in
-     * 64-bit code with a 64-bit address size, where no wraparound or segment
-     * limit applies and only FS and GS have a base; and not under plugins,
-     * which would not see the accesses the helper makes.
+     * Only where the loop could run at all, for the same reasons; not with a
+     * 16-bit address size, where the offsets wrap around at 64 KiB; not under
+     * plugins, which would not see the accesses the helper makes; and not with
+     * rcg=off, so that RCG's tests can compare the two.
      */
 #ifdef CONFIG_TCG_THREADED_INTERPRETER
-    if (can_loop && !is_repz_nz && CODE64(s) && s->aflag == MO_64 &&
-        !s->base.plugin_enabled && (fn == gen_movs || fn == gen_stos)) {
+    if (can_loop && !is_repz_nz && s->aflag != MO_16 &&
+        !s->base.plugin_enabled && tcg_rcg_active() &&
+        (fn == gen_movs || fn == gen_stos)) {
+        int seg = s->override >= 0 ? s->override : R_DS;
         TCGv_i32 next = tcg_temp_new_i32();
+        TCGv_i32 desc = tcg_constant_i32(ot << REP_BULK_OT |
+                                         s->mem_index << REP_BULK_MMU_IDX |
+                                         seg << REP_BULK_SEG |
+                                         (s->aflag == MO_32 ? REP_BULK_A32
+                                                            : 0));
 
         reenter = gen_new_label();
         if (fn == gen_movs) {
-            int src_seg = s->override >= R_FS ? s->override : -1;
-            gen_helper_rep_movs(next, tcg_env, tcg_constant_i32(ot),
-                                tcg_constant_i32(s->mem_index),
-                                tcg_constant_i32(src_seg));
+            gen_helper_rep_movs(next, tcg_env, desc);
         } else {
-            gen_helper_rep_stos(next, tcg_env, tcg_constant_i32(ot),
-                                tcg_constant_i32(s->mem_index));
+            gen_helper_rep_stos(next, tcg_env, desc);
         }
         tcg_gen_brcondi_i32(TCG_COND_EQ, next, REP_BULK_DONE, done);
         tcg_gen_brcondi_i32(TCG_COND_EQ, next, REP_BULK_YIELD, reenter);

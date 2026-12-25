@@ -3779,6 +3779,7 @@ def insn_cases():
     yield from vec_alias_cases()
     yield from mmx_cases()
     yield from movd_cases()
+    yield from rep_cases()
     yield from tbl_cases()
     yield from tbl_fp_cases()
     yield from comi_cases()
@@ -5285,6 +5286,50 @@ def mmx_cases():
     yield Case(f"movd mm0, {text}; movq rax, mm0; emms", 32, a=0, **mem)
     yield Case(f"movq mm0, rax; movd {text}, mm0; emms", 32, a=0,
                writes=True, **mem)
+
+
+def rep_cases():
+    """ REP MOVS and REP STOS, which are TCG's: from RCG_MEM to the memory
+    around RSP, which crosses a page; onto themselves, a byte or an element
+    on or back; with a count of 0; backwards; with a source in FS or GS; and
+    with a 32-bit address size, which ignores the upper half of RCX, RSI and
+    RDI and clears it. """
+    for width, letter in ((8, "b"), (16, "w"), (32, "d"), (64, "q")):
+        size = width // 8
+        for insn in ("movs", "stos"):
+            for src, dst, count in ((RCG_MEM + 1, RCG_STACK - 19, 40 // size),
+                                    (RCG_MEM, RCG_STACK - 24, 48 // size),
+                                    (RCG_MEM + 16, RCG_MEM + 17, 32 // size),
+                                    (RCG_MEM + 16, RCG_MEM + 16 + size,
+                                     32 // size),
+                                    (RCG_MEM + 16, RCG_MEM + 15, 32 // size),
+                                    (RCG_MEM + 16, RCG_MEM + 32, 0)):
+                regs = (f"mov rsi, {src:#x}; mov rdi, {dst:#x}; "
+                        f"mov ecx, {count}")
+                yield Case(f"{regs}; rep {insn}{letter}", width, a=0, mem=True)
+                yield Case(f"{regs}; std; rep {insn}{letter}; cld", width, a=0,
+                           mem=True)
+                yield Case(f"movabs rsi, {hi(src):#x}; movabs rdi, "
+                           f"{hi(dst):#x}; movabs rcx, {count + (1 << 32):#x};"
+                           f" addr32 rep {insn}{letter}", width, a=0, mem=True)
+                yield Case(f"movabs rsi, {hi(src):#x}; movabs rdi, "
+                           f"{hi(dst):#x}; mov ecx, {count}; "
+                           f"rep {insn}{letter}", width, a=0, mem=True)
+        # A 32-bit offset that wraps where the linear address, with this base,
+        # does not reach the end of a page.
+        yield Case(f"mov ecx, 0xc0000100; rdmsr; push rax; push rdx; "
+                   f"mov eax, {16 - size}; xor edx, edx; wrmsr; "
+                   f"mov esi, {(1 << 32) - 8:#x}; mov edi, {RCG_MEM + 16:#x}; "
+                   f"mov ecx, {32 // size}; "
+                   f"addr32 rep movs {PTR[width]} ptr [edi], "
+                   f"{PTR[width]} ptr fs:[esi]; "
+                   f"mov ecx, 0xc0000100; pop rdx; pop rax; wrmsr", width,
+                   mem=True)
+        for seg, base in (("fs", RCG_FS_BASE), ("gs", RCG_GS_BASE)):
+            yield Case(f"mov rsi, {RCG_MEM + 1 - base:#x}; "
+                       f"mov rdi, {RCG_STACK - 19:#x}; mov ecx, {40 // size}; "
+                       f"rep movs {PTR[width]} ptr [rdi], "
+                       f"{PTR[width]} ptr {seg}:[rsi]", width, a=0, mem=True)
 
 
 def movd_cases():

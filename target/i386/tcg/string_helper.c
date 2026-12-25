@@ -111,31 +111,74 @@ static void fill_host(uint8_t *mem, uint64_t value, MemOp ot, uint64_t count)
     }
 }
 
-/* Moves RCX, RSI and RDI on by count elements. */
-static void advance(CPUX86State *env, uint64_t count, MemOp ot, bool source)
+/* RCX, RSI or RDI: the bits of it that the address size leaves. */
+static uint64_t rep_reg(CPUX86State *env, uint32_t desc, int reg)
 {
-    env->regs[R_ECX] -= count;
+    target_ulong value = env->regs[reg];
+
+    return desc & REP_BULK_A32 ? (uint32_t)value : value;
+}
+
+/* Where the element at RSI in segment seg, or at RDI in ES, is. */
+static vaddr rep_address(CPUX86State *env, uint32_t desc, int seg, int reg)
+{
+    const vaddr offset = rep_reg(env, desc, reg);
+
+    if (!(env->hflags & HF_CS64_MASK)) {
+        return (uint32_t)(env->segs[seg].base + offset);
+    }
+    /* In 64-bit code only FS and GS have a base. */
+    return seg >= R_FS ? env->segs[seg].base + offset : offset;
+}
+
+/*
+ * How many of the RCX elements a step may take from or to addr, which is where
+ * RSI or RDI is: those that end on its page, and before the offset wraps at
+ * 4 GiB with a 32-bit address size.
+ */
+static uint64_t rep_room(CPUX86State *env, uint32_t desc, int reg, vaddr addr,
+                         MemOp ot)
+{
+    uint64_t room = page_room(addr);
+
+    if (desc & REP_BULK_A32) {
+        room = MIN(room, 4 * GiB - rep_reg(env, desc, reg));
+    }
+    return MIN(room >> ot, rep_reg(env, desc, R_ECX));
+}
+
+/*
+ * Moves RCX, RSI and RDI on by count elements. With a 32-bit address size the
+ * offsets wrap at 4 GiB, and the upper half of the registers becomes 0, as in
+ * gen_op_add_reg().
+ */
+static void advance(CPUX86State *env, uint32_t desc, uint64_t count, MemOp ot,
+                    bool source)
+{
+    env->regs[R_ECX] = rep_reg(env, desc, R_ECX) - count;
     env->regs[R_EDI] += count << ot;
+    env->regs[R_EDI] = rep_reg(env, desc, R_EDI);
     if (source) {
         env->regs[R_ESI] += count << ot;
+        env->regs[R_ESI] = rep_reg(env, desc, R_ESI);
     }
 }
 
 /*
- * REP MOVS with a 64-bit address size, forwards. src_seg is the source's
- * segment when it has a base (FS or GS), or -1; in 64-bit mode no other
- * segment does, ES:RDI included.
+ * REP MOVS with a 32-bit or 64-bit address size, forwards; desc is made of
+ * REP_BULK_* fields.
  *
  * Returns REP_BULK_DONE once RCX is zero, REP_BULK_YIELD to have the
  * instruction re-executed from the main loop with what is left, and
  * REP_BULK_SLOW, without having done anything, for a backwards copy, which the
  * translator's loop does instead.
  */
-uint32_t HELPER(rep_movs)(CPUX86State *env, uint32_t ot, uint32_t mmu_idx,
-                         int32_t src_seg)
+uint32_t HELPER(rep_movs)(CPUX86State *env, uint32_t desc)
 {
     const uintptr_t ra = GETPC();
-    const vaddr base = src_seg >= 0 ? env->segs[src_seg].base : 0;
+    const MemOp ot = extract32(desc, REP_BULK_OT, 2);
+    const int mmu_idx = extract32(desc, REP_BULK_MMU_IDX, 8);
+    const int src_seg = extract32(desc, REP_BULK_SEG, 3);
     uint64_t budget = REP_BULK_BUDGET;
 
     if (env->df != 1) {
@@ -144,14 +187,13 @@ uint32_t HELPER(rep_movs)(CPUX86State *env, uint32_t ot, uint32_t mmu_idx,
     /* Order what follows after the guest's accesses before it. */
     smp_mb();
 
-    while (env->regs[R_ECX] != 0) {
-        const vaddr src = base + env->regs[R_ESI];
-        const vaddr dst = env->regs[R_EDI];
-        uint64_t count = MIN(page_room(src), page_room(dst)) >> ot;
+    while (rep_reg(env, desc, R_ECX) != 0) {
+        const vaddr src = rep_address(env, desc, src_seg, R_ESI);
+        const vaddr dst = rep_address(env, desc, R_ES, R_EDI);
+        uint64_t count = MIN(rep_room(env, desc, R_ESI, src, ot),
+                             rep_room(env, desc, R_EDI, dst, ot));
         uint8_t *rmem = NULL;
         uint8_t *wmem = NULL;
-
-        count = MIN(count, env->regs[R_ECX]);
 
         /* An element straddling a page on either side goes the slow way. */
         if (count != 0) {
@@ -165,7 +207,7 @@ uint32_t HELPER(rep_movs)(CPUX86State *env, uint32_t ot, uint32_t mmu_idx,
         if (unlikely(!rmem || !wmem)) {
             store_element(env, dst, load_element(env, src, ot, mmu_idx, ra),
                           ot, mmu_idx, ra);
-            advance(env, 1, ot, true);
+            advance(env, desc, 1, ot, true);
             budget -= MIN(budget, 1 << ot);
         } else {
             /*
@@ -180,7 +222,7 @@ uint32_t HELPER(rep_movs)(CPUX86State *env, uint32_t ot, uint32_t mmu_idx,
             }
 
             memmove(wmem, rmem, count << ot);
-            advance(env, count, ot, true);
+            advance(env, desc, count, ot, true);
             budget -= MIN(budget, count << ot);
         }
 
@@ -196,9 +238,11 @@ uint32_t HELPER(rep_movs)(CPUX86State *env, uint32_t ot, uint32_t mmu_idx,
 }
 
 /* REP STOS, as helper_rep_movs. */
-uint32_t HELPER(rep_stos)(CPUX86State *env, uint32_t ot, uint32_t mmu_idx)
+uint32_t HELPER(rep_stos)(CPUX86State *env, uint32_t desc)
 {
     const uintptr_t ra = GETPC();
+    const MemOp ot = extract32(desc, REP_BULK_OT, 2);
+    const int mmu_idx = extract32(desc, REP_BULK_MMU_IDX, 8);
     const uint64_t value = env->regs[R_EAX] & MAKE_64BIT_MASK(0, 8 << ot);
     uint64_t budget = REP_BULK_BUDGET;
 
@@ -208,9 +252,9 @@ uint32_t HELPER(rep_stos)(CPUX86State *env, uint32_t ot, uint32_t mmu_idx)
     /* Order the stores after the guest's accesses before them. */
     smp_mb_release();
 
-    while (env->regs[R_ECX] != 0) {
-        const vaddr dst = env->regs[R_EDI];
-        uint64_t count = MIN(page_room(dst) >> ot, env->regs[R_ECX]);
+    while (rep_reg(env, desc, R_ECX) != 0) {
+        const vaddr dst = rep_address(env, desc, R_ES, R_EDI);
+        uint64_t count = rep_room(env, desc, R_EDI, dst, ot);
         uint8_t *wmem = NULL;
 
         if (count != 0) {
@@ -219,11 +263,11 @@ uint32_t HELPER(rep_stos)(CPUX86State *env, uint32_t ot, uint32_t mmu_idx)
 
         if (unlikely(!wmem)) {
             store_element(env, dst, value, ot, mmu_idx, ra);
-            advance(env, 1, ot, false);
+            advance(env, desc, 1, ot, false);
             budget -= MIN(budget, 1 << ot);
         } else {
             fill_host(wmem, value, ot, count);
-            advance(env, count, ot, false);
+            advance(env, desc, count, ot, false);
             budget -= MIN(budget, count << ot);
         }
 

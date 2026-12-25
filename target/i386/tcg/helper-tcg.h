@@ -40,6 +40,18 @@ enum {
     REP_BULK_SLOW,
 };
 
+/*
+ * The fields of what they are called with: where the element's MemOp, the
+ * mmu index and REP MOVS's source segment start, and the bit that says that
+ * the address size is 32 bits and not 64.
+ */
+enum {
+    REP_BULK_OT = 0,
+    REP_BULK_MMU_IDX = 2,
+    REP_BULK_SEG = 10,
+    REP_BULK_A32 = 1 << 13,
+};
+
 #if defined(TARGET_X86_64)
 # define TCG_PHYS_ADDR_BITS 40
 #else
