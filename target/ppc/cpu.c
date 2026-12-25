@@ -240,6 +240,26 @@ static inline void fpscr_set_rounding_mode(CPUPPCState *env)
     set_float_rounding_mode(rnd_type, &env->fp_status);
 }
 
+/*
+ * PPC_FP_HOST_NO_TRAP is whether no exception is enabled, which is what a
+ * comparison needs to run on the host's FPU. PPC_FP_HOST_ARITH is whether
+ * arithmetic can, which rounds to nearest there and does not report exceptions
+ * cheaply:
+ *
+ *  - no exception is enabled, and the rounding mode is the usual one;
+ *  - XX and FX are set already, and so an inexact result changes nothing but
+ *    FI, which the next instruction overwrites. A program gets there with its
+ *    first inexact result and normally stays there, as both are sticky.
+ */
+void ppc_update_fp_host(CPUPPCState *env)
+{
+    const target_ulong mask = FP_ENABLES | FP_NI | FP_RN | FP_XX | FP_FX;
+
+    env->fp_host = (env->fpscr & FP_ENABLES ? 0 : PPC_FP_HOST_NO_TRAP) |
+                   ((env->fpscr & mask) == (FP_XX | FP_FX) ? PPC_FP_HOST_ARITH
+                                                           : 0);
+}
+
 void ppc_store_fpscr(CPUPPCState *env, target_ulong val)
 {
     val &= FPSCR_MTFS_MASK;
@@ -250,6 +270,8 @@ void ppc_store_fpscr(CPUPPCState *env, target_ulong val)
         val |= FP_FEX;
     }
     env->fpscr = val;
+    env->fp_deferred.word = 0;
+    ppc_update_fp_host(env);
     set_float_rebias_overflow(FP_OE & env->fpscr, &env->fp_status);
     set_float_rebias_underflow(FP_UE & env->fpscr, &env->fp_status);
     if (tcg_enabled()) {
