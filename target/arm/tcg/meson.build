@@ -98,3 +98,20 @@ arm_common_system_ss.add(when: 'CONFIG_ARM_GICV5', if_true: files(
 arm_user_ss.add(files(
   'tlb_helper.c',
 ))
+
+if get_option('tcg_threaded_interpreter')
+  # Builds with RCG (see include/tcg/rcg.h) generate its gadgets and
+  # rcg-table.c.inc, the table rcg.c.inc picks them from. The file list must
+  # match that in rcg-gen.py.
+  rcg_outputs = ['rcg-table.c.inc']
+  foreach f : ['int', 'cond', 'load', 'store', 'atomic']
+    rcg_outputs += 'rcg_gadgets_@0@.c'.format(f)
+  endforeach
+  arm_ss.add(when: 'TARGET_AARCH64', if_true:
+    custom_target('rcg-gadgets-aarch64',
+                  output: rcg_outputs,
+                  input: files('rcg-gen.py'),
+                  depend_files: rcg_modules,
+                  command: [python, '@INPUT@', '--check', '--gadgets',
+                            '@OUTDIR@']))
+endif

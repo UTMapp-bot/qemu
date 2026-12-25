@@ -568,6 +568,8 @@ static void gen_goto_tb(DisasContext *s, unsigned tb_slot_idx, int64_t diff)
     }
 }
 
+#include "rcg.c.inc"
+
 /*
  * Register access functions
  *
@@ -1724,11 +1726,13 @@ static bool trans_BL(DisasContext *s, arg_i *a)
 {
     TCGv_i64 link = tcg_temp_new_i64();
 
-    gen_pc_plus_diff(s, link, 4);
-    if (s->gcs_en) {
-        gen_add_gcs_record(s, link);
+    if (s->gcs_en || !rcg_do_adr(s, 30, 4)) {
+        gen_pc_plus_diff(s, link, 4);
+        if (s->gcs_en) {
+            gen_add_gcs_record(s, link);
+        }
+        tcg_gen_mov_i64(cpu_reg(s, 30), link);
     }
-    tcg_gen_mov_i64(cpu_reg(s, 30), link);
 
     reset_btype(s);
     gen_goto_tb(s, 0, a->imm);
@@ -1745,8 +1749,10 @@ static bool trans_CBZ(DisasContext *s, arg_cbz *a)
     reset_btype(s);
 
     match = gen_disas_label(s);
-    tcg_gen_brcondi_i64(a->nz ? TCG_COND_NE : TCG_COND_EQ,
-                        tcg_cmp, 0, match.label);
+    if (!rcg_branch(s, rcg_cbz[a->sf][a->nz], a->rt, 0, match.label)) {
+        tcg_gen_brcondi_i64(a->nz ? TCG_COND_NE : TCG_COND_EQ,
+                            tcg_cmp, 0, match.label);
+    }
     gen_goto_tb(s, 0, 4);
     set_disas_label(s, match);
     gen_goto_tb(s, 1, a->imm);
@@ -1764,8 +1770,11 @@ static bool trans_TBZ(DisasContext *s, arg_tbz *a)
     reset_btype(s);
 
     match = gen_disas_label(s);
-    tcg_gen_brcondi_i64(a->nz ? TCG_COND_NE : TCG_COND_EQ,
-                        tcg_cmp, 0, match.label);
+    if (!rcg_branch(s, rcg_tbz[a->nz], a->rt, 1ULL << a->bitpos,
+                    match.label)) {
+        tcg_gen_brcondi_i64(a->nz ? TCG_COND_NE : TCG_COND_EQ,
+                            tcg_cmp, 0, match.label);
+    }
     gen_goto_tb(s, 0, 4);
     set_disas_label(s, match);
     gen_goto_tb(s, 1, a->imm);
@@ -1782,7 +1791,9 @@ static bool trans_B_cond(DisasContext *s, arg_B_cond *a)
     if (a->cond < 0x0e) {
         /* genuinely conditional branches */
         DisasLabel match = gen_disas_label(s);
-        arm_gen_test_cc(a->cond, match.label);
+        if (!rcg_b_cond(s, a->cond, match.label)) {
+            arm_gen_test_cc(a->cond, match.label);
+        }
         gen_goto_tb(s, 0, 4);
         set_disas_label(s, match);
         gen_goto_tb(s, 1, a->imm);
@@ -1905,7 +1916,9 @@ static void set_btype_for_blr(DisasContext *s)
 static bool trans_BR(DisasContext *s, arg_r *a)
 {
     set_btype_for_br(s, a->rn);
-    gen_a64_set_pc(s, cpu_reg(s, a->rn));
+    if (!rcg_indirect(s, a->rn, false)) {
+        gen_a64_set_pc(s, cpu_reg(s, a->rn));
+    }
     s->base.is_jmp = DISAS_JUMP;
     return true;
 }
@@ -1914,12 +1927,14 @@ static bool trans_BLR(DisasContext *s, arg_r *a)
 {
     TCGv_i64 link = tcg_temp_new_i64();
 
-    gen_pc_plus_diff(s, link, 4);
-    if (s->gcs_en) {
-        gen_add_gcs_record(s, link);
+    if (s->gcs_en || !rcg_indirect(s, a->rn, true)) {
+        gen_pc_plus_diff(s, link, 4);
+        if (s->gcs_en) {
+            gen_add_gcs_record(s, link);
+        }
+        gen_a64_set_pc(s, cpu_reg(s, a->rn));
+        tcg_gen_mov_i64(cpu_reg(s, 30), link);
     }
-    gen_a64_set_pc(s, cpu_reg(s, a->rn));
-    tcg_gen_mov_i64(cpu_reg(s, 30), link);
 
     set_btype_for_blr(s);
     s->base.is_jmp = DISAS_JUMP;
@@ -1932,7 +1947,7 @@ static bool trans_RET(DisasContext *s, arg_r *a)
 
     if (s->gcs_en) {
         gen_load_check_gcs_record(s, target, GCS_IT_RET_nPauth, a->rn);
-    } else {
+    } else if (!rcg_indirect(s, a->rn, false)) {
         gen_a64_set_pc(s, target);
     }
     s->base.is_jmp = DISAS_JUMP;
@@ -3382,6 +3397,9 @@ static void gen_load_exclusive(DisasContext *s, int rt, int rt2, int rn,
     MemOp memop = check_atomic_align(s, rn, size + is_pair);
 
     s->is_ldex = true;
+    if (!is_pair && rcg_load_exclusive(s, rt, rn, memop)) {
+        return;
+    }
     dirty_addr = cpu_reg_sp(s, rn);
     clean_addr = gen_mte_check1(s, dirty_addr, false, rn != 31, memop);
 
@@ -3434,10 +3452,22 @@ static void gen_store_exclusive(DisasContext *s, int rd, int rt, int rt2,
      * }
      * env->exclusive_addr = -1;
      */
-    TCGLabel *fail_label = gen_new_label();
-    TCGLabel *done_label = gen_new_label();
+    TCGLabel *fail_label, *done_label;
     TCGv_i64 tmp, clean_addr;
     MemOp memop;
+
+    memop = size + is_pair;
+    if (memop == MO_128 || !dc_isar_feature(aa64_lse2, s)) {
+        memop |= MO_ALIGN;
+    }
+    memop = finalize_memop(s, memop);
+
+    if (!is_pair && rcg_store_exclusive(s, rd, rt, rn, memop)) {
+        return;
+    }
+
+    fail_label = gen_new_label();
+    done_label = gen_new_label();
 
     /*
      * FIXME: We are out of spec here.  We have recorded only the address
@@ -3470,11 +3500,6 @@ static void gen_store_exclusive(DisasContext *s, int rd, int rt, int rt2,
      * a virtual address with a valid tag and performing the store with the
      * same virtual address and a different invalid tag.
      */
-    memop = size + is_pair;
-    if (memop == MO_128 || !dc_isar_feature(aa64_lse2, s)) {
-        memop |= MO_ALIGN;
-    }
-    memop = finalize_memop(s, memop);
     gen_mte_check1(s, cpu_reg_sp(s, rn), true, rn != 31, memop);
 
     tmp = tcg_temp_new_i64();
@@ -3547,8 +3572,7 @@ static void gen_store_exclusive(DisasContext *s, int rd, int rt, int rt2,
 static void gen_compare_and_swap(DisasContext *s, int rs, int rt,
                                  int rn, int size)
 {
-    TCGv_i64 tcg_rs = cpu_reg(s, rs);
-    TCGv_i64 tcg_rt = cpu_reg(s, rt);
+    TCGv_i64 tcg_rs, tcg_rt;
     int memidx = get_mem_index(s);
     TCGv_i64 clean_addr;
     MemOp memop;
@@ -3557,6 +3581,11 @@ static void gen_compare_and_swap(DisasContext *s, int rs, int rt,
         gen_check_sp_alignment(s);
     }
     memop = check_atomic_align(s, rn, size);
+    if (rcg_compare_and_swap(s, rs, rt, rn, memop)) {
+        return;
+    }
+    tcg_rs = cpu_reg(s, rs);
+    tcg_rt = cpu_reg(s, rt);
     clean_addr = gen_mte_check1(s, cpu_reg_sp(s, rn), true, rn != 31, memop);
     tcg_gen_atomic_cmpxchg_i64(tcg_rs, clean_addr, tcg_rs, tcg_rt,
                                memidx, memop);
@@ -3687,10 +3716,14 @@ static bool trans_STLR(DisasContext *s, arg_stlr *a)
     }
     tcg_gen_mb(TCG_MO_ALL | TCG_BAR_STRL);
     memop = check_ordered_align(s, a->rn, 0, true, a->sz);
-    clean_addr = gen_mte_check1(s, cpu_reg_sp(s, a->rn),
-                                true, a->rn != 31, memop);
-    do_gpr_st(s, cpu_reg(s, a->rt), clean_addr, memop, true, a->rt,
-              iss_sf, a->lasr);
+    if (rcg_ldst_ordered(s, a->rt, a->rn, 0, memop, false, true)) {
+        set_ldst_syndrome(s, memop, true, a->rt, iss_sf, a->lasr);
+    } else {
+        clean_addr = gen_mte_check1(s, cpu_reg_sp(s, a->rn),
+                                    true, a->rn != 31, memop);
+        do_gpr_st(s, cpu_reg(s, a->rt), clean_addr, memop, true, a->rt,
+                  iss_sf, a->lasr);
+    }
     /*
      * STLR is an RCsc store-release: the Armv8 architecture orders it
      * before any subsequent RCsc load-acquire, which is what forbids the
@@ -3716,10 +3749,14 @@ static bool trans_LDAR(DisasContext *s, arg_stlr *a)
         gen_check_sp_alignment(s);
     }
     memop = check_ordered_align(s, a->rn, 0, false, a->sz);
-    clean_addr = gen_mte_check1(s, cpu_reg_sp(s, a->rn),
-                                false, a->rn != 31, memop);
-    do_gpr_ld(s, cpu_reg(s, a->rt), clean_addr, memop, false, true,
-              a->rt, iss_sf, a->lasr);
+    if (rcg_ldst_ordered(s, a->rt, a->rn, 0, memop, false, false)) {
+        set_ldst_syndrome(s, memop, true, a->rt, iss_sf, a->lasr);
+    } else {
+        clean_addr = gen_mte_check1(s, cpu_reg_sp(s, a->rn),
+                                    false, a->rn != 31, memop);
+        do_gpr_ld(s, cpu_reg(s, a->rt), clean_addr, memop, false, true,
+                  a->rt, iss_sf, a->lasr);
+    }
     tcg_gen_mb(TCG_MO_ALL | TCG_BAR_LDAQ);
     return true;
 }
@@ -3773,12 +3810,15 @@ static bool trans_CAS(DisasContext *s, arg_CAS *a)
 static bool trans_LD_lit(DisasContext *s, arg_ldlit *a)
 {
     bool iss_sf = ldst_iss_sf(a->sz, a->sign, false);
-    TCGv_i64 tcg_rt = cpu_reg(s, a->rt);
     TCGv_i64 clean_addr = tcg_temp_new_i64();
     MemOp memop = finalize_memop(s, a->sz + a->sign * MO_SIGN);
 
+    if (rcg_ld_lit(s, a->rt, a->imm, memop)) {
+        set_ldst_syndrome(s, memop, true, a->rt, iss_sf, false);
+        return true;
+    }
     gen_pc_plus_diff(s, clean_addr, a->imm);
-    do_gpr_ld(s, tcg_rt, clean_addr, memop,
+    do_gpr_ld(s, cpu_reg(s, a->rt), clean_addr, memop,
               false, true, a->rt, iss_sf, false);
     return true;
 }
@@ -3850,6 +3890,9 @@ static bool trans_STP(DisasContext *s, arg_ldstpair *a)
     TCGv_i64 clean_addr, dirty_addr, tcg_rt, tcg_rt2;
     MemOp mop = finalize_memop(s, a->sz);
 
+    if (rcg_ldst_pair(s, a, ldstpair_memop(s, a->sz), true)) {
+        return true;
+    }
     op_addr_ldstpair_pre(s, a, &clean_addr, &dirty_addr, offset, true, mop);
     tcg_rt = cpu_reg(s, a->rt);
     tcg_rt2 = cpu_reg(s, a->rt2);
@@ -3887,6 +3930,9 @@ static bool trans_LDP(DisasContext *s, arg_ldstpair *a)
     TCGv_i64 clean_addr, dirty_addr, tcg_rt, tcg_rt2;
     MemOp mop = finalize_memop(s, a->sz);
 
+    if (rcg_ldst_pair(s, a, ldstpair_memop(s, a->sz), false)) {
+        return true;
+    }
     op_addr_ldstpair_pre(s, a, &clean_addr, &dirty_addr, offset, false, mop);
     tcg_rt = cpu_reg(s, a->rt);
     tcg_rt2 = cpu_reg(s, a->rt2);
@@ -4061,10 +4107,14 @@ static bool trans_STR_i(DisasContext *s, arg_ldst_imm *a)
     int memidx = core_a64_user_mem_index(s, a->unpriv);
     MemOp mop = finalize_memop(s, a->sz + a->sign * MO_SIGN);
 
+    iss_sf = ldst_iss_sf(a->sz, a->sign, a->ext);
+    if (rcg_ldst_imm(s, a, mop, memidx, true)) {
+        set_ldst_syndrome(s, mop, iss_valid, a->rt, iss_sf, false);
+        return true;
+    }
     op_addr_ldst_imm_pre(s, a, &clean_addr, &dirty_addr, a->imm, true, mop);
 
     tcg_rt = cpu_reg(s, a->rt);
-    iss_sf = ldst_iss_sf(a->sz, a->sign, a->ext);
 
     do_gpr_st_memidx(s, tcg_rt, clean_addr, mop, memidx,
                      iss_valid, a->rt, iss_sf, false);
@@ -4079,10 +4129,14 @@ static bool trans_LDR_i(DisasContext *s, arg_ldst_imm *a)
     int memidx = core_a64_user_mem_index(s, a->unpriv);
     MemOp mop = finalize_memop(s, a->sz + a->sign * MO_SIGN);
 
+    iss_sf = ldst_iss_sf(a->sz, a->sign, a->ext);
+    if (rcg_ldst_imm(s, a, mop, memidx, false)) {
+        set_ldst_syndrome(s, mop, iss_valid, a->rt, iss_sf, false);
+        return true;
+    }
     op_addr_ldst_imm_pre(s, a, &clean_addr, &dirty_addr, a->imm, false, mop);
 
     tcg_rt = cpu_reg(s, a->rt);
-    iss_sf = ldst_iss_sf(a->sz, a->sign, a->ext);
 
     do_gpr_ld_memidx(s, tcg_rt, clean_addr, mop,
                      a->ext, memidx, iss_valid, a->rt, iss_sf, false);
@@ -4149,6 +4203,10 @@ static bool trans_LDR(DisasContext *s, arg_ldst *a)
     }
 
     memop = finalize_memop(s, a->sz + a->sign * MO_SIGN);
+    if (rcg_ldst_reg(s, a, memop, false)) {
+        set_ldst_syndrome(s, memop, true, a->rt, iss_sf, false);
+        return true;
+    }
     op_addr_ldst_pre(s, a, &clean_addr, &dirty_addr, false, memop);
     tcg_rt = cpu_reg(s, a->rt);
     do_gpr_ld(s, tcg_rt, clean_addr, memop,
@@ -4167,6 +4225,10 @@ static bool trans_STR(DisasContext *s, arg_ldst *a)
     }
 
     memop = finalize_memop(s, a->sz);
+    if (rcg_ldst_reg(s, a, memop, true)) {
+        set_ldst_syndrome(s, memop, true, a->rt, iss_sf, false);
+        return true;
+    }
     op_addr_ldst_pre(s, a, &clean_addr, &dirty_addr, true, memop);
     tcg_rt = cpu_reg(s, a->rt);
     do_gpr_st(s, tcg_rt, clean_addr, memop, true, a->rt, iss_sf, false);
@@ -4213,7 +4275,7 @@ static bool trans_STR_v(DisasContext *s, arg_ldst *a)
 
 
 static bool do_atomic_ld(DisasContext *s, arg_atomic *a, AtomicThreeOpFn *fn,
-                         int sign, bool invert)
+                         int sign, bool invert, int rcg_op)
 {
     MemOp mop = a->sz | sign;
     TCGv_i64 clean_addr, tcg_rs, tcg_rt;
@@ -4222,6 +4284,9 @@ static bool do_atomic_ld(DisasContext *s, arg_atomic *a, AtomicThreeOpFn *fn,
         gen_check_sp_alignment(s);
     }
     mop = check_atomic_align(s, a->rn, mop);
+    if (rcg_atomic_ld(s, rcg_op, a->rt, a->rs, a->rn, mop)) {
+        return true;
+    }
     clean_addr = gen_mte_check1(s, cpu_reg_sp(s, a->rn), false,
                                 a->rn != 31, mop);
     tcg_rs = read_cpu_reg(s, a->rs, true);
@@ -4255,15 +4320,24 @@ static bool do_atomic_ld(DisasContext *s, arg_atomic *a, AtomicThreeOpFn *fn,
     return true;
 }
 
-TRANS_FEAT(LDADD, aa64_lse, do_atomic_ld, a, tcg_gen_atomic_fetch_add_i64, 0, false)
-TRANS_FEAT(LDCLR, aa64_lse, do_atomic_ld, a, tcg_gen_atomic_fetch_and_i64, 0, true)
-TRANS_FEAT(LDEOR, aa64_lse, do_atomic_ld, a, tcg_gen_atomic_fetch_xor_i64, 0, false)
-TRANS_FEAT(LDSET, aa64_lse, do_atomic_ld, a, tcg_gen_atomic_fetch_or_i64, 0, false)
-TRANS_FEAT(LDSMAX, aa64_lse, do_atomic_ld, a, tcg_gen_atomic_fetch_smax_i64, MO_SIGN, false)
-TRANS_FEAT(LDSMIN, aa64_lse, do_atomic_ld, a, tcg_gen_atomic_fetch_smin_i64, MO_SIGN, false)
-TRANS_FEAT(LDUMAX, aa64_lse, do_atomic_ld, a, tcg_gen_atomic_fetch_umax_i64, 0, false)
-TRANS_FEAT(LDUMIN, aa64_lse, do_atomic_ld, a, tcg_gen_atomic_fetch_umin_i64, 0, false)
-TRANS_FEAT(SWP, aa64_lse, do_atomic_ld, a, tcg_gen_atomic_xchg_i64, 0, false)
+TRANS_FEAT(LDADD, aa64_lse, do_atomic_ld, a, tcg_gen_atomic_fetch_add_i64,
+           0, false, RCG_ATOMIC_LDADD)
+TRANS_FEAT(LDCLR, aa64_lse, do_atomic_ld, a, tcg_gen_atomic_fetch_and_i64,
+           0, true, RCG_ATOMIC_LDCLR)
+TRANS_FEAT(LDEOR, aa64_lse, do_atomic_ld, a, tcg_gen_atomic_fetch_xor_i64,
+           0, false, RCG_ATOMIC_LDEOR)
+TRANS_FEAT(LDSET, aa64_lse, do_atomic_ld, a, tcg_gen_atomic_fetch_or_i64,
+           0, false, RCG_ATOMIC_LDSET)
+TRANS_FEAT(LDSMAX, aa64_lse, do_atomic_ld, a, tcg_gen_atomic_fetch_smax_i64,
+           MO_SIGN, false, -1)
+TRANS_FEAT(LDSMIN, aa64_lse, do_atomic_ld, a, tcg_gen_atomic_fetch_smin_i64,
+           MO_SIGN, false, -1)
+TRANS_FEAT(LDUMAX, aa64_lse, do_atomic_ld, a, tcg_gen_atomic_fetch_umax_i64,
+           0, false, -1)
+TRANS_FEAT(LDUMIN, aa64_lse, do_atomic_ld, a, tcg_gen_atomic_fetch_umin_i64,
+           0, false, -1)
+TRANS_FEAT(SWP, aa64_lse, do_atomic_ld, a, tcg_gen_atomic_xchg_i64,
+           0, false, RCG_ATOMIC_SWP)
 
 typedef void Atomic128ThreeOpFn(TCGv_i128, TCGv_i64, TCGv_i128, TCGArg, MemOp);
 
@@ -4328,8 +4402,6 @@ static bool trans_LDAPR(DisasContext *s, arg_LDAPR *a)
         gen_check_sp_alignment(s);
     }
     mop = check_ordered_align(s, a->rn, 0, false, a->sz);
-    clean_addr = gen_mte_check1(s, cpu_reg_sp(s, a->rn), false,
-                                a->rn != 31, mop);
     /*
      * LDAPR* are a special case because they are a simple load, not a
      * fetch-and-do-something op.
@@ -4337,8 +4409,14 @@ static bool trans_LDAPR(DisasContext *s, arg_LDAPR *a)
      * full load-acquire (we only need "load-acquire processor consistent"),
      * but we choose to implement them as full LDAQ.
      */
-    do_gpr_ld(s, cpu_reg(s, a->rt), clean_addr, mop, false,
-              true, a->rt, iss_sf, true);
+    if (rcg_ldst_ordered(s, a->rt, a->rn, 0, mop, false, false)) {
+        set_ldst_syndrome(s, mop, true, a->rt, iss_sf, true);
+    } else {
+        clean_addr = gen_mte_check1(s, cpu_reg_sp(s, a->rn), false,
+                                    a->rn != 31, mop);
+        do_gpr_ld(s, cpu_reg(s, a->rt), clean_addr, mop, false,
+                  true, a->rt, iss_sf, true);
+    }
     tcg_gen_mb(TCG_MO_ALL | TCG_BAR_LDAQ);
     return true;
 }
@@ -4402,16 +4480,20 @@ static bool trans_LDAPR_i(DisasContext *s, arg_ldapr_stlr_i *a)
     }
 
     mop = check_ordered_align(s, a->rn, a->imm, false, mop);
-    dirty_addr = read_cpu_reg_sp(s, a->rn, 1);
-    tcg_gen_addi_i64(dirty_addr, dirty_addr, a->imm);
-    clean_addr = clean_data_tbi(s, dirty_addr);
 
     /*
      * Load-AcquirePC semantics; we implement as the slightly more
      * restrictive Load-Acquire.
      */
-    do_gpr_ld(s, cpu_reg(s, a->rt), clean_addr, mop, a->ext, true,
-              a->rt, iss_sf, true);
+    if (rcg_ldst_ordered(s, a->rt, a->rn, a->imm, mop, a->ext, false)) {
+        set_ldst_syndrome(s, mop, true, a->rt, iss_sf, true);
+    } else {
+        dirty_addr = read_cpu_reg_sp(s, a->rn, 1);
+        tcg_gen_addi_i64(dirty_addr, dirty_addr, a->imm);
+        clean_addr = clean_data_tbi(s, dirty_addr);
+        do_gpr_ld(s, cpu_reg(s, a->rt), clean_addr, mop, a->ext, true,
+                  a->rt, iss_sf, true);
+    }
     tcg_gen_mb(TCG_MO_ALL | TCG_BAR_LDAQ);
     return true;
 }
@@ -4433,13 +4515,18 @@ static bool trans_STLR_i(DisasContext *s, arg_ldapr_stlr_i *a)
     }
 
     mop = check_ordered_align(s, a->rn, a->imm, true, mop);
-    dirty_addr = read_cpu_reg_sp(s, a->rn, 1);
-    tcg_gen_addi_i64(dirty_addr, dirty_addr, a->imm);
-    clean_addr = clean_data_tbi(s, dirty_addr);
 
     /* Store-Release semantics */
     tcg_gen_mb(TCG_MO_ALL | TCG_BAR_STRL);
-    do_gpr_st(s, cpu_reg(s, a->rt), clean_addr, mop, true, a->rt, iss_sf, true);
+    if (rcg_ldst_ordered(s, a->rt, a->rn, a->imm, mop, false, true)) {
+        set_ldst_syndrome(s, mop, true, a->rt, iss_sf, true);
+    } else {
+        dirty_addr = read_cpu_reg_sp(s, a->rn, 1);
+        tcg_gen_addi_i64(dirty_addr, dirty_addr, a->imm);
+        clean_addr = clean_data_tbi(s, dirty_addr);
+        do_gpr_st(s, cpu_reg(s, a->rt), clean_addr, mop, true, a->rt, iss_sf,
+                  true);
+    }
     /*
      * Like STLR, STLPUR is an RCsc store-release and must be ordered
      * before any subsequent RCsc load-acquire, so it needs a barrier
@@ -5135,6 +5222,9 @@ static bool gen_rri(DisasContext *s, arg_rri_sf *a,
 
 static bool trans_ADR(DisasContext *s, arg_ri *a)
 {
+    if (rcg_do_adr(s, a->rd, a->imm)) {
+        return true;
+    }
     gen_pc_plus_diff(s, cpu_reg(s, a->rd), a->imm);
     return true;
 }
@@ -5145,6 +5235,9 @@ static bool trans_ADRP(DisasContext *s, arg_ri *a)
 
     /* The page offset is ok for CF_PCREL. */
     offset -= s->pc_curr & 0xfff;
+    if (rcg_do_adr(s, a->rd, offset)) {
+        return true;
+    }
     gen_pc_plus_diff(s, cpu_reg(s, a->rd), offset);
     return true;
 }
@@ -5152,10 +5245,18 @@ static bool trans_ADRP(DisasContext *s, arg_ri *a)
 /*
  * Add/subtract (immediate)
  */
-TRANS(ADD_i, gen_rri, a, 1, 1, tcg_gen_add_i64)
-TRANS(SUB_i, gen_rri, a, 1, 1, tcg_gen_sub_i64)
-TRANS(ADDS_i, gen_rri, a, 0, 1, a->sf ? gen_add64_CC : gen_add32_CC)
-TRANS(SUBS_i, gen_rri, a, 0, 1, a->sf ? gen_sub64_CC : gen_sub32_CC)
+static bool do_addsub_imm(DisasContext *s, arg_rri_sf *a, bool sub_op,
+                          bool setflags, ArithTwoOp *fn)
+{
+    return rcg_addsub_imm(s, a, sub_op, setflags) ||
+           gen_rri(s, a, !setflags, true, fn);
+}
+
+TRANS(ADD_i, do_addsub_imm, a, false, false, tcg_gen_add_i64)
+TRANS(SUB_i, do_addsub_imm, a, true, false, tcg_gen_sub_i64)
+TRANS(ADDS_i, do_addsub_imm, a, false, true,
+      a->sf ? gen_add64_CC : gen_add32_CC)
+TRANS(SUBS_i, do_addsub_imm, a, true, true, a->sf ? gen_sub64_CC : gen_sub32_CC)
 
 /*
  * Min/Max (immediate)
@@ -5319,6 +5420,7 @@ bool logic_imm_decode_wmask(uint64_t *result, unsigned int immn,
 }
 
 static bool gen_rri_log(DisasContext *s, arg_rri_log *a, bool set_cc,
+                        unsigned rcg_op,
                         void (*fn)(TCGv_i64, TCGv_i64, int64_t))
 {
     TCGv_i64 tcg_rd, tcg_rn;
@@ -5334,6 +5436,10 @@ static bool gen_rri_log(DisasContext *s, arg_rri_log *a, bool set_cc,
         imm &= 0xffffffffull;
     }
 
+    if (rcg_logic_imm(s, rcg_op, a->sf, a->rd, a->rn, imm)) {
+        return true;
+    }
+
     tcg_rd = set_cc ? cpu_reg(s, a->rd) : cpu_reg_sp(s, a->rd);
     tcg_rn = cpu_reg(s, a->rn);
 
@@ -5347,10 +5453,10 @@ static bool gen_rri_log(DisasContext *s, arg_rri_log *a, bool set_cc,
     return true;
 }
 
-TRANS(AND_i, gen_rri_log, a, false, tcg_gen_andi_i64)
-TRANS(ORR_i, gen_rri_log, a, false, tcg_gen_ori_i64)
-TRANS(EOR_i, gen_rri_log, a, false, tcg_gen_xori_i64)
-TRANS(ANDS_i, gen_rri_log, a, true, tcg_gen_andi_i64)
+TRANS(AND_i, gen_rri_log, a, false, RCG_ALU_AND, tcg_gen_andi_i64)
+TRANS(ORR_i, gen_rri_log, a, false, RCG_ALU_ORR, tcg_gen_ori_i64)
+TRANS(EOR_i, gen_rri_log, a, false, RCG_ALU_EOR, tcg_gen_xori_i64)
+TRANS(ANDS_i, gen_rri_log, a, true, RCG_ALU_ANDS, tcg_gen_andi_i64)
 
 /*
  * Move wide (immediate)
@@ -5358,8 +5464,11 @@ TRANS(ANDS_i, gen_rri_log, a, true, tcg_gen_andi_i64)
 
 static bool trans_MOVZ(DisasContext *s, arg_movw *a)
 {
-    int pos = a->hw << 4;
-    tcg_gen_movi_i64(cpu_reg(s, a->rd), (uint64_t)a->imm << pos);
+    uint64_t imm = (uint64_t)a->imm << (a->hw << 4);
+
+    if (!rcg_movi(s, a->rd, imm)) {
+        tcg_gen_movi_i64(cpu_reg(s, a->rd), imm);
+    }
     return true;
 }
 
@@ -5372,7 +5481,9 @@ static bool trans_MOVN(DisasContext *s, arg_movw *a)
     if (!a->sf) {
         imm = (uint32_t)imm;
     }
-    tcg_gen_movi_i64(cpu_reg(s, a->rd), imm);
+    if (!rcg_movi(s, a->rd, imm)) {
+        tcg_gen_movi_i64(cpu_reg(s, a->rd), imm);
+    }
     return true;
 }
 
@@ -5380,6 +5491,10 @@ static bool trans_MOVK(DisasContext *s, arg_movw *a)
 {
     int pos = a->hw << 4;
     TCGv_i64 tcg_rd, tcg_im;
+
+    if (rcg_do_movk(s, a)) {
+        return true;
+    }
 
     tcg_rd = cpu_reg(s, a->rd);
     tcg_im = tcg_constant_i64(a->imm);
@@ -5402,6 +5517,10 @@ static bool trans_SBFM(DisasContext *s, arg_SBFM *a)
     unsigned int ri = a->immr;
     unsigned int si = a->imms;
     unsigned int pos, len;
+
+    if (rcg_bitfield(s, RCG_SBFM, a->sf, a->rd, a->rn, ri, si)) {
+        return true;
+    }
 
     if (si >= ri) {
         /* Wd<s-r:0> = Wn<s:r> */
@@ -5443,6 +5562,10 @@ static bool trans_UBFM(DisasContext *s, arg_UBFM *a)
     unsigned int si = a->imms;
     unsigned int pos, len;
 
+    if (rcg_bitfield(s, RCG_UBFM, a->sf, a->rd, a->rn, ri, si)) {
+        return true;
+    }
+
     tcg_rd = cpu_reg(s, a->rd);
     tcg_tmp = read_cpu_reg(s, a->rn, 1);
 
@@ -5468,6 +5591,10 @@ static bool trans_BFM(DisasContext *s, arg_BFM *a)
     unsigned int si = a->imms;
     unsigned int pos, len;
 
+    if (rcg_bitfield(s, RCG_BFM, a->sf, a->rd, a->rn, ri, si)) {
+        return true;
+    }
+
     tcg_rd = cpu_reg(s, a->rd);
     tcg_tmp = read_cpu_reg(s, a->rn, 1);
 
@@ -5492,6 +5619,10 @@ static bool trans_BFM(DisasContext *s, arg_BFM *a)
 static bool trans_EXTR(DisasContext *s, arg_extract *a)
 {
     TCGv_i64 tcg_rd, tcg_rm, tcg_rn;
+
+    if (rcg_do_extr(s, a)) {
+        return true;
+    }
 
     tcg_rd = cpu_reg(s, a->rd);
 
@@ -8753,6 +8884,11 @@ TRANS(SQRSHRUN_si, do_scalar_shift_imm_narrow, a, sqrshrun_fns, MO_SIGN, false)
 static bool do_div(DisasContext *s, arg_rrr_sf *a, bool is_signed)
 {
     TCGv_i64 tcg_n, tcg_m, tcg_rd;
+
+    if (rcg_do_rrr(s, a, is_signed ? RCG_RRR_SDIV : RCG_RRR_UDIV)) {
+        return true;
+    }
+
     tcg_rd = cpu_reg(s, a->rd);
 
     if (!a->sf && is_signed) {
@@ -8843,10 +8979,16 @@ static void shift_reg_imm(TCGv_i64 dst, TCGv_i64 src, int sf,
 static bool do_shift_reg(DisasContext *s, arg_rrr_sf *a,
                          enum a64_shift_type shift_type)
 {
-    TCGv_i64 tcg_shift = tcg_temp_new_i64();
-    TCGv_i64 tcg_rd = cpu_reg(s, a->rd);
-    TCGv_i64 tcg_rn = read_cpu_reg(s, a->rn, a->sf);
+    TCGv_i64 tcg_shift, tcg_rd, tcg_rn;
 
+    /* The gadgets are in the order of the types. */
+    if (rcg_do_rrr(s, a, RCG_RRR_LSLV + shift_type)) {
+        return true;
+    }
+
+    tcg_shift = tcg_temp_new_i64();
+    tcg_rd = cpu_reg(s, a->rd);
+    tcg_rn = read_cpu_reg(s, a->rn, a->sf);
     tcg_gen_andi_i64(tcg_shift, cpu_reg(s, a->rm), a->sf ? 63 : 31);
     shift_reg(tcg_rd, tcg_rn, a->sf, shift_type, tcg_shift);
     return true;
@@ -9029,10 +9171,14 @@ static void gen_rev32(TCGv_i64 tcg_rd, TCGv_i64 tcg_rn)
     tcg_gen_rotri_i64(tcg_rd, tcg_rd, 32);
 }
 
-TRANS(RBIT, gen_rr, a->rd, a->rn, a->sf ? tcg_gen_revbit64_i64 : gen_rbit32)
-TRANS(REV16, gen_rr, a->rd, a->rn, a->sf ? gen_rev16_64 : gen_rev16_32)
-TRANS(REV32, gen_rr, a->rd, a->rn, a->sf ? gen_rev32 : gen_rev_32)
-TRANS(REV64, gen_rr, a->rd, a->rn, tcg_gen_bswap64_i64)
+TRANS(RBIT, rcg_do_rr(s, rcg_rr[RCG_RR_RBIT][a->sf], a->rd, a->rn) ||
+      gen_rr, a->rd, a->rn, a->sf ? tcg_gen_revbit64_i64 : gen_rbit32)
+TRANS(REV16, rcg_do_rr(s, rcg_rr[RCG_RR_REV16][a->sf], a->rd, a->rn) ||
+      gen_rr, a->rd, a->rn, a->sf ? gen_rev16_64 : gen_rev16_32)
+TRANS(REV32, rcg_do_rr(s, rcg_rev[a->sf], a->rd, a->rn) ||
+      gen_rr, a->rd, a->rn, a->sf ? gen_rev32 : gen_rev_32)
+TRANS(REV64, rcg_do_rr(s, rcg_rev[2], a->rd, a->rn) ||
+      gen_rr, a->rd, a->rn, tcg_gen_bswap64_i64)
 
 static void gen_clz32(TCGv_i64 tcg_rd, TCGv_i64 tcg_rn)
 {
@@ -9053,8 +9199,10 @@ static void gen_cls32(TCGv_i64 tcg_rd, TCGv_i64 tcg_rn)
     gen_wrap2_i32(tcg_rd, tcg_rn, tcg_gen_clrsb_i32);
 }
 
-TRANS(CLZ, gen_rr, a->rd, a->rn, a->sf ? gen_clz64 : gen_clz32)
-TRANS(CLS, gen_rr, a->rd, a->rn, a->sf ? tcg_gen_clrsb_i64 : gen_cls32)
+TRANS(CLZ, rcg_do_rr(s, rcg_rr[RCG_RR_CLZ][a->sf], a->rd, a->rn) ||
+      gen_rr, a->rd, a->rn, a->sf ? gen_clz64 : gen_clz32)
+TRANS(CLS, rcg_do_rr(s, rcg_rr[RCG_RR_CLS][a->sf], a->rd, a->rn) ||
+      gen_rr, a->rd, a->rn, a->sf ? tcg_gen_clrsb_i64 : gen_cls32)
 
 static void gen_ctz32(TCGv_i64 tcg_rd, TCGv_i64 tcg_rn)
 {
@@ -9129,12 +9277,16 @@ TRANS_FEAT(XPACI, aa64_pauth, do_xpac, a->rd, gen_helper_xpaci)
 TRANS_FEAT(XPACD, aa64_pauth, do_xpac, a->rd, gen_helper_xpacd)
 
 static bool do_logic_reg(DisasContext *s, arg_logic_shift *a,
-                         ArithTwoOp *fn, ArithTwoOp *inv_fn, bool setflags)
+                         ArithTwoOp *fn, ArithTwoOp *inv_fn,
+                         unsigned rcg_op, unsigned rcg_inv_op, bool setflags)
 {
     TCGv_i64 tcg_rd, tcg_rn, tcg_rm;
 
     if (!a->sf && (a->sa & (1 << 5))) {
         return false;
+    }
+    if (rcg_logic_reg(s, a, rcg_op, rcg_inv_op)) {
+        return true;
     }
 
     tcg_rd = cpu_reg(s, a->rd);
@@ -9162,8 +9314,14 @@ static bool trans_ORR_r(DisasContext *s, arg_logic_shift *a)
      * register-register MOV and MVN, so it is worth special casing.
      */
     if (a->sa == 0 && a->st == 0 && a->rn == 31) {
-        TCGv_i64 tcg_rd = cpu_reg(s, a->rd);
-        TCGv_i64 tcg_rm = cpu_reg(s, a->rm);
+        TCGv_i64 tcg_rd, tcg_rm;
+
+        if (rcg_logic_reg(s, a, RCG_ALU_ORR, RCG_ALU_ORN)) {
+            return true;
+        }
+
+        tcg_rd = cpu_reg(s, a->rd);
+        tcg_rm = cpu_reg(s, a->rm);
 
         if (a->n) {
             tcg_gen_not_i64(tcg_rd, tcg_rm);
@@ -9180,12 +9338,16 @@ static bool trans_ORR_r(DisasContext *s, arg_logic_shift *a)
         return true;
     }
 
-    return do_logic_reg(s, a, tcg_gen_or_i64, tcg_gen_orc_i64, false);
+    return do_logic_reg(s, a, tcg_gen_or_i64, tcg_gen_orc_i64,
+                        RCG_ALU_ORR, RCG_ALU_ORN, false);
 }
 
-TRANS(AND_r, do_logic_reg, a, tcg_gen_and_i64, tcg_gen_andc_i64, false)
-TRANS(ANDS_r, do_logic_reg, a, tcg_gen_and_i64, tcg_gen_andc_i64, true)
-TRANS(EOR_r, do_logic_reg, a, tcg_gen_xor_i64, tcg_gen_eqv_i64, false)
+TRANS(AND_r, do_logic_reg, a, tcg_gen_and_i64, tcg_gen_andc_i64,
+      RCG_ALU_AND, RCG_ALU_BIC, false)
+TRANS(ANDS_r, do_logic_reg, a, tcg_gen_and_i64, tcg_gen_andc_i64,
+      RCG_ALU_ANDS, RCG_ALU_BICS, true)
+TRANS(EOR_r, do_logic_reg, a, tcg_gen_xor_i64, tcg_gen_eqv_i64,
+      RCG_ALU_EOR, RCG_ALU_EON, false)
 
 static bool do_addsub_ext(DisasContext *s, arg_addsub_ext *a,
                           bool sub_op, bool setflags)
@@ -9194,6 +9356,9 @@ static bool do_addsub_ext(DisasContext *s, arg_addsub_ext *a,
 
     if (a->sa > 4) {
         return false;
+    }
+    if (rcg_addsub_ext(s, a, sub_op, setflags)) {
+        return true;
     }
 
     /* non-flag setting ops may use SP */
@@ -9243,6 +9408,9 @@ static bool do_addsub_reg(DisasContext *s, arg_addsub_shift *a,
     if (a->st == 3 || (!a->sf && (a->sa & 32))) {
         return false;
     }
+    if (rcg_addsub_reg(s, a, sub_op, setflags)) {
+        return true;
+    }
 
     tcg_rd = cpu_reg(s, a->rd);
     tcg_rn = read_cpu_reg(s, a->rn, a->sf);
@@ -9278,27 +9446,36 @@ TRANS(SUB_r, do_addsub_reg, a, true, false)
 TRANS(ADDS_r, do_addsub_reg, a, false, true)
 TRANS(SUBS_r, do_addsub_reg, a, true, true)
 
-static bool do_mulh(DisasContext *s, arg_rrr *a,
-                    void (*fn)(TCGv_i64, TCGv_i64, TCGv_i64, TCGv_i64))
+static bool do_mulh(DisasContext *s, arg_rrr *a, bool is_signed)
 {
-    TCGv_i64 discard = tcg_temp_new_i64();
-    TCGv_i64 tcg_rd = cpu_reg(s, a->rd);
-    TCGv_i64 tcg_rn = cpu_reg(s, a->rn);
-    TCGv_i64 tcg_rm = cpu_reg(s, a->rm);
+    TCGv_i64 discard, tcg_rd, tcg_rn, tcg_rm;
 
-    fn(discard, tcg_rd, tcg_rn, tcg_rm);
+    if (rcg_mulh(s, a, is_signed)) {
+        return true;
+    }
+
+    discard = tcg_temp_new_i64();
+    tcg_rd = cpu_reg(s, a->rd);
+    tcg_rn = cpu_reg(s, a->rn);
+    tcg_rm = cpu_reg(s, a->rm);
+    (is_signed ? tcg_gen_muls2_i64 : tcg_gen_mulu2_i64)(discard, tcg_rd,
+                                                        tcg_rn, tcg_rm);
     return true;
 }
 
-TRANS(SMULH, do_mulh, a, tcg_gen_muls2_i64)
-TRANS(UMULH, do_mulh, a, tcg_gen_mulu2_i64)
+TRANS(SMULH, do_mulh, a, true)
+TRANS(UMULH, do_mulh, a, false)
 
 static bool do_muladd(DisasContext *s, arg_rrrr *a,
                       bool sf, bool is_sub, MemOp mop)
 {
-    TCGv_i64 tcg_rd = cpu_reg(s, a->rd);
-    TCGv_i64 tcg_op1, tcg_op2;
+    TCGv_i64 tcg_rd, tcg_op1, tcg_op2;
 
+    if (rcg_muladd(s, a, sf, is_sub, mop)) {
+        return true;
+    }
+
+    tcg_rd = cpu_reg(s, a->rd);
     if (mop == MO_64) {
         tcg_op1 = cpu_reg(s, a->rn);
         tcg_op2 = cpu_reg(s, a->rm);
@@ -9344,6 +9521,10 @@ static bool do_adc_sbc(DisasContext *s, arg_rrr_sf *a,
                        bool is_sub, bool setflags)
 {
     TCGv_i64 tcg_y, tcg_rn, tcg_rd;
+
+    if (rcg_adc_sbc(s, a, is_sub, setflags)) {
+        return true;
+    }
 
     tcg_rd = cpu_reg(s, a->rd);
     tcg_rn = cpu_reg(s, a->rn);
@@ -9427,6 +9608,10 @@ static bool trans_CCMP(DisasContext *s, arg_CCMP *a)
     unsigned nzcv;
     bool has_andc;
 
+    if (rcg_do_ccmp(s, a)) {
+        return true;
+    }
+
     /* Set T0 = !COND.  */
     arm_test_cc(&c, a->cond);
     tcg_gen_setcondi_i32(tcg_invert_cond(c.cond), tcg_t0, c.value, 0);
@@ -9498,10 +9683,15 @@ static bool trans_CCMP(DisasContext *s, arg_CCMP *a)
 
 static bool trans_CSEL(DisasContext *s, arg_CSEL *a)
 {
-    TCGv_i64 tcg_rd = cpu_reg(s, a->rd);
-    TCGv_i64 zero = tcg_constant_i64(0);
+    TCGv_i64 tcg_rd, zero;
     DisasCompare64 c;
 
+    if (rcg_do_csel(s, a)) {
+        return true;
+    }
+
+    tcg_rd = cpu_reg(s, a->rd);
+    zero = tcg_constant_i64(0);
     a64_test_cc(&c, a->cond);
 
     if (a->rn == 31 && a->rm == 31 && (a->else_inc ^ a->else_inv)) {
