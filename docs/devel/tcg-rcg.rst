@@ -50,7 +50,10 @@ The parts
 
 x86 is the first target and the most complex one, as its instructions combine
 operations, operand forms, sizes and addresses. A RISC needs much less: see
-`Adding a target`_.
+`Adding a target`_. AArch64 is one whose instructions are those of the host. Its
+gadgets for Advanced SIMD and floating point, which are most of them, are found
+by the encoding of the guest's instruction, and are hooked in at one place, the
+check that every such instruction makes last before it emits code.
 
 A gadget
 ========
@@ -347,6 +350,11 @@ gadgets from:
 
 They run in the target's system mode test environment. Those of x86-64 are an
 example of how to set up registers, map pages and catch exceptions.
+
+Where instructions have few forms and a regular encoding, a test can go through
+all encodings instead, and needs no cases from the generator: those of AArch64
+do so. They also have ``rcg-programs``, which runs random programs, where
+gadgets and TCG's ops take each other's results.
 
 The hashes of ``rcg=off`` under TCTI should in turn be those of a build with the
 JIT. Compare these once by hand, as helpers can differ between the two builds.
