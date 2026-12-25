@@ -147,7 +147,7 @@ static void tcg_out_rich(TCGContext *s, const void *gadget,
                          const uint64_t *words, unsigned nb_words);
 static void tcg_out_rich_br(TCGContext *s, const void *gadget,
                             const uint64_t *words, unsigned nb_words,
-                            const void *jumps, TCGLabel *l);
+                            const RCGBranch *br);
 #endif
 
 #if TCG_TARGET_MAYBE_vec
@@ -6096,6 +6096,19 @@ static void load_arg_ref(TCGContext *s, unsigned arg_slot, TCGReg ref_base,
 }
 
 #ifdef TCG_HAVE_RCG
+bool tcg_rich_access(MemOp memop, bool *align)
+{
+    MemOp size = memop & MO_SIZE;
+    TCGAtomAlign aa = atom_and_align_for_opc(tcg_ctx, memop,
+                                             have_lse2 ? MO_ATOM_WITHIN16
+                                                       : MO_ATOM_IFALIGN,
+                                             size == MO_128);
+
+    /* An alignment that is less than the size counts as the size. */
+    *align = aa.align != MO_8;
+    return aa.align <= size && (size < MO_128 || have_lse2);
+}
+
 /*
  * An RCG gadget is not a call, but clobbers the registers a helper call
  * does. Liveness has put its inputs in memory, and its outputs leave their
@@ -6123,9 +6136,14 @@ static void tcg_reg_alloc_rich(TCGContext *s, TCGOp *op)
         }
     }
     if (op->opc == INDEX_op_rich_br) {
+        RCGBranch br = {
+            .jumps = (const void *)op->args[3],
+            .label = arg_label(op->args[4]),
+            .start = op->args[5],
+        };
+
         tcg_out_rich_br(s, (const void *)op->args[0],
-                        (const uint64_t *)op->args[1], op->args[2],
-                        (const void *)op->args[3], arg_label(op->args[4]));
+                        (const uint64_t *)op->args[1], op->args[2], &br);
     } else {
         tcg_out_rich(s, (const void *)op->args[0],
                      (const uint64_t *)op->args[1], op->args[2]);

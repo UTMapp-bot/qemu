@@ -106,28 +106,59 @@ void tcg_gen_rich(const void *gadget, const uint64_t *words,
 bool tcg_gen_rich_mo(TCGBar type);
 
 /**
+ * tcg_rich_access() - whether an RCG gadget can access guest memory
+ * @memop: the access's MemOp
+ * @align: set to whether the gadget must send a misaligned address to its
+ *         slow path, whose helper raises a fault for it or takes care of its
+ *         atomicity
+ *
+ * An access needs LSE2 if it is of 16 bytes.
+ */
+bool tcg_rich_access(MemOp memop, bool *align);
+
+/*
+ * The gadget that the code each way of a branch must start with for a jumps
+ * gadget to be used: an add of a constant to a 64-bit or a 32-bit global, or
+ * none, then goto_tb.
+ */
+typedef enum RCGJumpsStart {
+    RCG_JUMPS_ADDI_GOTO_TB,
+    RCG_JUMPS_ADDI32_GOTO_TB,
+    RCG_JUMPS_GOTO_TB,
+} RCGJumpsStart;
+
+/*
+ * Where a gadget branches to if its condition holds; and the jumps gadget,
+ * which also jumps each way, or NULL, with what each way must start with.
+ */
+typedef struct RCGBranch {
+    TCGLabel *label;
+    const void *jumps;
+    RCGJumpsStart start;
+} RCGBranch;
+
+/**
  * tcg_gen_rich_br() - output an RCG gadget that may branch
  * @gadget: the gadget
  * @words: its operand words, which are copied
  * @nb_words: how many
- * @l: the label it branches to if its condition holds
- * @jumps: the jumps gadget, which also jumps each way, or NULL
+ * @br: where it branches to
  * @outs: the globals it writes, as for tcg_gen_rich()
  * @nb_outs: how many
  * @ins: the globals it reads, as for tcg_gen_rich()
  * @nb_ins: how many
  *
- * As tcg_gen_rich() with no flags, but the gadget may branch to @l, so it
- * ends a basic block as brcond does: every global is synced before it. It
+ * As tcg_gen_rich() with no flags, but the gadget may branch to @br->label,
+ * so it ends a basic block as brcond does: every global is synced before it. It
  * must not raise an exception, except as tcg_gen_rich_br_join() allows.
  *
- * TCTI may emit @jumps instead when the code at @l and the code after this
- * op both start with an addi_env_goto_tb gadget: an add of a constant to a
- * global, then a goto_tb. @jumps takes the same words, and does the branch
- * and that gadget's work for the way it goes in one dispatch.
+ * TCTI may emit @br->jumps instead when the code at the label and the code
+ * after this op both start as @br->start says. That gadget takes the same
+ * words, and does the branch and that start's work for the way it goes in one
+ * dispatch.
  */
 void tcg_gen_rich_br(const void *gadget, const uint64_t *words,
-                     unsigned nb_words, TCGLabel *l, const void *jumps,
+                     unsigned nb_words, const RCGBranch *br,
                      TCGTemp **outs, unsigned nb_outs,
                      TCGTemp **ins, unsigned nb_ins);
 
@@ -143,10 +174,10 @@ const void *tcg_rich_gadget(TCGOp *op);
  * tcg_gen_rich_br_join() - output an RCG gadget that may branch, in place
  * of an earlier rich op
  * @prev: a rich op
- * @gadget, @words, @nb_words, @l, @jumps, @outs, @nb_outs, @ins, @nb_ins:
+ * @gadget, @words, @nb_words, @br, @outs, @nb_outs, @ins, @nb_ins:
  *       as for tcg_gen_rich_br()
  *
- * As tcg_gen_rich_br(), but @gadget and @jumps first do @prev's work, and
+ * As tcg_gen_rich_br(), but the gadgets first do @prev's work, and
  * @prev is removed. They take @prev's words, then @words. The op writes
  * @prev's outputs and @outs, and reads @prev's inputs and @ins. Nothing
  * emitted between @prev and this call may read or write those globals,
@@ -161,9 +192,23 @@ const void *tcg_rich_gadget(TCGOp *op);
  */
 void tcg_gen_rich_br_join(TCGOp *prev, const void *gadget,
                           const uint64_t *words, unsigned nb_words,
-                          TCGLabel *l, const void *jumps,
+                          const RCGBranch *br,
                           TCGTemp **outs, unsigned nb_outs,
                           TCGTemp **ins, unsigned nb_ins);
+
+/**
+ * tcg_gen_rich_join() - output an RCG gadget in place of an earlier rich op
+ * @prev: a rich op
+ * @gadget, @words, @nb_words, @outs, @nb_outs, @ins, @nb_ins: as for
+ *       tcg_gen_rich()
+ *
+ * As tcg_gen_rich_br_join(), for a gadget that does not branch. Only @prev
+ * may fault: what @gadget does after that must not.
+ */
+void tcg_gen_rich_join(TCGOp *prev, const void *gadget,
+                       const uint64_t *words, unsigned nb_words,
+                       TCGTemp **outs, unsigned nb_outs,
+                       TCGTemp **ins, unsigned nb_ins);
 #endif
 
 /**
