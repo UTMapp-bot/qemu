@@ -8,6 +8,7 @@ test_ppc_timeouts = {
 tests_ppc_system_quick = [
   'migration',
   '74xx',
+  'mac_cpu',
 ]
 
 tests_ppc_system_thorough = [
