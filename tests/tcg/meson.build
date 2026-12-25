@@ -43,6 +43,7 @@ tcg_tests = {}
 #           'gdb_feat': ['feature name, must be present in gdb_feat_version'],
 #           'env_var': ['VAR=value', ...],
 #           'protocol': 'meson test protocol, default is exitcode',
+#           'timeout': seconds, 120 by default,
 #           'wrapper': [program_to_launch_test, 'args'...],
 #           'plugin_test': {
 #             'plugin': 'plugin_name',
@@ -325,7 +326,7 @@ foreach target, plan: tcg_tests
       foreach key, _ : setup
         allowed = ['exe_name', 'env_var', 'expected_output', 'cc_feat', 'cflags',
                    'depends', 'gdb_feat', 'gdb_test', 'plugin_test', 'protocol',
-                   'qemu_args', 'test_name', 'wrapper']
+                   'qemu_args', 'test_name', 'timeout', 'wrapper']
         if key not in allowed
           error('unknown tcg setup entry \'' + key + '\' for test ' + src +
                 ' (possible: [' + ', '.join(allowed) + '])')
@@ -541,7 +542,7 @@ foreach target, plan: tcg_tests
       if has_cc
         test(test_name, env, args: cmd,
              depends: test_depends,
-             timeout: 120,
+             timeout: 'timeout' in setup ? setup['timeout'] : 120,
              protocol: test_protocol,
              suite: ['tcg', 'tcg-' + target])
       endif
