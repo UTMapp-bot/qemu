@@ -236,6 +236,14 @@ static void apic_reset_common(DeviceState *dev)
     APICCommonClass *info = APIC_COMMON_GET_CLASS(s);
     uint32_t bsp;
 
+    if (!(s->apicbase & MSR_IA32_APICBASE_ENABLE)) {
+        /*
+         * The guest turned the APIC off through the MSR, and CPUID has not
+         * announced it since.  A reset turns it on again.
+         */
+        cpu_set_apic_feature(&s->cpu->env);
+    }
+
     bsp = s->apicbase & MSR_IA32_APICBASE_BSP;
     s->apicbase = APIC_DEFAULT_ADDRESS | bsp | MSR_IA32_APICBASE_ENABLE;
     s->id = s->initial_apic_id;
