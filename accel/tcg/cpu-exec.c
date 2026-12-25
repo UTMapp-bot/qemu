@@ -47,6 +47,7 @@
 #include "tb-context.h"
 #include "tb-internal.h"
 #include "internal-common.h"
+#include "handoff-code.h"
 #if !defined(CONFIG_USER_ONLY)
 #include "accel/tcg/iommu.h"
 #endif
@@ -550,6 +551,50 @@ static void cpu_exec_longjmp_cleanup(CPUState *cpu)
     assert_no_pages_locked();
 }
 
+#ifndef CONFIG_USER_ONLY
+/* Code can change without TCG noticing: compare it. */
+static bool handoff_code_matches(CPUState *cpu, TranslationBlock *tb, vaddr pc)
+{
+    const TcgHandoffCode *code = tcg_handoff_code(tb);
+    size_t offset = 0;
+
+    if (!code->consistent) {
+        return false;
+    }
+    while (offset < code->length) {
+        vaddr at = pc + offset;
+        size_t span = MIN(code->length - offset, -(at | TARGET_PAGE_MASK));
+        void *host;
+
+        /* This can raise the page fault that fetching the code would. */
+        if (get_page_addr_code_hostp(cpu_env(cpu), at, &host) == -1 || !host) {
+            return false;
+        }
+        if (memcmp(host, code->data + offset, span)) {
+            return false;
+        }
+        offset += span;
+    }
+    return true;
+}
+
+static bool handoff_tb_stale(CPUState *cpu, TranslationBlock *tb, vaddr pc)
+{
+    if (likely(!(tb_cflags(tb) & CF_HANDOFF_GUARD)) ||
+        handoff_code_matches(cpu, tb, pc)) {
+        return false;
+    }
+    tb_phys_invalidate(tb, -1);
+    return true;
+}
+#else
+static inline bool handoff_tb_stale(CPUState *cpu, TranslationBlock *tb,
+                                    vaddr pc)
+{
+    return false;
+}
+#endif
+
 void cpu_exec_step_atomic(CPUState *cpu)
 {
     TranslationBlock *tb;
@@ -577,12 +622,23 @@ void cpu_exec_step_atomic(CPUState *cpu)
          * Any breakpoint for this insn will have been recognized earlier.
          */
 
-        tb = tb_lookup(cpu, s);
-        if (tb == NULL) {
-            mmap_lock();
-            tb = tb_gen_code(cpu, s);
-            mmap_unlock();
-        }
+        do {
+            bool reused = false;
+
+            tb = tb_lookup(cpu, s);
+            if (tb && handoff_tb_stale(cpu, tb, s.pc)) {
+                tb = NULL;
+            }
+            if (tb == NULL) {
+                mmap_lock();
+                tb = tb_gen_code(cpu, s, &reused);
+                mmap_unlock();
+            }
+            /* Another vCPU may have published the same TB in the meantime. */
+            if (reused && handoff_tb_stale(cpu, tb, s.pc)) {
+                tb = NULL;
+            }
+        } while (tb == NULL);
 
         cpu_exec_enter(cpu);
         /* execute the generated code */
@@ -972,14 +1028,23 @@ cpu_exec_loop(CPUState *cpu, SyncClocks *sc)
                 break;
             }
 
+ retry_lookup:
             tb = tb_lookup(cpu, s);
+            if (tb && handoff_tb_stale(cpu, tb, s.pc)) {
+                tb = NULL;
+            }
             if (tb == NULL) {
                 CPUJumpCache *jc;
                 uint32_t h;
+                bool reused;
 
                 mmap_lock();
-                tb = tb_gen_code(cpu, s);
+                tb = tb_gen_code(cpu, s, &reused);
                 mmap_unlock();
+                /* Another vCPU may have published it in the meantime. */
+                if (reused && handoff_tb_stale(cpu, tb, s.pc)) {
+                    goto retry_lookup;
+                }
 
                 /*
                  * We add the TB in the virtual pc hash table
