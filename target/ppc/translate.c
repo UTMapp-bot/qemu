@@ -31,6 +31,7 @@
 
 #include "exec/translator.h"
 #include "exec/translation-block.h"
+#include "tcg/lookup-key.h"
 #include "exec/log.h"
 #include "qemu/atomic128.h"
 #include "spr_common.h"
@@ -172,6 +173,14 @@ void ppc_translate_init(void)
     cpu_access_type = tcg_global_mem_new_i32(tcg_env,
                                              offsetof(CPUPPCState, access_type),
                                              "access_type");
+
+    /* ppc_get_tb_cpu_state(), for a back end's lookup */
+    tcg_lookup_key.flags_ofs = offsetof(CPUPPCState, hflags);
+    tcg_lookup_key.extra_ofs = offsetof(CPUPPCState, hflags);
+    tcg_lookup_key.zero_ofs = offsetof(CPUPPCState, hflags);
+    tcg_lookup_key.cs_base_ofs = offsetof(CPUPPCState, hflags);
+    tcg_lookup_key.pc_ofs = offsetof(CPUPPCState, nip);
+    tcg_lookup_key.pc32 = TARGET_LONG_BITS == 32;
 }
 
 /* internal defines */
