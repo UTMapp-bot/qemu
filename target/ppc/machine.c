@@ -297,6 +297,8 @@ static int cpu_post_load(void *opaque, int version_id)
         }
     }
 
+    /* Sets what is derived from FPSCR, such as the rounding mode. */
+    ppc_store_fpscr(env, env->fpscr);
     post_load_update_msr(env);
 
     if (tcg_enabled()) {
