@@ -167,7 +167,8 @@ static bool trans_ISYNC(DisasContext *ctx, arg_ISYNC *a)
         gen_check_tlb_flush(ctx, false);
     }
     tcg_gen_mb(TCG_MO_ALL | TCG_BAR_SC);
-    ctx->base.is_jmp = DISAS_EXIT_UPDATE;
+    ctx->base.is_jmp = ctx->pmu_insn_cnt ? DISAS_EXIT_UPDATE
+                                         : DISAS_CHAIN_UPDATE;
 
     return true;
 }
