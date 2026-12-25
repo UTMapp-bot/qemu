@@ -1430,6 +1430,50 @@ def store_vector_mem(bswap):
     return body
 
 
+# The cases of tests/tcg/ppc/system/rcg-insns.c: the text of an instruction,
+# what its operands are (enum rcg_kind there), and a number that goes with it.
+
+IMMEDIATES = {
+    **dict.fromkeys(("addi", "addic", "subfic", "mulli"),
+                    (0, 1, -1, 0x7fff, -0x8000, 0x1234)),
+    **dict.fromkeys(("ori", "xori"), (0, 1, 0x8000, 0xffff)),
+    "andi": (0, 1, 0x8000, 0xffff),
+    "srawi": (0, 1, 7, 31),
+    "sradi": (0, 1, 31, 32, 63),
+}
+ROTATIONS = [(sh, mb, me) for sh in (0, 1, 8, 31)
+             for mb, me in ((0, 31), (0, 30), (24, 31), (8, 15), (31, 0),
+                            (20, 3), (16, 16))]
+DOUBLE_ROTATIONS = [(sh, m) for sh in (0, 1, 32, 63) for m in (0, 1, 31, 32,
+                                                               63)]
+
+
+def asm_forms(name, words):
+    """ What the assembler calls the instruction of an op, and its operands
+    after the destination, for each case. """
+    if name == "rlwinm" or name == "rlwimi":
+        return [(name, f"%d,4,{sh},{mb},{me}") for sh, mb, me in ROTATIONS]
+    if name == "rlwnm":
+        return [(name, f"%d,4,5,{mb},{me}") for sh, mb, me in ROTATIONS
+                if sh == 1]
+    if name == "rldinm":
+        return [(op, f"%d,4,{sh},{m}") for op in ("rldicl", "rldicr", "rldic")
+                for sh, m in DOUBLE_ROTATIONS]
+    if name == "rldimi":
+        return [(name, f"%d,4,{sh},{m}") for sh, m in DOUBLE_ROTATIONS]
+    if name == "rldnm":
+        return [(op, f"%d,4,5,{m}") for op in ("rldcl", "rldcr")
+                for m in (0, 1, 31, 32, 63)]
+    if "imm" in words:
+        forms = [(name, f"%d,4,{imm}") for imm in IMMEDIATES[name]]
+        if name in ("ori", "xori", "andi"):
+            forms += [(name + "s", ops) for _, ops in forms]
+        return forms
+    if "s2" in words:
+        return [(name, "%d,4,5"), (name, "%d,5,4"), (name, "%d,4,4")]
+    return [(name, "%d,4")]
+
+
 class PPC(rcg.Target):
     """ The gadgets of 32-bit guests, and what 64-bit ones share. """
 
@@ -1688,6 +1732,219 @@ class PPC(rcg.Target):
             yield from self.modes(f"stvx_{order}", ["v3", *words],
                                   store_vector_mem(order == "be"),
                                   stores=True, access="access_int")
+
+    def int_cases(self):
+        tables = [INT_OPS, OVERFLOW_OPS, ARITH_OPS]
+        if self.bits == 64:
+            tables += [INT_OPS_64, OVERFLOW_OPS_64]
+        for table in tables:
+            for name, (words, _, forms) in table.items():
+                op, oe = (name[:-2], "o") if name[-2:] == "_o" else (name, "")
+                for insn, operands in asm_forms(op, words):
+                    for rc in {"": ("",), "r": ("", "."), "R": (".",)}[forms]:
+                        for d in (3, 4, 5) if "s2" in words else (3, 4):
+                            yield (f"{insn}{oe}{rc} " +
+                                   operands.replace("%d", str(d)), "REG",
+                                   int("s2" in words))
+        for imm in (0, 1, -1, 0x7fff, -0x8000):
+            yield f"li 3,{imm}", "REG", 0
+            yield f"lis 3,{imm}", "REG", 0
+
+    def control_cases(self):
+        for size in ("w", "d") if self.bits == 64 else ("w",):
+            for crf in (0, 2, 7):
+                yield f"cmp{size} {crf},4,5", "REG", 1
+                yield f"cmpl{size} {crf},4,5", "REG", 1
+            for imm in (0, 1, 0x7fff):
+                yield f"cmp{size}i 1,4,{imm}", "REG", 0
+                yield f"cmpl{size}i 1,4,{imm}", "REG", 0
+            yield f"cmp{size}i 6,4,-1", "REG", 0
+            yield f"cmpl{size}i 6,4,0xffff", "REG", 0
+        for op in CR_OPS:
+            for bits in ("0,1,2", "7,4,28", "31,31,0", "6,6,6", "9,30,9"):
+                yield f"{op} {bits}", "CRS", 1
+        for bit in (0, 6, 31):
+            yield f"isel 3,4,5,{bit}", "CRS", 1
+            yield f"isel 3,0,5,{bit}", "CRS", 1
+        for insn in ("mcrf 1,5", "mcrf 7,0", "mfcr 3", "mtcrf 0xff,4",
+                     "mtcrf 0x84,4", "mfxer 3", "mtxer 4", "mflr 3", "mtlr 4",
+                     "mfctr 3", "mtctr 4", "mfsprg 3,2", "mtsprg 2,4",
+                     "mfmsr 3",
+                     *(f"mfocrf 3,{1 << n}" for n in (0, 3, 7)),
+                     *(f"mtcrf {1 << n},4" for n in (0, 3, 7)),
+                     *(f"mtocrf {1 << n},4" for n in (0, 3, 7))):
+            yield insn, "CRS", 0
+
+    def branch_cases(self):
+        """ A branch that is taken skips the first instruction after it, and
+        CFAR tells it apart from others. """
+        end = "; li 6,1; " + ("mfspr 8,28" if self.bits == 64 else "nop")
+        for bo in (0, 2, 4, 8, 10, 12, 16, 18, 20):
+            for bi in (0, 6, 31) if not bo & 0x10 else (0,):
+                kind = "JUMP" if bo & 4 else "COUNT"
+                yield f"bc {bo},{bi},.+8{end}", kind, 0
+                yield f"bcl {bo},{bi},.+8{end}", kind, 0
+                yield f"bclr {bo},{bi}{end}", kind, 0
+                yield f"bclrl {bo},{bi}{end}", kind, 0
+                if bo & 4:
+                    yield f"bcctr {bo},{bi}{end}", "JUMP", 0
+                    yield f"bcctrl {bo},{bi}{end}", "JUMP", 0
+        # After what may join them: the same field or another, and an add
+        for size in ("w", "d") if self.bits == 64 else ("w",):
+            for op, b in ((f"cmp{size}", "5"), (f"cmpl{size}", "5"),
+                          (f"cmp{size}i", "-1"), (f"cmpl{size}i", "0x7fff")):
+                for bit in range(4):
+                    for bo in (4, 12):
+                        yield f"{op} 1,4,{b}; bc {bo},{4 + bit},.+8{end}", \
+                            "PAIR", 0
+                yield f"{op} 1,4,{b}; bc 12,{bit},.+8{end}", "PAIR", 0
+                yield f"{op} 1,4,{b}; bcl 12,4,.+8{end}", "PAIR", 0
+                yield f"{op} 1,4,{b}; bclr 12,4{end}", "PAIR", 0
+                yield f"{op} 1,4,{b}; bc 8,4,.+8{end}", "PAIR", 0
+        yield f"add 3,4,5; bc 12,0,.+8{end}", "PAIR", 0
+        yield f"cmpw 0,4,5; nop; bc 12,0,.+8{end}", "PAIR", 0
+        yield f"b .+8{end}", "JUMP", 0
+        yield f"bl .+8{end}", "JUMP", 0
+
+    def mem_cases(self):
+        loads = ["lbz", "lhz", "lha", "lwz"]
+        stores = ["stb", "sth", "stw"]
+        if self.bits == 64:
+            loads += ["lwa", "ld"]
+            stores += ["std"]
+        for op in loads + stores:
+            for disp in (8, 0, -0x8000, 0x7ffc):
+                yield f"{op} 3,{disp}(4)", "MEM_D", disp
+                if disp and op != "lwa":
+                    yield f"{op}u 3,{disp}(4)", "MEM_D", disp
+            yield f"{op} 4,8(4)", "MEM_D", 8
+            yield f"{op}x 3,4,5", "MEM_X", 0
+            yield f"{op}x 3,0,5", "MEM_0X", 0
+            yield f"{op}x 4,4,5", "MEM_X", 0
+            yield f"{op}x 5,4,5", "MEM_X", 0
+            yield f"{op}ux 3,4,5", "MEM_X", 0
+        yield "stwu 4,-16(4)", "MEM_D", -16
+        yield "stwux 4,4,5", "MEM_X", 0
+        # The forms that QEMU takes for illegal.
+        yield "lwzu 4,8(4)", "MEM_D", 8
+        for op in ["lhbrx", "lwbrx", "sthbrx", "stwbrx"] + (
+                ["ldbrx", "stdbrx"] if self.bits == 64 else []):
+            yield f"{op} 3,4,5", "MEM_X", 0
+            yield f"{op} 3,0,5", "MEM_0X", 0
+
+    def fp_cases(self):
+        ops = []
+        for op, (words, _) in FP_OPS.items():
+            for s in ("", "s"):
+                args = {2: "%d,4,5", 3: "%d,4,5,6"}[len(words) - 1]
+                ops += [(f"{op}{s}", args, 1), (f"{op}{s}.", args, 1)]
+        ops += [("fsel", "%d,4,5,6", 1), ("fsel.", "%d,4,5,6", 1)]
+        for op in ("frsp", "fres", "frsqrte", "fctiw", "fctiwz", *FP_MOVES,
+                   *(("fsqrt", "fsqrts", "fctid", "fctidz", "fcfid")
+                     if self.bits == 64 else ())):
+            ops += [(op, "%d,4", 0), (f"{op}.", "%d,4", 0)]
+        for op, args, two in ops:
+            for d in (3, 4, 5) if two and op[-1] != "." else (3, 4):
+                yield f"{op} {args.replace('%d', str(d))}", "FP", two
+            if op[-1] != ".":
+                # f0 is 1: this is exact, and hides all but the sticky bits.
+                yield f"{op} {args.replace('%d', '3')}; fadd 7,0,0", "FP", two
+        for op in ("fcmpu", "fcmpo"):
+            yield f"{op} 1,4,5", "FP", 1
+            yield f"{op} 7,5,4", "FP", 1
+        # What reads FPSCR, or only some of it, after a gadget left it alone;
+        # and what changes a part of what the one before did.
+        for after in ("mffs 7", "mcrfs 2,4", "mcrfs 3,3", "mtfsb1 31",
+                      "mtfsb0 6", "mtfsfi 7,1", "mtfsf 1,5", "fcmpu 1,4,5",
+                      "fctiwz 7,6", "fmr. 7,3", "fadd. 7,3,3", "fneg 7,3",
+                      "fmuls 7,3,5", "fcmpo 1,5,6; mffs 7",
+                      "fctiwz 7,5; fcmpu 1,4,5",
+                      *(("fcmpu 1,0,0; xsmaxdp 7,4,5",
+                         "mtfsfi 6,0; mtfsfi 0,0; fcmpu 1,0,0; xsmaxdp 7,4,5",
+                         "fctiwz 7,6; xsmaxdp 7,4,5",
+                         "fcmpu 1,0,0; xvcvsxdsp 7,4")
+                        if self.bits == 64 else ()),
+                      *(("xsadddp 7,4,5", "xscmpudp 1,4,5", "xsmaxdp 7,4,5",
+                         "xststdcdp 1,4,127", "xscmpexpdp 1,4,5", "dadd 7,4,5",
+                         "dcmpu 1,4,5", "xsrdpi 7,4")
+                        if self.bits == 64 else ())):
+            yield f"fadd 3,4,5; {after}", "FP", 1
+            yield f"fdivs 3,4,5; {after}", "FP", 1
+
+    def fp_mem_cases(self):
+        for op in ("lfs", "lfd", "stfs", "stfd"):
+            for disp in (8, 0, -0x8000):
+                yield f"{op} 3,{disp}(4)", "FMEM_D", disp
+                yield f"{op}u 3,{disp}(4)", "FMEM_D", disp
+            yield f"{op}x 3,4,5", "FMEM_X", 0
+            yield f"{op}x 3,0,5", "FMEM_0X", 0
+            yield f"{op}ux 3,4,5", "FMEM_X", 0
+        yield "stfiwx 3,4,5", "FMEM_X", 0
+        yield "stfiwx 3,0,5", "FMEM_0X", 0
+
+    def vec_cases(self):
+        """ With all combinations of the destination and a source. """
+        ops = {name: v[1] for name, v in {**VEC_OPS, **VEC_FP_OPS}.items()}
+        ops |= {name: VX for name in ("vsl", "vsr", "vslo", "vsro")}
+        fp = {*VEC_FP_OPS}
+        for name, words in ops.items():
+            args = {3: "4,5", 4: "4,5,6", 2: "5"}[len(words)]
+            if words is VA and name in fp:
+                args = "4,6,5"
+            for rc in ("", ".") if name.startswith("vcmp") else ("",):
+                for d in (3, 4, 5, 6) if words is VA else (3, 4, 5):
+                    yield (f"{name}{rc} {d},{args}",
+                           "VFP" if name in fp else "VEC", 1)
+        for sh in range(16):
+            yield f"vsldoi 3,4,5,{sh}", "VEC", 1
+        yield "vsldoi 4,4,4,8", "VEC", 1
+        yield "vsldoi 5,4,5,3", "VEC", 1
+        for name, n in (("b", 16), ("h", 8), ("w", 4)):
+            for i in (0, 1, n - 2, n - 1):
+                yield f"vsplt{name} 3,5,{i}", "VEC", 0
+            yield f"vsplt{name} 5,5,1", "VEC", 0
+            for i in (0, 1, 15, -1, -16):
+                yield f"vspltis{name} 3,{i}", "VEC", 0
+        for name in ("vcfsx", "vcfux"):
+            for i in (0, 1, 16, 31):
+                yield f"{name} 3,5,{i}", "VEC", 0
+                yield f"vct{name[3]}xs 3,5,{i}", "VFP", 0
+        yield "vandc 3,4,5; mfvscr 7", "VEC", 1
+        yield "vaddsws 3,4,5; mfvscr 7", "VEC", 1
+        yield "vexptefp 3,5", "VFP", 0
+        yield "vlogefp 3,5", "VFP", 0
+        yield "vcmpbfp. 3,4,5", "VFP", 1
+        yield "vpkpx 3,4,5", "VEC", 1
+        for op in ("lvsl", "lvsr"):
+            yield f"{op} 3,4,5", "REG", 1
+            yield f"{op} 3,0,5", "REG", 1
+        for op in ("lvx", "stvx", "lvxl", "stvxl", "lvebx", "stvewx"):
+            yield f"{op} 3,4,5", "VMEM_X", 0
+            yield f"{op} 3,0,5", "VMEM_0X", 0
+
+    def insn_cases(self):
+        yield from self.fp_cases()
+        yield from self.fp_mem_cases()
+        yield from self.int_cases()
+        yield from self.control_cases()
+        yield from self.branch_cases()
+        yield from self.mem_cases()
+
+    @property
+    def tests(self):
+        return {"insns": lambda out: self.write_cases(self.insn_cases(), out),
+                "vec": lambda out: self.write_cases(self.vec_cases(), out)}
+
+    @staticmethod
+    def write_cases(cases, out):
+        rcg.write_cases(
+            cases, out, "rcg_",
+            lambda c, name: [f"extern const uint32_t {name}[];",
+                             f'asm(".machine push; .machine any\\n"',
+                             f'    "{name}: {c[0]}; trap\\n"',
+                             f'    ".machine pop");'],
+            lambda c, name: f'"{c[0].partition("; li")[0]}", {name}, '
+                            f'RCG_{c[1]}, {c[2]}')
 
     def file(self, spec):
         name = spec.name
