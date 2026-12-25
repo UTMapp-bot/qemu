@@ -587,6 +587,10 @@ typedef enum {
     Isimd_copy_INS     = 0x4e001c00,
     Isimd_copy_UMOV    = 0x0e003c00,
 
+    /* AdvSIMD table lookup, one register table */
+    Iqrrr_e_TBL        = 0x0e000000,
+    Iqrrr_e_TBX        = 0x0e001000,
+
     /* AdvSIMD modified immediate */
     Isimd_imm_MOVI     = 0x0f000400,
     Isimd_imm_MVNI     = 0x2f000400,
@@ -3228,6 +3232,23 @@ static void tcg_out_fpmadd_vec(TCGContext *s, unsigned flags, bool is_scalar,
     }
 }
 
+static void tcg_out_tbl_vec(TCGContext *s, TCGReg d, TCGReg a, TCGReg b,
+                            TCGReg idx)
+{
+    TCGReg t = d == a || d == idx ? TCG_VEC_TMP0 : d;
+
+    /*
+     * A table of two registers needs consecutive ones.  Do it in two steps
+     * instead: with idx ^ 16, TBL takes the bytes from b and zeroes the others,
+     * and with idx, TBX adds those from a.
+     */
+    tcg_out_dupi_vec(s, TCG_TYPE_V128, MO_8, TCG_VEC_TMP0, 16);
+    tcg_out_insn(s, qrrr_e, EOR, 1, 0, TCG_VEC_TMP0, idx, TCG_VEC_TMP0);
+    tcg_out_insn(s, qrrr_e, TBL, 1, 0, t, b, TCG_VEC_TMP0);
+    tcg_out_insn(s, qrrr_e, TBX, 1, 0, t, a, idx);
+    tcg_out_mov(s, TCG_TYPE_V128, d, t);
+}
+
 static void tcg_out_vec_op(TCGContext *s, TCGOpcode opc,
                            unsigned vecl, unsigned vece,
                            const TCGArg args[TCG_MAX_OP_ARGS],
@@ -3552,6 +3573,9 @@ static void tcg_out_vec_op(TCGContext *s, TCGOpcode opc,
         }
         break;
 
+    case INDEX_op_tbl_vec:
+        tcg_out_tbl_vec(s, a0, a1, a2, args[3]);
+        break;
     case INDEX_op_fp1_vec:
         tcg_out_fp1_vec(s, args[2], is_scalar, is_q, vece == MO_64, a0, a1);
         break;
@@ -3607,6 +3631,8 @@ int tcg_can_emit_vec_op(TCGOpcode opc, TCGType type, unsigned vece)
     case INDEX_op_umax_vec:
     case INDEX_op_umin_vec:
         return vece < MO_64;
+    case INDEX_op_tbl_vec:
+        return type == TCG_TYPE_V128 && vece == MO_8;
     case INDEX_op_fp1_vec:
     case INDEX_op_fp2_vec:
     case INDEX_op_fpmadd_vec:
@@ -3734,6 +3760,7 @@ tcg_target_op_def(TCGOpcode op, TCGType type, unsigned flags)
     case INDEX_op_cmp_vec:
         return C_O1_I2(w, w, wZ);
     case INDEX_op_bitsel_vec:
+    case INDEX_op_tbl_vec:
     case INDEX_op_fpmadd_vec:
         return C_O1_I3(w, w, w, w);
     case INDEX_op_aa64_sli_vec:
