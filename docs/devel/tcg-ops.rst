@@ -226,6 +226,32 @@ Function call
        |  *<ret>* optional 32 bit or 64 bit return value
        |  *<params>* optional 32 bit or 64 bit parameters
 
+   * - rich gadget, words, nb_words, flags, *<outs>*, *<ins>*
+
+     - | Only under TCTI. Write the address of 'gadget', an RCG gadget for
+         a whole guest instruction, then the 'nb_words' operand words at
+         'words'.
+       |
+       | The gadget reads *<ins>* from memory, writes all of each of *<outs>*
+         there (a global it writes in part is in *<ins>* too), and clobbers
+         the registers a helper call does. It touches no other global.
+         With TCG_RICH_MAY_FAULT in 'flags', every global is synced first,
+         and the gadget may raise exceptions, which unwind as if from just
+         after its words, within the instruction's code. It writes nothing
+         before the last point at which it may fault except what TCG's
+         ops would also have written by then, such as the low half of a
+         32-byte store. See ``tcg_gen_rich()``.
+
+   * - rich_br gadget, words, nb_words, jumps, label, *<outs>*, *<ins>*
+
+     - | As rich, with 'jumps' in place of the flags, then 'label', where
+         the gadget branches if its condition holds. It ends a basic block,
+         as brcond does. It raises no exception unless it was joined to a
+         rich op with TCG_RICH_MAY_FAULT; see ``tcg_gen_rich_br_join()``.
+         'jumps', if not 0, is a gadget that takes the same words and also
+         does the addi_env_goto_tb that starts each way, which TCTI may use
+         in its place. See ``tcg_gen_rich_br()``.
+
 Jumps/Labels
 ------------
 

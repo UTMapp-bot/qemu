@@ -4,9 +4,9 @@
 
 A gadget that accesses guest memory looks the address up in the softmmu TLB
 itself (the fast path) and calls cputlb's helpers when that fails (the slow
-path). TCTI's qemu_ld and qemu_st gadgets, but for its 128-bit ones, are
-built from the templates here, so that the lookup, the helper calls and the
-ordering are the same in all of them. A load or store
+path). TCTI's qemu_ld and qemu_st gadgets, but for its 128-bit ones, and
+RCG's gadgets are built from the templates here, so that the lookup, the
+helper calls and the ordering are the same in all of them. A load or store
 and its ordered twin come from the same template, so their barriers cannot
 drift apart.
 

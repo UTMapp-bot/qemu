@@ -28,6 +28,7 @@
 #include "exec/replay-core.h"
 #include "exec/icount.h"
 #include "tcg/startup.h"
+#include "tcg/rcg.h"
 #include "qapi/error.h"
 #include "qapi/qapi-builtin-type-infos.h"
 #include "qemu/error-report.h"
@@ -55,6 +56,9 @@ struct TCGState {
     bool one_insn_per_tb;
     int splitwx_enabled;
     unsigned long tb_size;
+#ifdef TCG_HAVE_RCG
+    bool rcg;
+#endif
 #ifdef CONFIG_TCG_THREADED_INTERPRETER
     bool tcti_ordered;
 #endif
@@ -78,6 +82,9 @@ static void tcg_accel_instance_init(Object *obj)
 {
     TCGState *s = TCG_STATE(obj);
 
+#ifdef TCG_HAVE_RCG
+    s->rcg = true;
+#endif
 #ifdef CONFIG_TCG_THREADED_INTERPRETER
     s->tcti_ordered = true;
 #endif
@@ -173,6 +180,9 @@ static int tcg_init_machine(AccelState *as, MachineState *ms)
 
     page_init();
     tb_htable_init();
+#ifdef TCG_HAVE_RCG
+    tcg_rcg_enabled = s->rcg;
+#endif
 #ifdef CONFIG_TCG_THREADED_INTERPRETER
     tcg_tcti_ordered = s->tcti_ordered;
 #endif
@@ -253,6 +263,19 @@ static void tcg_set_splitwx(Object *obj, bool value, Error **errp)
     s->splitwx_enabled = value;
 }
 
+#ifdef TCG_HAVE_RCG
+static bool tcg_get_rcg(Object *obj, Error **errp)
+{
+    TCGState *s = TCG_STATE(obj);
+    return s->rcg;
+}
+
+static void tcg_set_rcg(Object *obj, bool value, Error **errp)
+{
+    TCGState *s = TCG_STATE(obj);
+    s->rcg = value;
+}
+#endif
 
 #ifdef CONFIG_TCG_THREADED_INTERPRETER
 static bool tcg_get_tcti_ordered(Object *obj, Error **errp)
@@ -307,6 +330,11 @@ static void tcg_accel_class_init(ObjectClass *oc, const void *data)
     object_class_property_set_description(oc, "split-wx",
         "Map jit pages into separate RW and RX regions");
 
+#ifdef TCG_HAVE_RCG
+    object_class_property_add_bool(oc, "rcg", tcg_get_rcg, tcg_set_rcg);
+    object_class_property_set_description(oc, "rcg",
+        "Run x86-64 instructions as one gadget each where there is one");
+#endif
 
 #ifdef CONFIG_TCG_THREADED_INTERPRETER
     object_class_property_add_bool(oc, "tcti-ordered",
