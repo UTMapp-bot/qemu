@@ -55,6 +55,9 @@ struct TCGState {
     bool one_insn_per_tb;
     int splitwx_enabled;
     unsigned long tb_size;
+#ifdef CONFIG_TCG_THREADED_INTERPRETER
+    bool tcti_ordered;
+#endif
 };
 typedef struct TCGState TCGState;
 
@@ -74,6 +77,10 @@ bool qemu_tcg_mttcg_enabled(void)
 static void tcg_accel_instance_init(Object *obj)
 {
     TCGState *s = TCG_STATE(obj);
+
+#ifdef CONFIG_TCG_THREADED_INTERPRETER
+    s->tcti_ordered = true;
+#endif
 
     /* If debugging enabled, default "auto on", otherwise off. */
 #if defined(CONFIG_DEBUG_TCG) && !defined(CONFIG_USER_ONLY)
@@ -166,6 +173,9 @@ static int tcg_init_machine(AccelState *as, MachineState *ms)
 
     page_init();
     tb_htable_init();
+#ifdef CONFIG_TCG_THREADED_INTERPRETER
+    tcg_tcti_ordered = s->tcti_ordered;
+#endif
     tcg_init(s->tb_size * MiB, s->splitwx_enabled, max_threads);
 
 #if defined(CONFIG_SOFTMMU)
@@ -243,6 +253,21 @@ static void tcg_set_splitwx(Object *obj, bool value, Error **errp)
     s->splitwx_enabled = value;
 }
 
+
+#ifdef CONFIG_TCG_THREADED_INTERPRETER
+static bool tcg_get_tcti_ordered(Object *obj, Error **errp)
+{
+    TCGState *s = TCG_STATE(obj);
+    return s->tcti_ordered;
+}
+
+static void tcg_set_tcti_ordered(Object *obj, bool value, Error **errp)
+{
+    TCGState *s = TCG_STATE(obj);
+    s->tcti_ordered = value;
+}
+#endif
+
 static bool tcg_get_one_insn_per_tb(Object *obj, Error **errp)
 {
     TCGState *s = TCG_STATE(obj);
@@ -281,6 +306,15 @@ static void tcg_accel_class_init(ObjectClass *oc, const void *data)
         tcg_get_splitwx, tcg_set_splitwx);
     object_class_property_set_description(oc, "split-wx",
         "Map jit pages into separate RW and RX regions");
+
+
+#ifdef CONFIG_TCG_THREADED_INTERPRETER
+    object_class_property_add_bool(oc, "tcti-ordered",
+        tcg_get_tcti_ordered, tcg_set_tcti_ordered);
+    object_class_property_set_description(oc, "tcti-ordered",
+        "Order guest accesses with LDAPR and STLR where the host has them, "
+        "rather than with barriers");
+#endif
 
     object_class_property_add_bool(oc, "one-insn-per-tb",
                                    tcg_get_one_insn_per_tb,

@@ -1647,7 +1647,11 @@ static const TCGOutOpStore outop_st = {
 
 typedef const void * const TCTILdstGadgets[TCTI_ALLOCATABLE_REGS][TCTI_ALLOCATABLE_REGS];
 
-/* The gadgets for one kind of guest access. */
+/*
+ * The gadgets for one kind of guest access. There are two sets for each: plain
+ * ones, and ordered ones for tcg_ldst_ordered(), which take the place of a
+ * barrier gadget before every access.
+ */
 typedef struct TCTILdst {
     TCTILdstGadgets *slowpath;
     TCTILdstGadgets *aligned;
@@ -1659,10 +1663,12 @@ typedef struct TCTILdst {
       gadget_ ## name ## _aligned_ ## suffix, \
       gadget_ ## name ## _ ## unaligned ## _ ## suffix }
 
-/* Indexed [is_a64]. */
+/* Indexed [is_ordered][is_a64]. */
 #define TCTI_LDST_KINDS(name, unaligned) { \
-    TCTI_LDST_KIND(name, unaligned, a32), \
-    TCTI_LDST_KIND(name, unaligned, a64), \
+    { TCTI_LDST_KIND(name, unaligned, a32), \
+      TCTI_LDST_KIND(name, unaligned, a64) }, \
+    { TCTI_LDST_KIND(name, unaligned, ord_a32), \
+      TCTI_LDST_KIND(name, unaligned, ord_a64) }, \
 }
 
 #define TCTI_LDST(name)       TCTI_LDST_KINDS(name, unaligned)
@@ -1673,9 +1679,10 @@ typedef struct TCTILdst {
  * Whether a TLB fast-path gadget can serve this access. The gadgets are built
  * for one guest page size, which TCG's common code knows only at run time.
  */
-static bool tcti_has_fast_path(TCGContext *s, unsigned mmu_idx)
+static bool tcti_has_fast_path(TCGContext *s, unsigned mmu_idx, bool ordered)
 {
-    if (mmu_idx >= TCTI_TLB_FAST_MMU_INDICES ||
+    if (mmu_idx >= (ordered ? TCTI_TLB_ORDERED_MMU_INDICES
+                            : TCTI_TLB_FAST_MMU_INDICES) ||
         TARGET_PAGE_BITS != TCTI_TLB_PAGE_BITS) {
         return false;
     }
@@ -1683,10 +1690,11 @@ static bool tcti_has_fast_path(TCGContext *s, unsigned mmu_idx)
     return true;
 }
 
-static void tcti_out_qemu_ldst(TCGContext *s, const TCTILdst ldst[2],
+static void tcti_out_qemu_ldst(TCGContext *s, const TCTILdst ldst[2][2],
                                TCGReg data, TCGReg addr, MemOpIdx oi)
 {
-    const TCTILdst *l = &ldst[s->addr_type != TCG_TYPE_I32];
+    bool ordered = tcg_ldst_ordered(s);
+    const TCTILdst *l = &ldst[ordered][s->addr_type != TCG_TYPE_I32];
     MemOp opc = get_memop(oi);
     MemOp s_bits = opc & MO_SIZE;
     unsigned idx = get_mmuidx(oi);
@@ -1704,7 +1712,7 @@ static void tcti_out_qemu_ldst(TCGContext *s, const TCTILdst ldst[2],
 
     // The fast paths can check for no alignment and for natural alignment. An
     // alignment in between counts as natural; the helper takes care of the rest.
-    if (tcti_has_fast_path(s, idx) && aa.align <= s_bits) {
+    if (tcti_has_fast_path(s, idx, ordered) && aa.align <= s_bits) {
         gadgets = aa.align ? &l->aligned[idx] : &l->unaligned[idx];
     }
 
@@ -1715,7 +1723,7 @@ static void tcti_out_qemu_ldst(TCGContext *s, const TCTILdst ldst[2],
 static void tgen_qemu_ld(TCGContext *s, TCGType type, TCGReg data,
                          TCGReg addr, MemOpIdx oi)
 {
-    static const TCTILdst loads[MO_SSIZE + 1][2] = {
+    static const TCTILdst loads[MO_SSIZE + 1][2][2] = {
         [MO_UB] = TCTI_LDST_BYTE(qemu_ld_ub),
         [MO_SB] = TCTI_LDST_BYTE(qemu_ld_sb),
         [MO_UW] = TCTI_LDST(qemu_ld_uw),
@@ -1726,7 +1734,7 @@ static void tgen_qemu_ld(TCGContext *s, TCGType type, TCGReg data,
     };
     MemOp opc = get_memop(oi) & MO_SSIZE;
 
-    tcg_debug_assert(loads[opc][0].slowpath);
+    tcg_debug_assert(loads[opc][0][0].slowpath);
     tcti_out_qemu_ldst(s, loads[opc], data, addr, oi);
 }
 
@@ -1738,7 +1746,7 @@ static const TCGOutOpQemuLdSt outop_qemu_ld = {
 static void tgen_qemu_st(TCGContext *s, TCGType type, TCGReg data,
                          TCGReg addr, MemOpIdx oi)
 {
-    static const TCTILdst stores[MO_64 + 1][2] = {
+    static const TCTILdst stores[MO_64 + 1][2][2] = {
         [MO_8]  = TCTI_LDST_BYTE(qemu_st_ub),
         [MO_16] = TCTI_LDST(qemu_st_uw),
         [MO_32] = TCTI_LDST(qemu_st_ul),
@@ -1772,28 +1780,31 @@ typedef struct TCTILdstI128 {
       { gadget_ ## name ## _a0, gadget_ ## name ## _a16, \
         gadget_ ## name ## _a32 } }
 
-/* Indexed [is_a64], as TCTI_LDST_KINDS(). */
+/* Indexed [is_ordered][is_a64], as TCTI_LDST_KINDS(). */
 #define TCTI_LDST_I128(name) { \
-    TCTI_LDST_I128_KIND(name ## _a32), \
-    TCTI_LDST_I128_KIND(name ## _a64), \
+    { TCTI_LDST_I128_KIND(name ## _a32), \
+      TCTI_LDST_I128_KIND(name ## _a64) }, \
+    { TCTI_LDST_I128_KIND(name ## _ord_a32), \
+      TCTI_LDST_I128_KIND(name ## _ord_a64) }, \
 }
 
 static void tcti_out_qemu_ldst_i128(TCGContext *s, bool is_ld, TCGReg addr,
                                     MemOpIdx oi)
 {
-    static const TCTILdstI128 ldst[2][2] = {
+    static const TCTILdstI128 ldst[2][2][2] = {
         TCTI_LDST_I128(qemu_st_i128), TCTI_LDST_I128(qemu_ld_i128),
     };
     MemOp opc = get_memop(oi);
     unsigned mmu_idx = get_mmuidx(oi);
     unsigned a_bits = memop_alignment_bits(opc);
-    const TCTILdstI128 *l = &ldst[is_ld][s->addr_type != TCG_TYPE_I32];
+    bool ordered = tcg_ldst_ordered(s);
+    const TCTILdstI128 *l = &ldst[is_ld][ordered][s->addr_type != TCG_TYPE_I32];
     TCTIGadgetI128 *gadget = l->slowpath;
 
     tcg_debug_assert(!(opc & MO_BSWAP));
 
     /* An alignment the gadget does not check is left to the slow path. */
-    if (tcti_has_fast_path(s, mmu_idx) && a_bits <= 5) {
+    if (tcti_has_fast_path(s, mmu_idx, ordered) && a_bits <= 5) {
         gadget = l->fast[a_bits == 0 ? 0 : a_bits <= 4 ? 1 : 2][mmu_idx];
     }
     tcg_out_gadget(s, (*gadget)[addr]);

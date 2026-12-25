@@ -15,7 +15,7 @@ import sys
 sys.dont_write_bytecode = True
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from tcti_memory import (C_CALL_EPILOGUE, C_CALL_PROLOGUE,  # noqa: E402
-                         QEMU_TLB_FAST_MMU_INDICES,
+                         QEMU_TLB_FAST_MMU_INDICES, TLB_ORDERED_MMU_INDICES,
                          create_tlb_fastpath, load_fast_path, load_slow_path,
                          store_fast_path, store_slow_path, tlb_operands)
 
@@ -419,17 +419,19 @@ def ldst_table(name, indexes):
                      lambda d, n: f"{name}_arg{d}_arg{n}")
 
 
-def ldst_thunks(name, access, size, helper, is_write, is_a32):
+def ldst_thunks(name, access, size, helper, is_write, is_a32, ordered):
     """ Creates the gadgets for one kind of guest access of size bytes, whose
     fast path is the line access.
 
     There is one set of gadgets that calls helper, the C function. The fast
     paths are separate gadgets, one set per MMU index, that jump to the former
     on a miss. All of them are followed by the MemOpIdx in the bytecode stream.
-    See tcti_memory.py, which has the templates.
+
+    ordered is for the twins that keep the guest's memory order: access is then
+    an LDAPR or STLR. See tcti_memory.py, which has the templates.
     """
 
-    suffix = "a32" if is_a32 else "a64"
+    suffix = ("ord_" if ordered else "") + ("a32" if is_a32 else "a64")
     slow_name = f"{name}_slowpath_{suffix}"
 
     # The upper half of a register with a 32-bit value is undefined, but it
@@ -439,10 +441,12 @@ def ldst_thunks(name, access, size, helper, is_write, is_a32):
 
     oi = "ldr {}, [x28], #8"
     if is_write:
-        slow_path = store_slow_path(helper, oi, "Xd", addr=address)
+        slow_path = store_slow_path(helper, oi, "Xd", addr=address,
+                                    ordered=ordered, miss_label="0")
     else:
         # The helpers extend the value to 64 bits.
-        slow_path = [*load_slow_path(helper, oi, addr=address),
+        slow_path = [*load_slow_path(helper, oi, addr=address,
+                                     ordered=ordered, miss_label="0"),
                      "mov Xd, x27"]
 
     # The helper unwinds from the word after the gadget's address, whose
@@ -452,7 +456,7 @@ def ldst_thunks(name, access, size, helper, is_write, is_a32):
                                 registers=TCG_ALLOCATABLE_REGISTERS)
     ldst_table(slow_name, [])
 
-    indexes = QEMU_TLB_FAST_MMU_INDICES
+    indexes = TLB_ORDERED_MMU_INDICES if ordered else QEMU_TLB_FAST_MMU_INDICES
     fast_path = store_fast_path if is_write else load_fast_path
 
     # Bytes are always aligned.
@@ -466,7 +470,8 @@ def ldst_thunks(name, access, size, helper, is_write, is_a32):
 
                 # On a hit, we can just perform the access...
                 *fast_path([line.replace("ADDR", address) for line in access],
-                           addr=address, align=align, size=size),
+                           addr=address, align=align, size=size,
+                           ordered=size if ordered else None),
 
                 # ... skip the MemOpIdx, and we're done!
                 "add x28, x28, #8",
@@ -1061,32 +1066,46 @@ with_dn("revbit32s",  "rbit w27, Wn", "sxtw Xd, w27")
 with_dn("revbit64",   "rbit Xd, Xn")
 
 
-# Handlers for guest memory accesses.
+# Handlers for guest memory accesses. Each comes plain, and ordered: LDAPR and
+# STLR, for guests such as x86 whose memory order TCG would otherwise keep with
+# a barrier gadget before every access; see tcg_ldst_ordered(). Neither has a
+# register offset, so the ordered gadgets have the host address in x27; and
+# LDAPR zero-extends, so the signed loads extend afterwards.
 LD_OPS = (
-    # name, helper, size, access
-    ("ub", "helper_ldub_mmu", 1, ["ldrb Wd, [ADDR, x27]"]),
-    ("sb", "helper_ldsb_mmu", 1, ["ldrsb Xd, [ADDR, x27]"]),
-    ("uw", "helper_lduw_mmu", 2, ["ldrh Wd, [ADDR, x27]"]),
-    ("sw", "helper_ldsw_mmu", 2, ["ldrsh Xd, [ADDR, x27]"]),
-    ("ul", "helper_ldul_mmu", 4, ["ldr Wd, [ADDR, x27]"]),
-    ("sl", "helper_ldsl_mmu", 4, ["ldrsw Xd, [ADDR, x27]"]),
-    ("uq", "helper_ldq_mmu",  8, ["ldr Xd, [ADDR, x27]"]),
+    # name, helper, size, plain, ordered
+    ("ub", "helper_ldub_mmu", 1, ["ldrb Wd, [ADDR, x27]"],
+                                 ["ldaprb Wd, [x27]"]),
+    ("sb", "helper_ldsb_mmu", 1, ["ldrsb Xd, [ADDR, x27]"],
+                                 ["ldaprb Wd, [x27]", "sxtb Xd, Wd"]),
+    ("uw", "helper_lduw_mmu", 2, ["ldrh Wd, [ADDR, x27]"],
+                                 ["ldaprh Wd, [x27]"]),
+    ("sw", "helper_ldsw_mmu", 2, ["ldrsh Xd, [ADDR, x27]"],
+                                 ["ldaprh Wd, [x27]", "sxth Xd, Wd"]),
+    ("ul", "helper_ldul_mmu", 4, ["ldr Wd, [ADDR, x27]"],
+                                 ["ldapr Wd, [x27]"]),
+    ("sl", "helper_ldsl_mmu", 4, ["ldrsw Xd, [ADDR, x27]"],
+                                 ["ldapr Wd, [x27]", "sxtw Xd, Wd"]),
+    ("uq", "helper_ldq_mmu",  8, ["ldr Xd, [ADDR, x27]"],
+                                 ["ldapr Xd, [x27]"]),
 )
 ST_OPS = (
-    ("ub", "helper_stb_mmu", 1, ["strb Wd, [ADDR, x27]"]),
-    ("uw", "helper_stw_mmu", 2, ["strh Wd, [ADDR, x27]"]),
-    ("ul", "helper_stl_mmu", 4, ["str Wd, [ADDR, x27]"]),
-    ("uq", "helper_stq_mmu", 8, ["str Xd, [ADDR, x27]"]),
+    ("ub", "helper_stb_mmu", 1, ["strb Wd, [ADDR, x27]"], ["stlrb Wd, [x27]"]),
+    ("uw", "helper_stw_mmu", 2, ["strh Wd, [ADDR, x27]"], ["stlrh Wd, [x27]"]),
+    ("ul", "helper_stl_mmu", 4, ["str Wd, [ADDR, x27]"],  ["stlr Wd, [x27]"]),
+    ("uq", "helper_stq_mmu", 8, ["str Xd, [ADDR, x27]"],  ["stlr Xd, [x27]"]),
 )
 
-for is_a32 in (True, False):
-    for is_write, ops in ((False, LD_OPS), (True, ST_OPS)):
-        kind = "st" if is_write else "ld"
-        START_COLLECTION(f"qemu_{kind}_{'a32' if is_a32 else 'a64'}",
-                         needs_defs=True)
-        for op, helper, size, access in ops:
-            ldst_thunks(f"qemu_{kind}_{op}", access, size, helper, is_write,
-                        is_a32)
+for ordered in (False, True):
+    for is_a32 in (True, False):
+        suffix = ("ord_" if ordered else "") + ("a32" if is_a32 else "a64")
+
+        for is_write, ops in ((False, LD_OPS), (True, ST_OPS)):
+            kind = "st" if is_write else "ld"
+            START_COLLECTION(f"qemu_{kind}_{suffix}", needs_defs=True)
+            for op, helper, size, plain, acquire_release in ops:
+                ldst_thunks(f"qemu_{kind}_{op}",
+                            acquire_release if ordered else plain, size,
+                            helper, is_write, is_a32, ordered)
 
 
 # Handlers for QEMU_LD2/ST2 with 128-bit accesses (x86's SSE/AVX loads and
@@ -1098,9 +1117,15 @@ for is_a32 in (True, False):
 # single-copy atomic; TCG_TARGET_HAS_qemu_ldst_i128 says so. An alignment
 # the gadget does not check (align=0 or a larger one) goes to the slow path,
 # which checks it and raises the fault.
+#
+# The ordered ("_ord") gadgets are for tcg_ldst_ordered(). Without FEAT_LRCPC3
+# there is no ordered LDP/STP, so a barrier after the load, or before the
+# store, gives the order an LDAPR or STLR would.
 START_COLLECTION("qemu_ldst_i128", needs_defs=True)
 
-def ldst_i128(name, is_ld, align, mmu_idx, is_a32):
+def ldst_i128(name, is_ld, align, mmu_idx, is_a32, ordered):
+    ld_barrier = ["dmb ishld"] if ordered and is_ld else []
+    st_barrier = ["dmb ishst"] if ordered and not is_ld else []
     # As for ldst_thunks().
     address = "x16" if is_a32 else "Xn"
     extend = ["mov w16, Wn"] if is_a32 else []
@@ -1110,7 +1135,9 @@ def ldst_i128(name, is_ld, align, mmu_idx, is_a32):
             *create_tlb_fastpath(is_write=not is_ld, size=16, addr=address),
             *([f"tst {address}, #{align - 1}", "b.ne 0f"] if align else []),
             f"add x27, x27, {address}",
+            *st_barrier,
             "ldp x0, x1, [x27]" if is_ld else "stp x2, x3, [x27]",
+            *ld_barrier,
             "add x28, x28, #8",
             *EPILOGUE,
         ]
@@ -1124,6 +1151,7 @@ def ldst_i128(name, is_ld, align, mmu_idx, is_a32):
             "mov   x3, x28",
             "bl _helper_ld16_mmu",
             *C_CALL_EPILOGUE,
+            *ld_barrier,
         ]
     else:
         slow = [
@@ -1133,6 +1161,7 @@ def ldst_i128(name, is_ld, align, mmu_idx, is_a32):
             "mov   x1, x26",
             "ldr   x4, [x28], #8",
             "mov   x5, x28",
+            *st_barrier,
             "bl _helper_st16_mmu",
             *C_CALL_EPILOGUE,
         ]
@@ -1141,25 +1170,27 @@ def ldst_i128(name, is_ld, align, mmu_idx, is_a32):
                 operands=(None if mmu_idx is None
                           else tlb_operands(mmu_idx, is_write=not is_ld)))
 
-for is_ld in (True, False):
-    for is_a32 in (True, False):
-        name = (f"qemu_{'ld' if is_ld else 'st'}_i128_" +
-                ("a32" if is_a32 else "a64"))
-        ldst_i128(f"{name}_slowpath", is_ld, 0, None, is_a32)
-        for align in (0, 16, 32):
-            for mmu_idx in QEMU_TLB_FAST_MMU_INDICES:
-                ldst_i128(f"{name}_a{align}_idx{mmu_idx}", is_ld, align,
-                          mmu_idx, is_a32)
-            # The sets of the MMU indexes, for lookup.
-            c_file, h_file = _get_output_files()
-            table = f"gadget_{name}_a{align}"
-            print(f"extern const void *(* const {table}[])"
-                  f"[{TCG_REGISTER_COUNT}];", file=h_file)
-            print(f"const void *(* const {table}[])"
-                  f"[{TCG_REGISTER_COUNT}] = {{", file=c_file)
-            for mmu_idx in QEMU_TLB_FAST_MMU_INDICES:
-                print(f"\t&{table}_idx{mmu_idx},", file=c_file)
-            print("};\n", file=c_file)
+for ordered in (False, True):
+    indexes = TLB_ORDERED_MMU_INDICES if ordered else QEMU_TLB_FAST_MMU_INDICES
+    for is_ld in (True, False):
+        for is_a32 in (True, False):
+            name = (f"qemu_{'ld' if is_ld else 'st'}_i128_" +
+                    ("ord_" if ordered else "") + ("a32" if is_a32 else "a64"))
+            ldst_i128(f"{name}_slowpath", is_ld, 0, None, is_a32, ordered)
+            for align in (0, 16, 32):
+                for mmu_idx in indexes:
+                    ldst_i128(f"{name}_a{align}_idx{mmu_idx}", is_ld, align,
+                              mmu_idx, is_a32, ordered)
+                # The sets of the MMU indexes, for lookup.
+                c_file, h_file = _get_output_files()
+                table = f"gadget_{name}_a{align}"
+                print(f"extern const void *(* const {table}[])"
+                      f"[{TCG_REGISTER_COUNT}];", file=h_file)
+                print(f"const void *(* const {table}[])"
+                      f"[{TCG_REGISTER_COUNT}] = {{", file=c_file)
+                for mmu_idx in indexes:
+                    print(f"\t&{table}_idx{mmu_idx},", file=c_file)
+                print("};\n", file=c_file)
 
 
 #
