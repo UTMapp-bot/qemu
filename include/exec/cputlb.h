@@ -189,6 +189,55 @@ void tlb_flush_by_mmuidx(CPUState *cpu, MMUIdxMap idxmap);
 void tlb_flush_by_mmuidx_all_cpus_synced(CPUState *cpu, MMUIdxMap idxmap);
 
 /**
+ * tlb_context_switch:
+ * @cpu: CPU whose TLB is switched
+ * @idxmap: bitmap of the mmu indexes which are switched, always the same
+ * @old_key: what the TLB belongs to now, or NULL to discard it
+ * @new_key: what it has to belong to
+ * @len: length of the keys, at most TLB_CONTEXT_KEY_SIZE
+ *
+ * For guest CPUs whose TLB is tagged with something that the guest switches
+ * back and forth, such as the segment registers of a 32-bit PowerPC: set the
+ * TLB aside instead of flushing it, together with the content of the TB jump
+ * cache, and take up what was set aside for @new_key before.  The least
+ * recently used of a few of these contexts gives way to a new one.
+ *
+ * What is set aside is discarded by the functions which flush the TLB, except
+ * for the two below.
+ */
+#define TLB_CONTEXT_KEY_SIZE 64
+void tlb_context_switch(CPUState *cpu, MMUIdxMap idxmap, const void *old_key,
+                        const void *new_key, size_t len);
+
+/**
+ * tlb_flush_page_aliases:
+ * @cpu: CPU whose TLB should be flushed
+ * @addr: virtual address of page to be flushed
+ * @idxmap: bitmap of mmu indexes to flush
+ * @bits: number of significant bits in address, at least 24
+ *
+ * Flush all pages which equal @addr in the low @bits, from the TLB in use and
+ * from those which tlb_context_switch() set aside.  Unlike
+ * tlb_flush_page_bits_by_mmuidx(), this must not be used with large pages.
+ */
+void tlb_flush_page_aliases(CPUState *cpu, vaddr addr, MMUIdxMap idxmap,
+                            unsigned bits);
+
+/**
+ * tlb_flush_range_contexts:
+ * @cpu: CPU whose TLB should be flushed
+ * @addr: virtual address of the start of the range, page aligned
+ * @len: length of the range in bytes, page aligned
+ * @idxmap: bitmap of mmu indexes to flush
+ * @data_only: no code is fetched through the mapping that changes
+ *
+ * Flush a range from the TLB in use and from those which tlb_context_switch()
+ * set aside.  This must not be used with large pages either.
+ */
+void tlb_flush_range_contexts(CPUState *cpu, vaddr addr, vaddr len,
+                              MMUIdxMap idxmap, bool data_only);
+
+/**
  * tlb_flush_page_bits_by_mmuidx
  * @cpu: CPU whose TLB should be flushed
  * @addr: virtual address of page to be flushed

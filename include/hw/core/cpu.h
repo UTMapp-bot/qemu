@@ -529,6 +529,7 @@ struct CPUState {
     MemoryRegion *memory;
 
     struct CPUJumpCache *tb_jmp_cache;
+    struct CPUTLBContexts *tlb_contexts;    /* see tlb_context_switch() */
 
     GArray *gdb_regs;
     int gdb_num_regs;

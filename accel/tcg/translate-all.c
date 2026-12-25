@@ -637,5 +637,6 @@ void tcg_flush_jmp_cache(CPUState *cpu)
 
     /* Other threads may do this too, for CF_PCREL. */
     gen = qatomic_add_fetch(&jc->last_gen, 1);
+    qatomic_set(&jc->min_gen, gen);
     qatomic_set(&jc->gen, gen);
 }
