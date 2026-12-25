@@ -26,6 +26,7 @@
 #include "exec/helper-proto.h"
 #include "fpu/softfloat.h"
 #include "fpu/softfloat-macros.h"
+#include "x87-host.h"
 #include "helper-tcg.h"
 #include "access.h"
 
@@ -233,10 +234,46 @@ static void merge_exception_flags(CPUX86State *env, int old_flags)
                        (new_flags & float_flag_input_denormal_used ? FPUS_DE : 0)));
 }
 
-static inline floatx80 helper_fdiv(CPUX86State *env, floatx80 a, floatx80 b)
+/* Raise the only exception that the operations of x87-host.h have */
+static inline void merge_host_inexact(CPUX86State *env, bool inexact)
 {
-    int old_flags = save_exception_flags(env);
-    floatx80 ret = floatx80_div(a, b, &env->fp_status);
+    if (inexact) {
+        fpu_set_exception(env, FPUS_PE);
+    }
+}
+
+static inline floatx80 helper_farith(CPUX86State *env, X87HostOp op,
+                                     floatx80 a, floatx80 b)
+{
+    floatx80 ret;
+    bool inexact;
+    int old_flags;
+
+    if (x87_host_arith(op, a, b, &ret, &inexact, &env->fp_status)) {
+        merge_host_inexact(env, inexact);
+        return ret;
+    }
+
+    old_flags = save_exception_flags(env);
+    switch (op) {
+    case X87_HOST_ADD:
+        ret = floatx80_add(a, b, &env->fp_status);
+        break;
+    case X87_HOST_SUB:
+        ret = floatx80_sub(a, b, &env->fp_status);
+        break;
+    case X87_HOST_MUL:
+        ret = floatx80_mul(a, b, &env->fp_status);
+        break;
+    case X87_HOST_DIV:
+        ret = floatx80_div(a, b, &env->fp_status);
+        break;
+    case X87_HOST_SQRT:
+        ret = floatx80_sqrt(a, &env->fp_status);
+        break;
+    default:
+        g_assert_not_reached();
+    }
     merge_exception_flags(env, old_flags);
     return ret;
 }
@@ -253,34 +290,48 @@ static void fpu_raise_exception(CPUX86State *env, uintptr_t retaddr)
 #endif
 }
 
-void HELPER(flds_FT0)(CPUX86State *env, uint32_t val)
+static floatx80 helper_flds(CPUX86State *env, uint32_t val)
 {
-    FloatX80RoundPrec old_prec = tmp_maximise_precision(&env->fp_status);
-    int old_flags = save_exception_flags(env);
-    union {
-        float32 f;
-        uint32_t i;
-    } u;
+    FloatX80RoundPrec old_prec;
+    int old_flags;
+    floatx80 ret;
 
-    u.i = val;
-    FT0 = float32_to_floatx80(u.f, &env->fp_status);
+    if (x87_host_from_f32(val, &ret)) {
+        return ret;
+    }
+    old_prec = tmp_maximise_precision(&env->fp_status);
+    old_flags = save_exception_flags(env);
+    ret = float32_to_floatx80(make_float32(val), &env->fp_status);
     merge_exception_flags(env, old_flags);
     set_floatx80_rounding_precision(old_prec, &env->fp_status);
+    return ret;
+}
+
+void HELPER(flds_FT0)(CPUX86State *env, uint32_t val)
+{
+    FT0 = helper_flds(env, val);
+}
+
+static floatx80 helper_fldl(CPUX86State *env, uint64_t val)
+{
+    FloatX80RoundPrec old_prec;
+    int old_flags;
+    floatx80 ret;
+
+    if (x87_host_from_f64(val, &ret)) {
+        return ret;
+    }
+    old_prec = tmp_maximise_precision(&env->fp_status);
+    old_flags = save_exception_flags(env);
+    ret = float64_to_floatx80(make_float64(val), &env->fp_status);
+    merge_exception_flags(env, old_flags);
+    set_floatx80_rounding_precision(old_prec, &env->fp_status);
+    return ret;
 }
 
 void HELPER(fldl_FT0)(CPUX86State *env, uint64_t val)
 {
-    FloatX80RoundPrec old_prec = tmp_maximise_precision(&env->fp_status);
-    int old_flags = save_exception_flags(env);
-    union {
-        float64 f;
-        uint64_t i;
-    } u;
-
-    u.i = val;
-    FT0 = float64_to_floatx80(u.f, &env->fp_status);
-    merge_exception_flags(env, old_flags);
-    set_floatx80_rounding_precision(old_prec, &env->fp_status);
+    FT0 = helper_fldl(env, val);
 }
 
 void HELPER(fildl_FT0)(CPUX86State *env, int32_t val)
@@ -293,40 +344,20 @@ void HELPER(fildl_FT0)(CPUX86State *env, int32_t val)
 
 void HELPER(flds_ST0)(CPUX86State *env, uint32_t val)
 {
-    FloatX80RoundPrec old_prec = tmp_maximise_precision(&env->fp_status);
-    int old_flags = save_exception_flags(env);
-    int new_fpstt;
-    union {
-        float32 f;
-        uint32_t i;
-    } u;
+    int new_fpstt = (env->fpstt - 1) & 7;
 
-    new_fpstt = (env->fpstt - 1) & 7;
-    u.i = val;
-    env->fpregs[new_fpstt].d = float32_to_floatx80(u.f, &env->fp_status);
+    env->fpregs[new_fpstt].d = helper_flds(env, val);
     env->fpstt = new_fpstt;
     env->fptags[new_fpstt] = 0; /* validate stack entry */
-    merge_exception_flags(env, old_flags);
-    set_floatx80_rounding_precision(old_prec, &env->fp_status);
 }
 
 void HELPER(fldl_ST0)(CPUX86State *env, uint64_t val)
 {
-    FloatX80RoundPrec old_prec = tmp_maximise_precision(&env->fp_status);
-    int old_flags = save_exception_flags(env);
-    int new_fpstt;
-    union {
-        float64 f;
-        uint64_t i;
-    } u;
+    int new_fpstt = (env->fpstt - 1) & 7;
 
-    new_fpstt = (env->fpstt - 1) & 7;
-    u.i = val;
-    env->fpregs[new_fpstt].d = float64_to_floatx80(u.f, &env->fp_status);
+    env->fpregs[new_fpstt].d = helper_fldl(env, val);
     env->fpstt = new_fpstt;
     env->fptags[new_fpstt] = 0; /* validate stack entry */
-    merge_exception_flags(env, old_flags);
-    set_floatx80_rounding_precision(old_prec, &env->fp_status);
 }
 
 void HELPER(fildl_ST0)(CPUX86State *env, int32_t val)
@@ -357,35 +388,49 @@ void HELPER(fildll_ST0)(CPUX86State *env, int64_t val)
 
 uint32_t HELPER(fsts_ST0)(CPUX86State *env)
 {
-    int old_flags = save_exception_flags(env);
-    union {
-        float32 f;
-        uint32_t i;
-    } u;
+    uint32_t val;
+    bool inexact;
+    int old_flags;
 
-    u.f = floatx80_to_float32(ST0, &env->fp_status);
+    if (x87_host_to_f32(ST0, &val, &inexact, &env->fp_status)) {
+        merge_host_inexact(env, inexact);
+        return val;
+    }
+    old_flags = save_exception_flags(env);
+    val = float32_val(floatx80_to_float32(ST0, &env->fp_status));
     merge_exception_flags(env, old_flags);
-    return u.i;
+    return val;
 }
 
 uint64_t HELPER(fstl_ST0)(CPUX86State *env)
 {
-    int old_flags = save_exception_flags(env);
-    union {
-        float64 f;
-        uint64_t i;
-    } u;
+    uint64_t val;
+    bool inexact;
+    int old_flags;
 
-    u.f = floatx80_to_float64(ST0, &env->fp_status);
+    if (x87_host_to_f64(ST0, &val, &inexact, &env->fp_status)) {
+        merge_host_inexact(env, inexact);
+        return val;
+    }
+    old_flags = save_exception_flags(env);
+    val = float64_val(floatx80_to_float64(ST0, &env->fp_status));
     merge_exception_flags(env, old_flags);
-    return u.i;
+    return val;
 }
 
 int32_t HELPER(fist_ST0)(CPUX86State *env)
 {
-    int old_flags = save_exception_flags(env);
     int32_t val;
+    int64_t host_val;
+    bool inexact;
+    int old_flags;
 
+    if (x87_host_to_int(ST0, 16, get_float_rounding_mode(&env->fp_status),
+                        &host_val, &inexact)) {
+        merge_host_inexact(env, inexact);
+        return host_val;
+    }
+    old_flags = save_exception_flags(env);
     val = floatx80_to_int32(ST0, &env->fp_status);
     if (val != (int16_t)val) {
         set_float_exception_flags(float_flag_invalid, &env->fp_status);
@@ -397,9 +442,17 @@ int32_t HELPER(fist_ST0)(CPUX86State *env)
 
 int32_t HELPER(fistl_ST0)(CPUX86State *env)
 {
-    int old_flags = save_exception_flags(env);
     int32_t val;
+    int64_t host_val;
+    bool inexact;
+    int old_flags;
 
+    if (x87_host_to_int(ST0, 32, get_float_rounding_mode(&env->fp_status),
+                        &host_val, &inexact)) {
+        merge_host_inexact(env, inexact);
+        return host_val;
+    }
+    old_flags = save_exception_flags(env);
     val = floatx80_to_int32(ST0, &env->fp_status);
     if (get_float_exception_flags(&env->fp_status) & float_flag_invalid) {
         val = 0x80000000;
@@ -410,9 +463,16 @@ int32_t HELPER(fistl_ST0)(CPUX86State *env)
 
 int64_t HELPER(fistll_ST0)(CPUX86State *env)
 {
-    int old_flags = save_exception_flags(env);
     int64_t val;
+    bool inexact;
+    int old_flags;
 
+    if (x87_host_to_int(ST0, 64, get_float_rounding_mode(&env->fp_status),
+                        &val, &inexact)) {
+        merge_host_inexact(env, inexact);
+        return val;
+    }
+    old_flags = save_exception_flags(env);
     val = floatx80_to_int64(ST0, &env->fp_status);
     if (get_float_exception_flags(&env->fp_status) & float_flag_invalid) {
         val = 0x8000000000000000ULL;
@@ -423,9 +483,17 @@ int64_t HELPER(fistll_ST0)(CPUX86State *env)
 
 int32_t HELPER(fistt_ST0)(CPUX86State *env)
 {
-    int old_flags = save_exception_flags(env);
     int32_t val;
+    int64_t host_val;
+    bool inexact;
+    int old_flags;
 
+    if (x87_host_to_int(ST0, 16, float_round_to_zero,
+                        &host_val, &inexact)) {
+        merge_host_inexact(env, inexact);
+        return host_val;
+    }
+    old_flags = save_exception_flags(env);
     val = floatx80_to_int32_round_to_zero(ST0, &env->fp_status);
     if (val != (int16_t)val) {
         set_float_exception_flags(float_flag_invalid, &env->fp_status);
@@ -437,9 +505,17 @@ int32_t HELPER(fistt_ST0)(CPUX86State *env)
 
 int32_t HELPER(fisttl_ST0)(CPUX86State *env)
 {
-    int old_flags = save_exception_flags(env);
     int32_t val;
+    int64_t host_val;
+    bool inexact;
+    int old_flags;
 
+    if (x87_host_to_int(ST0, 32, float_round_to_zero,
+                        &host_val, &inexact)) {
+        merge_host_inexact(env, inexact);
+        return host_val;
+    }
+    old_flags = save_exception_flags(env);
     val = floatx80_to_int32_round_to_zero(ST0, &env->fp_status);
     if (get_float_exception_flags(&env->fp_status) & float_flag_invalid) {
         val = 0x80000000;
@@ -450,9 +526,16 @@ int32_t HELPER(fisttl_ST0)(CPUX86State *env)
 
 int64_t HELPER(fisttll_ST0)(CPUX86State *env)
 {
-    int old_flags = save_exception_flags(env);
     int64_t val;
+    bool inexact;
+    int old_flags;
 
+    if (x87_host_to_int(ST0, 64, float_round_to_zero,
+                        &val, &inexact)) {
+        merge_host_inexact(env, inexact);
+        return val;
+    }
+    old_flags = save_exception_flags(env);
     val = floatx80_to_int64_round_to_zero(ST0, &env->fp_status);
     if (get_float_exception_flags(&env->fp_status) & float_flag_invalid) {
         val = 0x8000000000000000ULL;
@@ -601,70 +684,54 @@ void HELPER(fucomi_ST0_FT0)(CPUX86State *env)
 
 void HELPER(fadd_ST0_FT0)(CPUX86State *env)
 {
-    int old_flags = save_exception_flags(env);
-    ST0 = floatx80_add(ST0, FT0, &env->fp_status);
-    merge_exception_flags(env, old_flags);
+    ST0 = helper_farith(env, X87_HOST_ADD, ST0, FT0);
 }
 
 void HELPER(fmul_ST0_FT0)(CPUX86State *env)
 {
-    int old_flags = save_exception_flags(env);
-    ST0 = floatx80_mul(ST0, FT0, &env->fp_status);
-    merge_exception_flags(env, old_flags);
+    ST0 = helper_farith(env, X87_HOST_MUL, ST0, FT0);
 }
 
 void HELPER(fsub_ST0_FT0)(CPUX86State *env)
 {
-    int old_flags = save_exception_flags(env);
-    ST0 = floatx80_sub(ST0, FT0, &env->fp_status);
-    merge_exception_flags(env, old_flags);
+    ST0 = helper_farith(env, X87_HOST_SUB, ST0, FT0);
 }
 
 void HELPER(fsubr_ST0_FT0)(CPUX86State *env)
 {
-    int old_flags = save_exception_flags(env);
-    ST0 = floatx80_sub(FT0, ST0, &env->fp_status);
-    merge_exception_flags(env, old_flags);
+    ST0 = helper_farith(env, X87_HOST_SUB, FT0, ST0);
 }
 
 void HELPER(fdiv_ST0_FT0)(CPUX86State *env)
 {
-    ST0 = helper_fdiv(env, ST0, FT0);
+    ST0 = helper_farith(env, X87_HOST_DIV, ST0, FT0);
 }
 
 void HELPER(fdivr_ST0_FT0)(CPUX86State *env)
 {
-    ST0 = helper_fdiv(env, FT0, ST0);
+    ST0 = helper_farith(env, X87_HOST_DIV, FT0, ST0);
 }
 
 /* fp operations between STN and ST0 */
 
 void HELPER(fadd_STN_ST0)(CPUX86State *env, int st_index)
 {
-    int old_flags = save_exception_flags(env);
-    ST(st_index) = floatx80_add(ST(st_index), ST0, &env->fp_status);
-    merge_exception_flags(env, old_flags);
+    ST(st_index) = helper_farith(env, X87_HOST_ADD, ST(st_index), ST0);
 }
 
 void HELPER(fmul_STN_ST0)(CPUX86State *env, int st_index)
 {
-    int old_flags = save_exception_flags(env);
-    ST(st_index) = floatx80_mul(ST(st_index), ST0, &env->fp_status);
-    merge_exception_flags(env, old_flags);
+    ST(st_index) = helper_farith(env, X87_HOST_MUL, ST(st_index), ST0);
 }
 
 void HELPER(fsub_STN_ST0)(CPUX86State *env, int st_index)
 {
-    int old_flags = save_exception_flags(env);
-    ST(st_index) = floatx80_sub(ST(st_index), ST0, &env->fp_status);
-    merge_exception_flags(env, old_flags);
+    ST(st_index) = helper_farith(env, X87_HOST_SUB, ST(st_index), ST0);
 }
 
 void HELPER(fsubr_STN_ST0)(CPUX86State *env, int st_index)
 {
-    int old_flags = save_exception_flags(env);
-    ST(st_index) = floatx80_sub(ST0, ST(st_index), &env->fp_status);
-    merge_exception_flags(env, old_flags);
+    ST(st_index) = helper_farith(env, X87_HOST_SUB, ST0, ST(st_index));
 }
 
 void HELPER(fdiv_STN_ST0)(CPUX86State *env, int st_index)
@@ -672,7 +739,7 @@ void HELPER(fdiv_STN_ST0)(CPUX86State *env, int st_index)
     floatx80 *p;
 
     p = &ST(st_index);
-    *p = helper_fdiv(env, *p, ST0);
+    *p = helper_farith(env, X87_HOST_DIV, *p, ST0);
 }
 
 void HELPER(fdivr_STN_ST0)(CPUX86State *env, int st_index)
@@ -680,7 +747,7 @@ void HELPER(fdivr_STN_ST0)(CPUX86State *env, int st_index)
     floatx80 *p;
 
     p = &ST(st_index);
-    *p = helper_fdiv(env, ST0, *p);
+    *p = helper_farith(env, X87_HOST_DIV, ST0, *p);
 }
 
 /* misc FPU operations */
@@ -2335,13 +2402,11 @@ void HELPER(fyl2x)(CPUX86State *env)
 
 void HELPER(fsqrt)(CPUX86State *env)
 {
-    int old_flags = save_exception_flags(env);
     if (floatx80_is_neg(ST0)) {
         env->fpus &= ~0x4700;  /* (C3,C2,C1,C0) <-- 0000 */
         env->fpus |= 0x400;
     }
-    ST0 = floatx80_sqrt(ST0, &env->fp_status);
-    merge_exception_flags(env, old_flags);
+    ST0 = helper_farith(env, X87_HOST_SQRT, ST0, floatx80_zero);
 }
 
 void HELPER(fsincos)(CPUX86State *env)
