@@ -2211,6 +2211,16 @@ static void gen_FXRSTOR(DisasContext *s, X86DecodedInsn *decode)
     }
 }
 
+static void gen_INVPCID(DisasContext *s, X86DecodedInsn *decode)
+{
+#ifndef CONFIG_USER_ONLY
+    gen_update_cc_op(s);
+    gen_update_eip_cur(s);
+    gen_helper_invpcid(tcg_env, s->T0, s->A0);
+    s->base.is_jmp = DISAS_EOB_NEXT;
+#endif
+}
+
 static void gen_FXSAVE(DisasContext *s, X86DecodedInsn *decode)
 {
     if ((s->flags & HF_EM_MASK) || (s->flags & HF_TS_MASK)) {

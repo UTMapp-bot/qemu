@@ -43,6 +43,7 @@
 #include "hw/i386/topology.h"
 #include "exec/watchpoint.h"
 #ifndef CONFIG_USER_ONLY
+#include "accel/tcg/handoff.h"
 #include "confidential-guest.h"
 #include "monitor/hmp.h"
 #include "system/reset.h"
@@ -897,8 +898,7 @@ void x86_cpu_vendor_words2str(char *dst, uint32_t vendor1,
  * in CPL=3; remove them if they are ever implemented for system emulation.
  */
 #if defined CONFIG_USER_ONLY
-#define CPUID_EXT_KERNEL_FEATURES \
-          (CPUID_EXT_PCID | CPUID_EXT_TSC_DEADLINE_TIMER)
+#define CPUID_EXT_KERNEL_FEATURES CPUID_EXT_TSC_DEADLINE_TIMER
 #else
 #define CPUID_EXT_KERNEL_FEATURES 0
 #endif
@@ -908,11 +908,12 @@ void x86_cpu_vendor_words2str(char *dst, uint32_t vendor1,
           CPUID_EXT_XSAVE | /* CPUID_EXT_OSXSAVE is dynamic */   \
           CPUID_EXT_MOVBE | CPUID_EXT_AES | CPUID_EXT_HYPERVISOR | \
           CPUID_EXT_RDRAND | CPUID_EXT_AVX | CPUID_EXT_F16C | \
-          CPUID_EXT_FMA | CPUID_EXT_X2APIC | CPUID_EXT_KERNEL_FEATURES)
+          CPUID_EXT_FMA | CPUID_EXT_X2APIC | CPUID_EXT_PCID | \
+          CPUID_EXT_KERNEL_FEATURES)
           /* missing:
           CPUID_EXT_DTES64, CPUID_EXT_DSCPL, CPUID_EXT_VMX, CPUID_EXT_SMX,
           CPUID_EXT_EST, CPUID_EXT_TM2, CPUID_EXT_CID,
-          CPUID_EXT_XTPR, CPUID_EXT_PDCM, CPUID_EXT_PCID, CPUID_EXT_DCA,
+          CPUID_EXT_XTPR, CPUID_EXT_PDCM, CPUID_EXT_DCA,
           CPUID_EXT_TSC_DEADLINE_TIMER
           */
 
@@ -972,20 +973,14 @@ void x86_cpu_vendor_words2str(char *dst, uint32_t vendor1,
 
 #define TCG_KVM_FEATURES 0
 
-#if defined CONFIG_USER_ONLY
-#define CPUID_7_0_EBX_KERNEL_FEATURES CPUID_7_0_EBX_INVPCID
-#else
-#define CPUID_7_0_EBX_KERNEL_FEATURES 0
-#endif
 #define TCG_7_0_EBX_FEATURES (CPUID_7_0_EBX_SMEP | CPUID_7_0_EBX_SMAP | \
           CPUID_7_0_EBX_BMI1 | CPUID_7_0_EBX_BMI2 | CPUID_7_0_EBX_ADX | \
           CPUID_7_0_EBX_CLFLUSHOPT |            \
           CPUID_7_0_EBX_CLWB | CPUID_7_0_EBX_MPX | CPUID_7_0_EBX_FSGSBASE | \
           CPUID_7_0_EBX_ERMS | CPUID_7_0_EBX_AVX2 | CPUID_7_0_EBX_RDSEED | \
-          CPUID_7_0_EBX_SHA_NI | CPUID_7_0_EBX_KERNEL_FEATURES)
+          CPUID_7_0_EBX_SHA_NI | CPUID_7_0_EBX_INVPCID)
           /* missing:
-          CPUID_7_0_EBX_HLE
-          CPUID_7_0_EBX_INVPCID, CPUID_7_0_EBX_RTM */
+          CPUID_7_0_EBX_HLE, CPUID_7_0_EBX_RTM */
 
 #if !defined CONFIG_USER_ONLY || defined CONFIG_LINUX
 #define TCG_7_0_ECX_RDPID CPUID_7_0_ECX_RDPID
@@ -8211,6 +8206,26 @@ static uint8_t x86_cpu_get_host_avx10_version(void)
     return ebx & 0xff;
 }
 
+#ifndef CONFIG_USER_ONLY
+/*
+ * Features that TCG has, but does not offer.
+ *
+ * PCIDs are only of use for an engine that takes vCPUs from TCG: the TLB of TCG
+ * does not have them.
+ */
+static uint64_t x86_tcg_hidden_features(FeatureWord w)
+{
+    switch (w) {
+    case FEAT_1_ECX:
+        return tcg_handoff ? 0 : CPUID_EXT_PCID;
+    case FEAT_7_0_EBX:
+        return tcg_handoff ? 0 : CPUID_7_0_EBX_INVPCID;
+    default:
+        return 0;
+    }
+}
+#endif
+
 uint64_t x86_cpu_get_supported_feature_word(X86CPU *cpu, FeatureWord w)
 {
     FeatureWordInfo *wi = &feature_word_info[w];
@@ -8255,6 +8270,9 @@ uint64_t x86_cpu_get_supported_feature_word(X86CPU *cpu, FeatureWord w)
         }
     } else if (tcg_enabled() || qtest_enabled()) {
         r = wi->tcg_features;
+#ifndef CONFIG_USER_ONLY
+        r &= ~x86_tcg_hidden_features(w);
+#endif
     } else {
         return ~0;
     }

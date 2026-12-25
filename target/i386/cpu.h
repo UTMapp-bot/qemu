@@ -3074,6 +3074,9 @@ static inline bool hyperv_feat_enabled(X86CPU *cpu, int feat)
 static inline uint64_t cr4_reserved_bits(CPUX86State *env)
 {
     uint64_t reserved_bits = CR4_RESERVED_MASK;
+    if (!(env->features[FEAT_1_ECX] & CPUID_EXT_PCID)) {
+        reserved_bits |= CR4_PCIDE_MASK;
+    }
     if (!env->features[FEAT_XSAVE]) {
         reserved_bits |= CR4_OSXSAVE_MASK;
     }
