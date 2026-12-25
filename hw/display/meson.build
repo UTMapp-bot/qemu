@@ -63,6 +63,24 @@ system_ss.add(when: 'CONFIG_XLNX_DISPLAYPORT', if_true: files('xlnx_dp.c'))
 
 system_ss.add(when: 'CONFIG_ARTIST', if_true: files('artist.c'))
 
+r300_ss = ss.source_set()
+r300_ss.add(files(
+  'ati_r300.c',
+  'ati_r300_2d.c',
+  'ati_r300_cp.c',
+  'r300/r300_draw.c',
+  'r300/r300_msl.c',
+  'r300/r300_pvs.c',
+  'r300/r300_soft.c',
+  'r300/r300_tex.c',
+  'r300/r300_us.c',
+), pixman)
+if host_os == 'darwin'
+  r300_ss.add(files('r300/r300_metal.m'),
+              dependency('appleframeworks', modules: ['Foundation', 'Metal']))
+endif
+system_ss.add_all(when: 'CONFIG_ATI_R300', if_true: r300_ss)
+
 system_ss.add(when: 'CONFIG_ATI_VGA', if_true: [files('ati.c', 'ati_2d.c', 'ati_dbg.c'), pixman])
 
 system_ss.add(when: [pvg, 'CONFIG_MAC_PVG_PCI'],     if_true: [files('apple-gfx.m', 'apple-gfx-pci.m')])

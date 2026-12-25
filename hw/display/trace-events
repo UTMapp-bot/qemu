@@ -227,3 +227,17 @@ apple_gfx_iosfc_unmap_memory(void *a, void *b, void *c, void *d, void *e, void *
 apple_gfx_iosfc_unmap_memory_region(void* mem, void *region) "unmapping @ %p from memory region %p"
 apple_gfx_iosfc_raise_irq(uint32_t vector) "vector=0x%x"
 
+
+# ati_r300.c
+ati_r300_mmio_read(uint64_t addr, unsigned size, uint32_t val) "0x%04"PRIx64" size %u -> 0x%x"
+ati_r300_mmio_write(uint64_t addr, unsigned size, uint64_t val) "0x%04"PRIx64" size %u <- 0x%"PRIx64
+ati_r300_mode(uint32_t width, uint32_t height, uint32_t bpp, uint32_t off, uint32_t pitch) "%ux%u %u bpp at 0x%x, pitch %u"
+
+# ati_r300_2d.c
+ati_r300_blt(uint32_t gmc, uint32_t src_off, int src_x, int src_y, uint32_t dst_off, int dst_x, int dst_y, uint32_t width, uint32_t height) "gmc 0x%08x src 0x%x %d,%d dst 0x%x %d,%d size %ux%u"
+
+# ati_r300_cp.c
+ati_r300_packet3(unsigned op, uint32_t len) "op 0x%02x, %u dwords"
+ati_r300_draw(uint32_t vf, uint32_t off, uint32_t pitch, uint32_t fmt, uint32_t tris, uint32_t lines) "vf_cntl 0x%08x target 0x%x, pitch 0x%08x, format 0x%04x, %u triangle and %u line indices"
+ati_r300_texture(int unit, uint32_t off, uint32_t fmt0, uint32_t fmt1, uint32_t pitch) "%d: offset 0x%08x format 0x%08x 0x%08x pitch %u"
+ati_r300_draw_skipped(uint32_t vf, const char *why) "vf_cntl 0x%08x: %s"
