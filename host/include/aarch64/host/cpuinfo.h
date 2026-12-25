@@ -14,6 +14,7 @@
 #define CPUINFO_BTI             (1u << 5)
 #define CPUINFO_CSSC            (1u << 6)
 #define CPUINFO_LRCPC           (1u << 7)
+#define CPUINFO_SHA             (1u << 8)  /* SHA1 and SHA256 */
 
 /* Initialized with a constructor. */
 extern unsigned cpuinfo;

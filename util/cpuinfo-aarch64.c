@@ -72,6 +72,7 @@ unsigned __attribute__((constructor)) cpuinfo_init(void)
     info |= (hwcap & HWCAP_USCAT ? CPUINFO_LSE2 : 0);
     info |= (hwcap & HWCAP_AES ? CPUINFO_AES : 0);
     info |= (hwcap & HWCAP_PMULL ? CPUINFO_PMULL : 0);
+    info |= ((hwcap & HWCAP_SHA1) && (hwcap & HWCAP_SHA2) ? CPUINFO_SHA : 0);
 #ifdef HWCAP_LRCPC
     info |= (hwcap & HWCAP_LRCPC ? CPUINFO_LRCPC : 0);
 #endif
@@ -85,6 +86,10 @@ unsigned __attribute__((constructor)) cpuinfo_init(void)
     info |= sysctl_for_bool("hw.optional.arm.FEAT_LSE2") * CPUINFO_LSE2;
     info |= sysctl_for_bool("hw.optional.arm.FEAT_AES") * CPUINFO_AES;
     info |= sysctl_for_bool("hw.optional.arm.FEAT_PMULL") * CPUINFO_PMULL;
+    if (sysctl_for_bool("hw.optional.arm.FEAT_SHA1") &&
+        sysctl_for_bool("hw.optional.arm.FEAT_SHA256")) {
+        info |= CPUINFO_SHA;
+    }
     info |= sysctl_for_bool("hw.optional.arm.FEAT_BTI") * CPUINFO_BTI;
     info |= sysctl_for_bool("hw.optional.arm.FEAT_CSSC") * CPUINFO_CSSC;
     info |= sysctl_for_bool("hw.optional.arm.FEAT_LRCPC") * CPUINFO_LRCPC;
@@ -107,6 +112,10 @@ unsigned __attribute__((constructor)) cpuinfo_init(void)
         }
         if (ID_AA64ISAR0_AES(isar0) >= ID_AA64ISAR0_AES_PMULL) {
             info |= CPUINFO_PMULL;
+        }
+        if (ID_AA64ISAR0_SHA1(isar0) >= ID_AA64ISAR0_SHA1_BASE &&
+            ID_AA64ISAR0_SHA2(isar0) >= ID_AA64ISAR0_SHA2_BASE) {
+            info |= CPUINFO_SHA;
         }
     }
 
