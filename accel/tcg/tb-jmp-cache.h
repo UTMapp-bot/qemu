@@ -44,7 +44,6 @@ typedef struct CPUJumpCache {
         TranslationBlock *tb;
         vaddr pc;
     } array[TB_JMP_CACHE_SIZE];
-#ifdef CONFIG_TCG_THREADED_INTERPRETER
     /*
      * A bit for each TB_JMP_CACHE_GROUP entries, set if any may be in use: most
      * are not when the cache is flushed, which some guests do for every change
@@ -52,8 +51,7 @@ typedef struct CPUJumpCache {
      * while it does not run.
      */
 #define TB_JMP_CACHE_GROUP 128
-    uint64_t used[TB_JMP_CACHE_SIZE / TB_JMP_CACHE_GROUP / 64];
-#endif
+    uint64_t used[DIV_ROUND_UP(TB_JMP_CACHE_SIZE / TB_JMP_CACHE_GROUP, 64)];
 } CPUJumpCache;
 
 /* Whether entry @h holds a TB that has since been invalidated. */
@@ -84,11 +82,9 @@ static inline void tb_jmp_cache_insert(CPUJumpCache *jc, uint32_t h,
         jc->array[h ^ 1].pc = jc->array[h].pc;
         qatomic_set(&jc->array[h ^ 1].tb, qatomic_read(&jc->array[h].tb));
     }
-#ifdef CONFIG_TCG_THREADED_INTERPRETER
     /* Both ways are in the same group. */
     jc->used[h / TB_JMP_CACHE_GROUP / 64] |=
         1ull << (h / TB_JMP_CACHE_GROUP % 64);
-#endif
     jc->array[h].pc = pc;
     qatomic_set(&jc->array[h].tb, tb);
 }
@@ -96,7 +92,6 @@ static inline void tb_jmp_cache_insert(CPUJumpCache *jc, uint32_t h,
 /* Remove everything. */
 static inline void tb_jmp_cache_clear(CPUJumpCache *jc)
 {
-#ifdef CONFIG_TCG_THREADED_INTERPRETER
     for (int w = 0; w < ARRAY_SIZE(jc->used); w++) {
         for (uint64_t used = jc->used[w]; used; used &= used - 1) {
             int first = (w * 64 + ctz64(used)) * TB_JMP_CACHE_GROUP;
@@ -107,11 +102,6 @@ static inline void tb_jmp_cache_clear(CPUJumpCache *jc)
         }
         jc->used[w] = 0;
     }
-#else
-    for (int i = 0; i < TB_JMP_CACHE_SIZE; i++) {
-        qatomic_set(&jc->array[i].tb, NULL);
-    }
-#endif
 }
 
 #endif /* ACCEL_TCG_TB_JMP_CACHE_H */
