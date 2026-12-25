@@ -4625,7 +4625,8 @@ foreach target : target_dirs
         get_option('bindir') / exe_name,
         meson.current_source_dir() / icon
       ]
-      if 'CONFIG_HVF' in config_target
+      if 'CONFIG_HVF' in config_target or \
+         (hvdbt.found() and target == 'x86_64-softmmu')
         entitlements = 'accel/hvf/entitlements.plist'
         build_input += files(entitlements)
         install_input += meson.current_source_dir() / entitlements
@@ -4977,6 +4978,9 @@ if have_system
   summary_info += {'KVM support':       config_all_accel.has_key('CONFIG_KVM')}
   summary_info += {'Nitro support':     config_all_accel.has_key('CONFIG_NITRO')}
   summary_info += {'HVF support':       config_all_accel.has_key('CONFIG_HVF')}
+  if host_os == 'darwin' and host_arch == 'aarch64'
+    summary_info += {'TCG hybrid x86':  hvdbt.found()}
+  endif
   summary_info += {'WHPX support':      config_all_accel.has_key('CONFIG_WHPX')}
   summary_info += {'NVMM support':      config_all_accel.has_key('CONFIG_NVMM')}
   summary_info += {'MSHV support':      config_all_accel.has_key('CONFIG_MSHV')}

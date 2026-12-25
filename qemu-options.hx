@@ -245,6 +245,7 @@ DEF("accel", HAS_ARG, QEMU_OPTION_accel,
     "                igd-passthru=on|off (enable Xen integrated Intel graphics passthrough, default=off)\n"
     "                kernel-irqchip=on|off|split controls accelerated irqchip support (default=on)\n"
     "                kvm-shadow-mem=size of KVM shadow MMU in bytes\n"
+    "                hybrid=on|off (run x86-64 code in a VM of an Apple silicon host, default=off)\n"
     "                one-insn-per-tb=on|off (one guest instruction per TCG translation block)\n"
     "                split-wx=on|off (enable TCG split w^x mapping)\n"
     "                tb-size=n (TCG translation block cache size)\n"
@@ -275,6 +276,17 @@ SRST
 
     ``kvm-shadow-mem=size``
         Defines the size of the KVM shadow MMU.
+
+    ``hybrid=on|off``
+        On macOS 15 or later on Apple silicon, runs the 64-bit kernel of an
+        x86-64 guest and its processes in an engine that uses
+        Hypervisor.framework, which is much faster. TCG still runs the
+        firmware, and the instructions the engine does not know. The guest CPU
+        does not have SMAP, MPX, UMIP, PKU, PKS, LA57, APX, ADX and SHA-NI
+        then, but it can have PCID and INVPCID. So a snapshot can only be
+        loaded with the same setting. During a live migration the guest runs
+        on TCG. It needs ``thread=multi``. If something is missing QEMU prints
+        a warning, and the guest runs on TCG.
 
     ``one-insn-per-tb=on|off``
         Makes the TCG accelerator put only one guest instruction into
