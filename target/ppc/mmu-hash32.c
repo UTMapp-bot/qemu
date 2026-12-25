@@ -305,6 +305,32 @@ static hwaddr ppc_hash32_htab_lookup(PowerPCCPU *cpu,
     return pte_offset;
 }
 
+/*
+ * Code and data have BATs of their own, but share an entry in QEMU's TLB. For
+ * one made for the access, return the part of prot which is also right for the
+ * other kind: that has the same translation, or it has none by a BAT either.
+ */
+static int hash32_other_bats(PowerPCCPU *cpu, vaddr eaddr, hwaddr raddr,
+                             MMUAccessType access_type, bool by_bat, int prot,
+                             int mmu_idx)
+{
+    bool ifetch = access_type == MMU_INST_FETCH;
+    int others = ifetch ? PAGE_READ | PAGE_WRITE : PAGE_EXEC;
+    int bat_prot = 0;
+    hwaddr bat_raddr = ppc_hash32_bat_lookup(cpu, eaddr, ifetch ? MMU_DATA_LOAD
+                                                         : MMU_INST_FETCH,
+                                             &bat_prot, mmu_idx);
+
+    if (bat_raddr == -1) {
+        return by_bat ? prot & ~others : prot;
+    }
+    prot &= ~others;
+    if (bat_raddr == (raddr & TARGET_PAGE_MASK)) {
+        prot |= bat_prot & others;
+    }
+    return prot;
+}
+
 bool ppc_hash32_xlate(PowerPCCPU *cpu, vaddr eaddr, MMUAccessType access_type,
                       hwaddr *raddrp, int *psizep, int *protp, int mmu_idx,
                       bool guest_visible)
@@ -351,6 +377,8 @@ bool ppc_hash32_xlate(PowerPCCPU *cpu, vaddr eaddr, MMUAccessType access_type,
                 return false;
             }
             *raddrp = raddr;
+            *protp = hash32_other_bats(cpu, eaddr, raddr, access_type, true,
+                                       *protp, mmu_idx);
             return true;
         }
     }
@@ -439,11 +467,16 @@ bool ppc_hash32_xlate(PowerPCCPU *cpu, vaddr eaddr, MMUAccessType access_type,
             prot &= ~PAGE_WRITE;
         }
     }
-    *protp = prot;
 
     /* 9. Determine the real address from the PTE */
     *raddrp = pte.pte1 & HPTE32_R_RPN;
     *raddrp &= TARGET_PAGE_MASK;
     *raddrp |= eaddr & ~TARGET_PAGE_MASK;
+
+    if (env->nb_BATs != 0) {
+        prot = hash32_other_bats(cpu, eaddr, *raddrp, access_type, false, prot,
+                                 mmu_idx);
+    }
+    *protp = prot;
     return true;
 }
