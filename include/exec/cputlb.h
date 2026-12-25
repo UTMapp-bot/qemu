@@ -165,6 +165,62 @@ void tlb_flush_page_by_mmuidx_all_cpus_synced(CPUState *cpu, vaddr addr,
                                               MMUIdxMap idxmap);
 
 /**
+ * tlb_switch_asid:
+ * @cpu: CPU that changes to another address space
+ * @idxmap: bitmap of the MMU indexes whose entries depend on it, which must
+ *          be the same in every call
+ * @old: the address space that the entries now in the TLB belong to
+ * @new: the one that those added from now on will belong to
+ *
+ * For a guest whose TLB entries are tagged with an address space identifier,
+ * so that it does not flush the TLB when it changes from one to another. Ours
+ * are not, and would have to be flushed. This puts them aside instead, along
+ * with the jump cache, and takes up those of @new again, if they are among the
+ * last few put aside.
+ *
+ * What flushes a page or a range of @cpu's TLB also does so in the entries put
+ * aside, whichever address space they belong to; and what flushes all of an MMU
+ * index drops them, but for tlb_flush_asid(). If the address space changes in
+ * another way, that must flush the MMU indexes of @idxmap.
+ *
+ * An address space is up to two identifiers of 16 bits.
+ */
+void tlb_switch_asid(CPUState *cpu, MMUIdxMap idxmap, uint32_t old,
+                     uint32_t new);
+
+/**
+ * tlb_flush_asid:
+ * @cpu: CPU whose TLB should be flushed
+ * @idxmap: as for tlb_switch_asid()
+ * @asid: an identifier
+ *
+ * Flush all entries, for the specified MMU indexes, of address spaces that have
+ * the identifier @asid.
+ */
+void tlb_flush_asid(CPUState *cpu, MMUIdxMap idxmap, uint16_t asid);
+
+/**
+ * tlb_flush_asid_all_cpus_synced:
+ * @cpu: Originating CPU of the flush
+ * @idxmap: as for tlb_switch_asid()
+ * @asid: an identifier
+ *
+ * The same for all CPUs. When this function returns, no CPUs will subsequently
+ * perform translations using the flushed TLBs.
+ */
+void tlb_flush_asid_all_cpus_synced(CPUState *cpu, MMUIdxMap idxmap,
+                                    uint16_t asid);
+
+/**
+ * tlb_drop_contexts:
+ * @cpu: CPU that is the current one, or does not run
+ *
+ * Forget all entries, also of the jump cache, that tlb_switch_asid() has put
+ * aside.
+ */
+void tlb_drop_contexts(CPUState *cpu);
+
+/**
  * tlb_flush_by_mmuidx:
  * @cpu: CPU whose TLB should be flushed
  * @wait: If true ensure synchronisation by exiting the cpu_loop
@@ -227,6 +283,10 @@ void tlb_flush_range_by_mmuidx_all_cpus_synced(CPUState *cpu,
                                                MMUIdxMap idxmap,
                                                unsigned bits);
 #else
+static inline void tlb_switch_asid(CPUState *cpu, MMUIdxMap idxmap,
+                                   uint32_t old, uint32_t new)
+{
+}
 static inline void tlb_flush_page(CPUState *cpu, vaddr addr)
 {
 }
