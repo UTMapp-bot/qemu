@@ -48,6 +48,27 @@ tests += {
   }
 }
 
+tests += {
+  'paging.c': {
+    'cflags': cflags + ['-mno-sse', '-mno-red-zone', '-fno-pie', '-no-pie'],
+    # With one CPU TCG does atomic accesses as a read and a write.
+    'qemu_args': ['-cpu', 'max', '-smp', '2'] + qemu_def_args,
+  }
+}
+if hvdbt.found()
+  # The engine has other code for one CPU than for several.
+  foreach cpus: ['1', '2']
+    tests += {
+      'paging.c': {
+        'test_name': 'paging-hybrid-' + cpus,
+        'qemu_args': ['-accel', 'tcg,hybrid=on', '-cpu', 'max',
+                      '-smp', cpus] + qemu_def_args,
+        'wrapper': [prog_run_or_skip, 'hybrid=on has no effect'],
+      }
+    }
+  endforeach
+endif
+
 if 'qemu-system-x86_64' in emulators
   tcg_tests += {
     'x86_64-softmmu': {

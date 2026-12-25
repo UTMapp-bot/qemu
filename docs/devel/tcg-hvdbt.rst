@@ -345,4 +345,7 @@ Tests
 
 * ``tests/unit/test-hvdbt-translate.c``: what the rest relies on in the output
   of the translator, for random bytes.
+* ``tests/tcg/x86_64/system/paging.c``: rights, privilege levels, invalidation
+  and code that changes, compared with the architecture.  It runs with and
+  without the engine.
 * ``tests/functional/x86_64/test_tuxrun.py`` boots Linux with it.
