@@ -118,6 +118,8 @@ void x86_cpu_do_interrupt(CPUState *cs)
     if (cs->exception_index == EXCP_VMEXIT) {
         assert(env->old_exception == -1);
         do_vmexit(env);
+    } else if (cs->exception_index >= EXCP_HARDIRQ) {
+        do_interrupt_x86_hardirq(env, cs->exception_index & 0xff, 1);
     } else {
         do_interrupt_all(cpu, cs->exception_index,
                          env->exception_is_int,

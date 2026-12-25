@@ -11,7 +11,8 @@
 #
 # SPDX-License-Identifier: GPL-2.0-or-later
 
-from qemu_test import Asset, skipIfMissingEnv
+from qemu_test import (Asset, skipIfMissingEnv, skipIfNotMachine,
+                       skipUnlessOperatingSystem)
 from qemu_test.tuxruntest import TuxRunBaselineTest
 
 class TuxRunX86Test(TuxRunBaselineTest):
@@ -37,6 +38,27 @@ class TuxRunX86Test(TuxRunBaselineTest):
                            rootfs_asset=self.ASSET_X86_64_ROOTFS,
                            drive="driver=ide-hd,bus=ide.0,unit=0",
                            accel="tcg")
+
+    # The engine of target/i386/tcg/hvdbt
+    @skipUnlessOperatingSystem('Darwin')
+    @skipIfNotMachine('arm64')
+    def test_x86_64_hybrid(self):
+        self.require_accelerator("tcg")
+
+        self.set_machine('q35')
+        self.cpu="Skylake-Client"
+        self.root='sda'
+        self.wait_for_shutdown=False
+        self.vm.add_args('-smp', '4', '-trace', 'hvdbt_start')
+        self.common_tuxrun(kernel_asset=self.ASSET_X86_64_KERNEL,
+                           rootfs_asset=self.ASSET_X86_64_ROOTFS,
+                           drive="driver=ide-hd,bus=ide.0,unit=0",
+                           accel="tcg,hybrid=on")
+        # That is no error, but then this was only TCG.
+        log = self.vm.get_log() or ''
+        if 'hybrid=on has no effect' in log:
+            self.skipTest('the engine is not available on this host')
+        self.assertIn('hvdbt_start', log)
 
     def test_x86_64_kvm(self):
         self.require_accelerator("kvm")
