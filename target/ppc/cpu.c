@@ -276,5 +276,6 @@ void ppc_store_fpscr(CPUPPCState *env, target_ulong val)
     set_float_rebias_underflow(FP_UE & env->fpscr, &env->fp_status);
     if (tcg_enabled()) {
         fpscr_set_rounding_mode(env);
+        hreg_update_fp_host_hflag(env);
     }
 }

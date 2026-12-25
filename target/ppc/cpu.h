@@ -874,6 +874,7 @@ enum {
     HFLAGS_PMC_OTHER = 18, /* PMC other than PMC5-6 is enabled */
     HFLAGS_INSN_CNT = 19, /* PMU instruction count enabled */
     HFLAGS_BHRB_ENABLE = 20, /* Summary flag for enabling BHRB */
+    HFLAGS_FP_HOST = 21, /* FPSCR state allows FP on the host's FPU */
     HFLAGS_VSX = 23, /* MSR_VSX if cpu has VSX */
     HFLAGS_VR = 25,  /* MSR_VR if cpu has VRE */
 
@@ -1318,6 +1319,7 @@ typedef enum PPCDeferredFpOp {
 
 typedef struct PPCDeferredFp {
     uint64_t a, b, c;           /* the operands, a * b + c for fmadd */
+    uint64_t scratch;           /* moves values between host registers */
     union {
         uint32_t word;          /* 0: nothing is pending */
         struct {
