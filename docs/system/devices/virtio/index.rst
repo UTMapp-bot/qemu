@@ -20,6 +20,7 @@ can also be off-loaded to an external process via :ref:`vhost user
 .. toctree::
    :maxdepth: 1
 
+   virtio-fs.rst
    virtio-gpu.rst
    virtio-pmem.rst
    virtio-snd.rst
