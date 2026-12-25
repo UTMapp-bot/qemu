@@ -6919,6 +6919,11 @@ static void ppc_cpu_realize(DeviceState *dev, Error **errp)
     PowerPCCPUClass *pcc = POWERPC_CPU_GET_CLASS(cpu);
     Error *local_err = NULL;
 
+#ifdef CONFIG_TCG
+    /* This is before ppc_translate_init() is called for the first CPU. */
+    ppc_translate_spe |= !!(env->insns_flags &
+                            (PPC_SPE | PPC_SPE_SINGLE | PPC_SPE_DOUBLE));
+#endif
     cpu_common_realize(cs, &local_err);
     if (local_err != NULL) {
         error_propagate(errp, local_err);
