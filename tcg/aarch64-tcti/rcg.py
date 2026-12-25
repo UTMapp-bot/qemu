@@ -707,8 +707,9 @@ class Body:
 
     def load128(self, lo, hi, addr, aligned):
         """ lo and hi = the 16 bytes of guest memory at addr, with one
-        LDP, as in TCTI's qemu_ld_i128 gadgets. The translator requires
-        LSE2, which makes an aligned LDP single-copy atomic. aligned
+        LDP, as in TCTI's qemu_ld_i128 gadgets. That is single-copy
+        atomic if it is aligned and the host has LSE2, which
+        tcg_rich_access() requires for a MemOp that asks for it. aligned
         says the access must be on a 16-byte boundary: one that is not goes
         to the helper, which raises the fault. The ordered twin orders it
         before what follows with DMB ISHLD, as those gadgets do. """

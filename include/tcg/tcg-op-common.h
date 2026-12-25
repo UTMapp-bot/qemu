@@ -122,7 +122,7 @@ bool tcg_gen_rich_mo(TCGBar type);
  *         slow path, whose helper raises a fault for it or takes care of its
  *         atomicity
  *
- * An access needs LSE2 if it is of 16 bytes.
+ * An access needs LSE2 if all of 16 bytes have to be single-copy atomic.
  */
 bool tcg_rich_access(MemOp memop, bool *align);
 
