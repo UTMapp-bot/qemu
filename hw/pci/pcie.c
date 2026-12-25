@@ -603,6 +603,10 @@ static void pcie_unplug_device(PCIBus *bus, PCIDevice *dev, void *opaque)
         dev->qdev.pending_deleted_event = false;
         return;
     }
+    if (!DEVICE_GET_CLASS(dev)->hotpluggable) {
+        /* The guest switches the slot off, which is not ours to refuse. */
+        return;
+    }
     hotplug_handler_unplug(hotplug_ctrl, DEVICE(dev), &error_abort);
     object_unparent(OBJECT(dev));
 }
