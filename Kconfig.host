@@ -2,6 +2,9 @@
 # down to Kconfig.  See also kconfig_external_symbols in
 # meson.build: these two need to be kept in sync.
 
+config DARWIN
+    bool
+
 config LINUX
     bool
 
