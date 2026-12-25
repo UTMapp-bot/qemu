@@ -41,12 +41,14 @@ enum {
 
 /*
  * What a gadget does to guest memory, and whether the next one in its array
- * is its twin that keeps the guest's memory order by itself.
+ * is its twin that keeps the guest's memory order by itself. RCG_PURE is
+ * TCG_RICH_PURE.
  */
 enum {
     RCG_LOAD = 1,
     RCG_STORE = 2,
     RCG_HAS_ORDERED = 4,
+    RCG_PURE = 8,
 };
 
 /*
@@ -224,8 +226,14 @@ static inline void rcg_gen_ordered(const RCGGadget *g, const RCGInsn *r,
     uint64_t words[RCG_MAX_WORDS + RCG_TABLE_WORDS];
     unsigned nb = rcg_pack_words(g, r, words);
 
-    tcg_gen_rich(g->gadget, words, nb,
-                 g->access || r->raises ? TCG_RICH_MAY_FAULT : 0,
+    unsigned flags = 0;
+
+    if (g->access & RCG_PURE) {
+        flags = TCG_RICH_PURE;
+    } else if ((g->access & (RCG_LOAD | RCG_STORE)) || r->raises) {
+        flags = TCG_RICH_MAY_FAULT;
+    }
+    tcg_gen_rich(g->gadget, words, nb, flags,
                  (TCGTemp **)r->outs, r->nb_outs,
                  (TCGTemp **)r->ins, r->nb_ins);
     trace_rcg_insn(pc, g->gadget);
