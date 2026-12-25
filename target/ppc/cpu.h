@@ -1322,6 +1322,8 @@ struct CPUArchState {
     /* when a memory exception occurs, the access type is stored here */
     int access_type;
 
+    uint32_t hflags;       /* with MSR's bits, see hreg_compute_hflags() */
+
     /* For SMT processors */
     bool has_smt_siblings;
     int core_index;
@@ -1436,7 +1438,6 @@ struct CPUArchState {
 #endif
 
     /* These resources are used only in TCG */
-    uint32_t hflags;
     target_ulong hflags_compat_nmsr; /* for migration compatibility */
 
     /* Power management */
