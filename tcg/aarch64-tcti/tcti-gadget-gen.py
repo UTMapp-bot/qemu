@@ -681,8 +681,9 @@ def tb_entry(code):
         "5:",
     )
 
-def lookup_gadget(name, predict):
-    """ A lookup gadget: lookup_tb, or with predict lookup_tb_predict. """
+def lookup_gadget(name, predict, pc32):
+    """ A lookup gadget: lookup_tb, or with predict lookup_tb_predict. pc32
+    is the key's field of that name. """
     if predict:
         start = (
             "ldp x27, x16, [x28], #16",
@@ -706,6 +707,7 @@ def lookup_gadget(name, predict):
         start = ("ldp x27, x16, [x28], #16",)
         hit = ("ldr x0, [x2, %[tb_tc_ptr]]",)
         result = "mov x0, x27"
+    r = "w" if pc32 else "x"
     simple(name,
         *start,
         # The key's fields in pairs, and what they say of env: the state's
@@ -717,7 +719,7 @@ def lookup_gadget(name, predict):
         "ldr w1, [x14, x1]",
         "ldr w2, [x14, x2]",
         "ldr w6, [x14, x6]",
-        "ldr x8, [x14, x8]",
+        f"ldr {r}8, [x14, x8]",
         "and w4, w1, w4",
         "and w2, w2, w3",
         "and w6, w6, w7",
@@ -727,7 +729,8 @@ def lookup_gadget(name, predict):
         "ldp x3, x4, [x16, %[lk_cs_base]]",
         "b.ne 9f",
         "and x8, x8, x3",
-        "ldr x4, [x14, x4]",
+        f"ldr {r}4, [x14, x4]",
+        *(["add w4, w4, w8"] if pc32 else []),
         # The TB's cflags, the jump cache, breakpoints, and the log bits that
         # want each TB.
         "ldp x5, x6, [x16, %[lk_cflags]]",
@@ -788,8 +791,9 @@ def lookup_gadget(name, predict):
             '[exit_check_size] "i" (TCTI_EXIT_CHECK_SIZE)',
         ]))
 
-lookup_gadget("lookup_tb", predict=False)
-lookup_gadget("lookup_tb_predict", predict=True)
+for suffix, pc32 in (("", False), ("32", True)):
+    lookup_gadget(f"lookup_tb{suffix}", predict=False, pc32=pc32)
+    lookup_gadget(f"lookup_tb{suffix}_predict", predict=True, pc32=pc32)
 
 # The inline float fast path (tcg/tcg-inline-fp.h): a registered SSE float
 # helper's operation done here on NEON, under the conditions that make it
