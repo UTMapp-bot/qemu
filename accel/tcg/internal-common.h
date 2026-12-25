@@ -152,6 +152,22 @@ void page_table_config_init(void);
 #endif
 
 #ifndef CONFIG_USER_ONLY
+/*
+ * Whether a TB stores to can_do_io, so that I/O that is not in its last insn is
+ * noticed. TCTI does without, as the two stores are two more dispatches in
+ * every TB: cpu_io_allowed() then finds the answer when there is I/O. icount
+ * needs can_do_io itself.
+ */
+static inline bool tb_tracks_can_do_io(uint32_t cflags)
+{
+#ifdef CONFIG_TCG_THREADED_INTERPRETER
+    return cflags & CF_USE_ICOUNT;
+#else
+    return true;
+#endif
+}
+
+bool cpu_io_allowed(CPUState *cpu, uintptr_t retaddr);
 G_NORETURN void cpu_io_recompile(CPUState *cpu, uintptr_t retaddr);
 #endif /* CONFIG_USER_ONLY */
 

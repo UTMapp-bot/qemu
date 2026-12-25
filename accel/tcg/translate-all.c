@@ -567,6 +567,29 @@ void tb_check_watchpoint(CPUState *cpu, uintptr_t retaddr)
 
 #ifndef CONFIG_USER_ONLY
 /*
+ * Whether the access at retaddr may do I/O: only the last insn of a TB may,
+ * so that I/O which changes the memory map is not followed by insns of the
+ * same TB. If the TB does not keep can_do_io, this is found from its search
+ * data. The tail of a TB after its last insn counts as that insn, and an
+ * access not made from a TB may always do I/O, as when can_do_io is set on
+ * leaving a TB.
+ */
+bool cpu_io_allowed(CPUState *cpu, uintptr_t retaddr)
+{
+    TranslationBlock *tb;
+    uint64_t data[INSN_START_WORDS];
+
+    if (tb_tracks_can_do_io(cpu->tcg_cflags)) {
+        return cpu->neg.can_do_io;
+    }
+    if (!retaddr) {
+        return true;
+    }
+    tb = tcg_tb_lookup(retaddr);
+    return !tb || cpu_unwind_data_from_tb(tb, retaddr, data) <= 1;
+}
+
+/*
  * Instructions doing device I/Os must happen at the end
  * of the TB as they can change system state affecting following
  * instructions. When we detect mid-block IO we trigger a re-compile
