@@ -31,7 +31,7 @@ from rcg import A, ADDR, B, R, T, w  # noqa: E402
 # offset: the field of CPUPPCState. The translator learns from the table which
 # of them a gadget reads and writes.
 STATE = ("so", "ov", "ov32", "ca", "ca32", "ctr", "lr", "nip", "xer", "cfar",
-         "access_type")
+         "fpscr", "access_type")
 CRFS = tuple(f"crf{i}" for i in range(8))
 
 
@@ -40,17 +40,22 @@ class Gadget(rcg.Gadget):
 
     body    a function that writes it with a Body
     narrow  whether it is the _n one
-    access  the ACCESS_* that a fault of its reports """
+    access  the ACCESS_* that a fault of its reports
+    calls   whether it may call a helper of the target's, which can raise an
+            exception and change FPSCR """
 
     body = None
     narrow = False
     access = None
+    calls = False
 
-    def __init__(self, name, words, body, narrow=False, access=None, **kw):
+    def __init__(self, name, words, body, narrow=False, access=None,
+                 calls=False, **kw):
         super().__init__(name + ("_n" if narrow else ""), words, **kw)
         self.body = body
         self.narrow = narrow
         self.access = access
+        self.calls = calls
 
 
 class Body(rcg.Body):
@@ -58,6 +63,7 @@ class Body(rcg.Body):
     the guest, target_ulong, and mode that of the mode the CPU is in. """
 
     bits = 32
+    helper_prefix = "target_ppc_helper_"
 
     @property
     def mode(self):
@@ -735,13 +741,279 @@ def store(width, bswap):
     return body
 
 
+# Floating point
+#
+# The host's FPU gives what softfloat gives, and leaves nothing to tell FPSCR
+# but FPRF and FI, if FPSCR is as CPUPPCState.fp_host says and the result is
+# normal. The gadgets then record the instruction in fp_deferred, from which
+# FPSCR is worked out if it is ever read. In any other case, a helper does the
+# instruction the way that TCG's ops do.
+
+def get_fprs(g, *words):
+    """ d0 and on = the FPRs. """
+    for i, word in enumerate(words):
+        g.emit(f"ldr d{i}, [{g.env}, {g.word(word)}]")
+
+
+def put_fpr(g, value):
+    """ The FPR = the x or d register value, and the rest of its VSR = 0. """
+    zero = "xzr"
+    if value[0] == "d":
+        zero = "d16"
+        g.emit("movi d16, #0")
+    g.emit(f"add {T}, {g.env}, {g.word('fd')}", f"stp {zero}, {value}, [{T}]")
+
+
+class Slow:
+    """ The slow path of an FP gadget, which calls the helper, with args for
+    x1 and on, and leaves the rest of the gadget out. """
+
+    def __init__(self, g, helper, args):
+        self.g, self.helper, self.args = g, helper, args
+        self.label, self.join = g._labels()
+
+    def check_state(self, bit=0):
+        """ To the slow path unless FPSCR allows arithmetic on the host's
+        FPU, or, for bit 1, comparisons. """
+        self.g.emit(f"ldr {w(T)}, [{self.g.env}, %[fp_host]]",
+                    f"tbz {w(T)}, #{bit}, {self.label}f")
+
+    def on(self, cond):
+        self.g.emit(f"b.{cond} {self.label}f")
+
+    def end(self):
+        self.g.emit(f"{self.join}:")
+        self.g.call_helper(self.label, self.join, self.helper, self.args,
+                           raises=True)
+
+
+def fp_slow(g, op, nb):
+    """ That of an instruction with nb operands which sets an FPR. """
+    return Slow(g, "rcg_fp",
+                [f"mov w1, %[{op}]", f"mov w2, {w(g.word('fd'))}",
+                 *(f"mov w{3 + i}, {w(g.word(f's{i + 1}'))}"
+                   for i in range(nb))])
+
+
+def defer(g, op, nb):
+    """ Records the instruction with its operands from d0 on. """
+    g.emit(f"add {T}, {g.env}, %[fp_deferred]",
+           f"str d0, [{T}]" if nb == 1 else f"stp d0, d1, [{T}]",
+           *([f"str d2, [{T}, #16]"] if nb == 3 else []),
+           f"mov {w(A)}, %[{op}]", f"str {w(A)}, [{T}, %[deferred_word]]")
+
+
+def round_single(g, slow):
+    """ Rounds d3, which is the result of a double operation, to single.
+    Rounding twice gives what rounding once does unless the first ends half
+    way between two singles. The range is that where no single is tiny or
+    overflows, but for its ends: what has the least exponent of a normal
+    single may have been tiny before it was rounded, which sets UX. """
+    g.emit(f"fmov {R}, d3",
+           f"ubfx {T}, {R}, #52, #11", f"sub {w(T)}, {w(T)}, #0x382",
+           f"cmp {w(T)}, #0xfc")
+    slow.on("hs")
+    g.emit(f"lsl {T}, {R}, #35", f"negs {T}, {T}")
+    slow.on("vs")
+    g.emit("fcvt s3, d3", "fcvt d3, s3")
+
+
+def check_double(g, slow, tiny_is_exact=False):
+    """ To the slow path if d3 is an infinity or a NaN, or could have been
+    tiny before rounding, as one with the least exponent may. A sum that is
+    tiny is exact. """
+    g.emit(f"fmov {R}, d3", f"ubfx {T}, {R}, #52, #11")
+    if tiny_is_exact:
+        g.emit(f"cmp {w(T)}, #0x7ff")
+        slow.on("eq")
+    else:
+        g.emit(f"sub {w(T)}, {w(T)}, #2", f"cmp {w(T)}, #0x7fc")
+        slow.on("hi")
+
+
+def fp_arith(op, nb, insn, single=False, tiny_is_exact=False):
+    """ insn are the lines that make d3 of d0 to d2. """
+    def body(g):
+        slow = fp_slow(g, op, nb)
+        get_fprs(g, *("s1", "s2", "s3")[:nb])
+        slow.check_state()
+        g.emit(*insn)
+        if single:
+            round_single(g, slow)
+        else:
+            check_double(g, slow, tiny_is_exact)
+        defer(g, op, nb)
+        put_fpr(g, "d3")
+        slow.end()
+    return body
+
+
+def frsqrte(op, insn, single=False):
+    """ Of an operand that is positive and finite. """
+    def body(g):
+        slow = fp_slow(g, op, 1)
+        get_fprs(g, "s1")
+        slow.check_state()
+        g.emit(f"fmov {A}, d0", f"cbz {A}, {slow.label}f",
+               f"lsr {T}, {A}, #52", f"cmp {w(T)}, #0x7ff")
+        slow.on("hs")
+        g.emit(*insn)
+        if single:
+            round_single(g, slow)
+        defer(g, op, 1)
+        put_fpr(g, "d3")
+        slow.end()
+    return body
+
+
+def fcfid(g):
+    slow = fp_slow(g, "fp_fcfid", 1)
+    slow.check_state()
+    get_fprs(g, "s1")
+    g.emit("scvtf d3, d0")
+    defer(g, "fp_fcfid", 1)
+    put_fpr(g, "d3")
+    slow.end()
+
+
+def fcti(op, insn, limit):
+    """ limit is the exponent from which numbers may be out of range. This
+    sets FI but not FPRF. """
+    def body(g):
+        slow = fp_slow(g, op, 1)
+        slow.check_state()
+        get_fprs(g, "s1")
+        g.emit(f"fmov {A}, d0", f"ubfx {T}, {A}, #52, #11",
+               f"cmp {w(T)}, #{limit:#x}")
+        slow.on("hs")
+        g.emit(f"{insn} {R}, d0", f"scvtf d1, {R}", "fcmp d1, d0",
+               f"cset {w(A)}, ne", f"orr {w(A)}, {w(A)}, #0x10",
+               f"add {T}, {g.env}, %[fp_deferred]",
+               f"strb {w(A)}, [{T}, %[deferred_fi]]")
+        put_fpr(g, R)
+        slow.end()
+    return body
+
+
+def fcmp(ordered):
+    """ FPCC gets what the CR field does, and FI is cleared. """
+    def body(g):
+        slow = Slow(g, "rcg_fcmp",
+                    [f"mov w1, #{int(ordered)}", f"mov w2, {w(g.word('crd'))}",
+                     f"mov w3, {w(g.word('s1'))}",
+                     f"mov w4, {w(g.word('s2'))}"])
+        slow.check_state(1)
+        get_fprs(g, "s1", "s2")
+        g.emit("fcmp d0, d1")
+        slow.on("vs")
+        g.emit(f"mov {w(T)}, #2", f"csinc {w(T)}, {w(T)}, wzr, ne",
+               f"cset {w(R)}, mi", f"lsl {w(T)}, {w(T)}, {w(R)}",
+               f"lsl {w(R)}, {w(T)}, #1")
+        g.put32(R, "crd")
+        g.emit(f"orr {w(R)}, {w(R)}, #0x10101010",
+               f"add {T}, {g.env}, %[fp_deferred]",
+               f"strh {w(R)}, [{T}, %[deferred_fpcc]]")
+        slow.end()
+    return body
+
+
+def fp_move(insn):
+    def body(g):
+        g.emit(f"ldr {R}, [{g.env}, {g.word('s1')}]", *insn)
+        put_fpr(g, R)
+    return body
+
+
+def fsel(g):
+    get_fprs(g, "s1", "s2", "s3")
+    g.emit("fcmp d0, #0.0", "fcsel d3, d1, d2, ge")
+    put_fpr(g, "d3")
+
+
+FP_ABC = ["fd", "s1", "s2", "s3"]
+FP_AB = ["fd", "s1", "s2"]
+FP_B = ["fd", "s1"]
+
+# The instructions by their PPC_FP_* names.
+FP_OPS = {
+    "fadd": (FP_AB, ["fadd d3, d0, d1"]),
+    "fsub": (FP_AB, ["fsub d3, d0, d1"]),
+    "fmul": (FP_AB, ["fmul d3, d0, d1"]),
+    "fdiv": (FP_AB, ["fdiv d3, d0, d1"]),
+    "fmadd": (FP_ABC, ["fmadd d3, d0, d1, d2"]),
+    "fmsub": (FP_ABC, ["fnmsub d3, d0, d1, d2"]),
+    "fnmadd": (FP_ABC, ["fnmadd d3, d0, d1, d2"]),
+    "fnmsub": (FP_ABC, ["fmsub d3, d0, d1, d2"]),
+}
+FP_MOVES = {
+    "fmr": [],
+    "fneg": [f"eor {R}, {R}, #0x8000000000000000"],
+    "fabs": [f"and {R}, {R}, #0x7fffffffffffffff"],
+    "fnabs": [f"orr {R}, {R}, #0x8000000000000000"],
+}
+
+
+def load_fp(width, bswap):
+    def body(g):
+        g.address()
+        g.load(A, ADDR, width, bswap=bswap)
+        if width == 32:
+            # The host makes a quiet NaN of a signaling one, so do NaNs apart.
+            nan, join = g._labels()
+            g.emit(f"fmov s0, {w(A)}", "fcmp s0, s0", f"b.vs {nan}f",
+                   "fcvt d0, s0", f"{join}:")
+            g.cold += [f"{nan}:", f"ubfx {R}, {A}, #0, #31",
+                       f"lsl {R}, {R}, #29",
+                       f"orr {R}, {R}, #0x7ff0000000000000",
+                       f"lsr {w(T)}, {w(A)}, #31", f"bfi {R}, {T}, #63, #1",
+                       f"fmov d0, {R}", f"b {join}b"]
+            put_fpr(g, "d0")
+        else:
+            put_fpr(g, A)
+        g.update()
+    return body
+
+
+def store_fp(width, bswap, as_integer=False):
+    def body(g):
+        if width == 32 and not as_integer:
+            # A single converts to itself. Of any other number, the bits that
+            # a normal single has are stored, or if it is smaller those that
+            # are left when it is shifted to the exponent of a denormal.
+            other, normal = g._labels()
+            join, _ = g._labels()
+            get_fprs(g, "s3")
+            g.emit("fcvt s1, d0", "fcvt d2, s1", "fcmp d2, d0",
+                   f"b.ne {other}f", f"fmov {w(A)}, s1", f"{join}:")
+            g.cold += [f"{other}:", f"fmov {A}, d0",
+                       f"ubfx {T}, {A}, #52, #11", f"cmp {w(T)}, #896",
+                       f"b.hi {normal}f",
+                       f"mov {R}, #926", f"sub {T}, {R}, {T}",
+                       f"cmp {T}, #63", f"mov {R}, #63",
+                       f"csel {T}, {T}, {R}, ls",
+                       f"ubfx {R}, {A}, #0, #52",
+                       f"orr {R}, {R}, #0x10000000000000",
+                       f"lsr {R}, {R}, {T}", f"lsr {A}, {A}, #63",
+                       f"orr {w(A)}, {w(R)}, {w(A)}, lsl #31", f"b {join}b",
+                       f"{normal}:", f"lsr {R}, {A}, #62",
+                       f"ubfx {A}, {A}, #29, #30",
+                       f"bfi {w(A)}, {w(R)}, #30, #2", f"b {join}b"]
+        else:
+            g.emit(f"ldr {A}, [{g.env}, {g.word('s3')}]")
+        g.define(A)
+        g.address()
+        g.store(A, ADDR, width, bswap=bswap)
+        g.update()
+    return body
+
+
 class PPC(rcg.Target):
     """ The gadgets of 32-bit guests, and what 64-bit ones share. """
 
     bits = 32
     table = "rcg-table-ppc.c.inc"
-    files = ("ppc_int", "ppc_mem")
-    narrow = ("d", "a", "s1", "s2", "s3", "disp",
+    files = ("ppc_int", "ppc_mem", "ppc_fp")
+    narrow = ("d", "fd", "a", "s1", "s2", "s3", "disp",
               "crd", "crs", "crs2")
     word_names = (*narrow, "imm", "sh", "mask", "bit", "bit2", "cfar",
                   *rcg.LOOKUP_WORDS)
@@ -752,7 +1024,26 @@ class PPC(rcg.Target):
         **rcg.LOOKUP_OPERANDS,
         "hflags": "offsetof(CPUPPCState, hflags)",
         "access_int": "ACCESS_INT",
+        "access_float": "ACCESS_FLOAT",
+        "fp_host": "offsetof(CPUPPCState, fp_host)",
+        "fp_deferred": "offsetof(CPUPPCState, fp_deferred)",
+        **{f"deferred_{x}": f"offsetof(PPCDeferredFp, {x})"
+           for x in ("word", "fpcc", "fi")},
+        **{f"fp_{op}": f"PPC_FP_{op.upper()}"
+           for op in (*FP_OPS, *(f"{op}s" for op in FP_OPS), "frsp", "fres",
+                      "frsqrte", "fsqrt", "fsqrts", "fcfid", "fctiw",
+                      "fctiwz", "fctid", "fctidz")},
     }
+    assumptions = (
+        "offsetof(PPCDeferredFp, a) != 0",
+        "offsetof(PPCDeferredFp, b) != 8",
+        "offsetof(PPCDeferredFp, c) != 16",
+        "offsetof(PPCDeferredFp, op) != offsetof(PPCDeferredFp, word)",
+        "offsetof(PPCDeferredFp, fi) != offsetof(PPCDeferredFp, fpcc) + 1",
+        "PPC_FP_VALID != 0x10",
+        "PPC_FP_HOST_ARITH != 1 << 0",
+        "PPC_FP_HOST_NO_TRAP != 1 << 1",
+    )
 
     class body_class(Body):
         pass
@@ -776,6 +1067,7 @@ class PPC(rcg.Target):
         yield from self.control()
         yield from self.branches()
         yield from self.memory()
+        yield from self.fp()
 
     def integer(self):
         ops = {**INT_OPS, **OVERFLOW_OPS}
@@ -886,8 +1178,63 @@ class PPC(rcg.Target):
                         store(width, order == "be"),
                         stores=True, access="access_int")
 
+    def fp(self):
+        for op, (words, insn) in FP_OPS.items():
+            for single in (False, True):
+                name = op + ("s" if single else "")
+                yield Gadget(name, words, fp_arith(
+                    f"fp_{name}", len(words) - 1, insn, single,
+                    op in ("fadd", "fsub")), calls=True)
+        for name, body in {
+            "frsp": fp_arith("fp_frsp", 1, ["fmov d3, d0"], True),
+            "fres": fp_arith("fp_fres", 1, ["fmov d3, #1.0",
+                                            "fdiv d3, d3, d0"], True),
+            "frsqrte": frsqrte("fp_frsqrte", ["fsqrt d2, d0", "fmov d3, #1.0",
+                                              "fdiv d3, d3, d2"]),
+            # Up to half a unit less than the largest number, as it may round
+            # up to one too many, and so to the next power of two.
+            "fctiw": fcti("fp_fctiw", "fcvtns", 0x41d),
+            "fctiwz": fcti("fp_fctiwz", "fcvtzs", 0x41e),
+            **({"fsqrt": frsqrte("fp_fsqrt", ["fsqrt d3, d0"]),
+                "fsqrts": frsqrte("fp_fsqrts", ["fsqrt d3, d0"], True),
+                "fctid": fcti("fp_fctid", "fcvtns", 0x43e),
+                "fctidz": fcti("fp_fctidz", "fcvtzs", 0x43e),
+                "fcfid": fcfid} if self.bits == 64 else {}),
+        }.items():
+            yield Gadget(name, FP_B, body, calls=True)
+        for name in ("fcmpu", "fcmpo"):
+            yield Gadget(name, ["crd", "s1", "s2"], fcmp(name == "fcmpo"),
+                         calls=True)
+        for name, insn in FP_MOVES.items():
+            yield Gadget(name, FP_B, fp_move(insn))
+        yield Gadget("fsel", FP_ABC, fsel)
+        for form in ("d", "x", "du", "xu"):
+            words = ["s1", "disp" if form[0] == "d" else "s2"]
+            words += ["a"] if form[1:] else []
+            words += ["oi", "tlb"]
+            for order in ("be", "le") if self.bits == 64 else ("be",):
+                bswap = order == "be"
+                for kind, width in (("s", 32), ("d", 64)):
+                    yield from self.modes(
+                        f"lf{kind}_{order}_{form}", ["fd", *words],
+                        load_fp(width, bswap),
+                        loads=True, access="access_float")
+                    yield from self.modes(
+                        f"stf{kind}_{order}_{form}", ["s3", *words],
+                        store_fp(width, bswap),
+                        stores=True, access="access_float")
+                if form == "x":
+                    yield from self.modes(
+                        f"stfiw_{order}_x", ["s3", *words],
+                        store_fp(32, bswap, True),
+                        stores=True, access="access_float")
+
     def file(self, spec):
-        kind = "mem" if spec.accesses_memory else "int"
+        name = spec.name
+        if name[0] == "f" or re.match("(lf|stf)[sdi]", name):
+            kind = "fp"
+        else:
+            kind = "mem" if spec.accesses_memory else "int"
         return f"ppc{'' if self.bits == 32 else 64}_{kind}"
 
     def write(self, g):
@@ -900,6 +1247,9 @@ class PPC(rcg.Target):
         writes to "d" or "crd". """
         g = self.body(spec, rcg.CheckHarness())
         ins, outs = set(), set()
+        if spec.calls:
+            ins.add("fpscr")
+            outs.add("fpscr")
         for line in g.hot + g.cold:
             for name in re.findall(r"%\[(\w+)\]", line):
                 if name not in STATE + CRFS:
@@ -928,13 +1278,13 @@ class PPC(rcg.Target):
         p("};\n")
         p("""/*
  * For each gadget, a mask of those that it reads and one of those that it
- * writes; whether it reads its destination; how far on in the table is the one
- * for 32-bit mode; and for the plain form of an instruction, those with OE and
- * with Rc.
+ * writes; whether it reads its destination, and whether it calls a helper that
+ * may raise an exception; how far on in the table is the one for 32-bit mode;
+ * and for the plain form of an instruction, those with OE and with Rc.
  */
 static const struct {
     uint32_t in, out;
-    bool reads_dest;
+    bool reads_dest, raises;
     uint8_t narrow, oe, rc;
 } rcg_info[] = {""")
         index = {spec.name: i for i, spec in enumerate(self.specs)}
@@ -944,9 +1294,11 @@ static const struct {
             to = lambda suffix: index.get(spec.name + suffix, i) - i
             p(f"    {{ {bits(ins)}, {bits(outs)}, "
               f"{'true' if reads_dest else 'false'}, "
+              f"{'true' if spec.calls else 'false'}, "
               f"{to('_n')}, {to('_o')}, {to('_rc')} }},")
         p("};\n")
         self.write_accesses(p, index)
+        self.write_fp_ops(p, index)
 
     # Each of these writes a table with p, which prints a line of it. index has
     # the gadgets' places in rcg_gadgets[] by their names.
@@ -973,13 +1325,32 @@ static const struct {
                           f"RCG_G_{name.upper()},")
         p("};\n")
 
+    def write_fp_ops(self, p, index):
+        p("/* The FP instructions that set FPSCR. */")
+        p("static const uint16_t rcg_fp_ops[] = {")
+        for name in index:
+            if f"fp_{name}" in self.operands:
+                p(f"    [PPC_FP_{name.upper()}] = RCG_G_{name.upper()},")
+        p("};\n")
+        p("/* The FP loads and stores by whether they are indexed, update, "
+          "store, reverse\n * the bytes, and are of a double. */")
+        p("static const uint16_t rcg_ldst_fp[2][2][2][2][2] = {")
+        for name in index:
+            m = re.fullmatch(r"(l|st)f([sd])_(be|le)_([dx])(u?)", name)
+            if m:
+                kind, size, order, form, update = m.groups()
+                p(f"    [{form == 'x':d}][{update == 'u':d}]"
+                  f"[{kind == 'st':d}][{order == 'be':d}][{size == 'd':d}] = "
+                  f"RCG_G_{name.upper()},")
+        p("};\n")
+
 
 class PPC64(PPC):
     """ The gadgets of 64-bit guests. """
 
     bits = 64
     table = "rcg-table-ppc64.c.inc"
-    files = ("ppc64_int", "ppc64_mem")
+    files = ("ppc64_int", "ppc64_mem", "ppc64_fp")
     operands = {**PPC.operands, "cfar": "offsetof(CPUPPCState, cfar)"}
 
     class body_class(Body):
