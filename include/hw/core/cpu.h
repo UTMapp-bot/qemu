@@ -318,7 +318,7 @@ typedef struct CPUTLBCommon {
      * Protected by tlb_c.lock.
      */
     MMUIdxMap dirty;
-    /* The entries of other address spaces: see tlb_switch_asid(). */
+    /* The entries of other address spaces: see tlb_switch_context(). */
     struct CPUTLBContexts *contexts;
     /*
      * Statistics.  These are not lock protected, but are read and
