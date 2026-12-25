@@ -104,7 +104,8 @@ if get_option('tcg_threaded_interpreter')
   # rcg-table.c.inc, the table rcg.c.inc picks them from. The file list must
   # match that in rcg-gen.py.
   rcg_outputs = ['rcg-table.c.inc']
-  foreach f : ['int', 'cond', 'load', 'store', 'atomic']
+  foreach f : ['int', 'cond', 'load', 'store', 'atomic', 'vmem', 'simd',
+              'shift', 'fp']
     rcg_outputs += 'rcg_gadgets_@0@.c'.format(f)
   endforeach
   arm_ss.add(when: 'TARGET_AARCH64', if_true:

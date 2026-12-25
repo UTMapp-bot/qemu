@@ -1455,9 +1455,15 @@ static bool nonstreaming_check(DisasContext *s)
     return true;
 }
 
+/*
+ * If this returns false, the instruction is done, and the caller must neither
+ * emit any code nor check anything else: either access is not enabled, or RCG
+ * has emitted a gadget for all of the instruction. That is why it is only to
+ * be called once, when everything else has been checked.
+ */
 static bool fp_access_check(DisasContext *s)
 {
-    return fp_access_check_only(s) && nonstreaming_check(s);
+    return fp_access_check_only(s) && nonstreaming_check(s) && !rcg_simd(s);
 }
 
 /*
@@ -3813,7 +3819,7 @@ static bool trans_LD_lit(DisasContext *s, arg_ldlit *a)
     TCGv_i64 clean_addr = tcg_temp_new_i64();
     MemOp memop = finalize_memop(s, a->sz + a->sign * MO_SIGN);
 
-    if (rcg_ld_lit(s, a->rt, a->imm, memop)) {
+    if (rcg_ld_lit(s, a->rt, a->imm, memop, false)) {
         set_ldst_syndrome(s, memop, true, a->rt, iss_sf, false);
         return true;
     }
@@ -3833,6 +3839,9 @@ static bool trans_LD_lit_v(DisasContext *s, arg_ldlit *a)
         return true;
     }
     memop = finalize_memop_asimd(s, a->sz);
+    if (rcg_ld_lit(s, a->rt, a->imm, memop, true)) {
+        return true;
+    }
     clean_addr = tcg_temp_new_i64();
     gen_pc_plus_diff(s, clean_addr, a->imm);
     do_fp_ld(s, a->rt, clean_addr, memop);
@@ -3890,7 +3899,7 @@ static bool trans_STP(DisasContext *s, arg_ldstpair *a)
     TCGv_i64 clean_addr, dirty_addr, tcg_rt, tcg_rt2;
     MemOp mop = finalize_memop(s, a->sz);
 
-    if (rcg_ldst_pair(s, a, ldstpair_memop(s, a->sz), true)) {
+    if (rcg_ldst_pair(s, a, ldstpair_memop(s, a->sz), true, false)) {
         return true;
     }
     op_addr_ldstpair_pre(s, a, &clean_addr, &dirty_addr, offset, true, mop);
@@ -3930,7 +3939,7 @@ static bool trans_LDP(DisasContext *s, arg_ldstpair *a)
     TCGv_i64 clean_addr, dirty_addr, tcg_rt, tcg_rt2;
     MemOp mop = finalize_memop(s, a->sz);
 
-    if (rcg_ldst_pair(s, a, ldstpair_memop(s, a->sz), false)) {
+    if (rcg_ldst_pair(s, a, ldstpair_memop(s, a->sz), false, false)) {
         return true;
     }
     op_addr_ldstpair_pre(s, a, &clean_addr, &dirty_addr, offset, false, mop);
@@ -3983,6 +3992,9 @@ static bool trans_STP_v(DisasContext *s, arg_ldstpair *a)
 
     /* LSE2 does not merge FP pairs; leave these as separate operations. */
     mop = finalize_memop_asimd(s, a->sz);
+    if (rcg_ldst_pair(s, a, mop, true, true)) {
+        return true;
+    }
     op_addr_ldstpair_pre(s, a, &clean_addr, &dirty_addr, offset, true, mop);
     do_fp_st(s, a->rt, clean_addr, mop);
     tcg_gen_addi_i64(clean_addr, clean_addr, 1 << a->sz);
@@ -4003,6 +4015,9 @@ static bool trans_LDP_v(DisasContext *s, arg_ldstpair *a)
 
     /* LSE2 does not merge FP pairs; leave these as separate operations. */
     mop = finalize_memop_asimd(s, a->sz);
+    if (rcg_ldst_pair(s, a, mop, false, true)) {
+        return true;
+    }
     op_addr_ldstpair_pre(s, a, &clean_addr, &dirty_addr, offset, false, mop);
     do_fp_ld(s, a->rt, clean_addr, mop);
     tcg_gen_addi_i64(clean_addr, clean_addr, 1 << a->sz);
@@ -4153,6 +4168,9 @@ static bool trans_STR_v_i(DisasContext *s, arg_ldst_imm *a)
         return true;
     }
     mop = finalize_memop_asimd(s, a->sz);
+    if (rcg_ldst_imm_v(s, a->rt, a->rn, a->w, a->p, a->imm, mop, true)) {
+        return true;
+    }
     op_addr_ldst_imm_pre(s, a, &clean_addr, &dirty_addr, a->imm, true, mop);
     do_fp_st(s, a->rt, clean_addr, mop);
     op_addr_ldst_imm_post(s, a, dirty_addr, a->imm);
@@ -4168,6 +4186,9 @@ static bool trans_LDR_v_i(DisasContext *s, arg_ldst_imm *a)
         return true;
     }
     mop = finalize_memop_asimd(s, a->sz);
+    if (rcg_ldst_imm_v(s, a->rt, a->rn, a->w, a->p, a->imm, mop, false)) {
+        return true;
+    }
     op_addr_ldst_imm_pre(s, a, &clean_addr, &dirty_addr, a->imm, false, mop);
     do_fp_ld(s, a->rt, clean_addr, mop);
     op_addr_ldst_imm_post(s, a, dirty_addr, a->imm);
@@ -4203,7 +4224,7 @@ static bool trans_LDR(DisasContext *s, arg_ldst *a)
     }
 
     memop = finalize_memop(s, a->sz + a->sign * MO_SIGN);
-    if (rcg_ldst_reg(s, a, memop, false)) {
+    if (rcg_ldst_reg(s, a, memop, false, false)) {
         set_ldst_syndrome(s, memop, true, a->rt, iss_sf, false);
         return true;
     }
@@ -4225,7 +4246,7 @@ static bool trans_STR(DisasContext *s, arg_ldst *a)
     }
 
     memop = finalize_memop(s, a->sz);
-    if (rcg_ldst_reg(s, a, memop, true)) {
+    if (rcg_ldst_reg(s, a, memop, true, false)) {
         set_ldst_syndrome(s, memop, true, a->rt, iss_sf, false);
         return true;
     }
@@ -4249,6 +4270,9 @@ static bool trans_LDR_v(DisasContext *s, arg_ldst *a)
     }
 
     memop = finalize_memop_asimd(s, a->sz);
+    if (rcg_ldst_reg(s, a, memop, false, true)) {
+        return true;
+    }
     op_addr_ldst_pre(s, a, &clean_addr, &dirty_addr, false, memop);
     do_fp_ld(s, a->rt, clean_addr, memop);
     return true;
@@ -4268,6 +4292,9 @@ static bool trans_STR_v(DisasContext *s, arg_ldst *a)
     }
 
     memop = finalize_memop_asimd(s, a->sz);
+    if (rcg_ldst_reg(s, a, memop, true, true)) {
+        return true;
+    }
     op_addr_ldst_pre(s, a, &clean_addr, &dirty_addr, true, memop);
     do_fp_st(s, a->rt, clean_addr, memop);
     return true;
@@ -4593,6 +4620,9 @@ static bool trans_LD_mult(DisasContext *s, arg_ldst_mult *a)
         return true;
     }
 
+    if (rcg_ldst1_mult(s, a, false)) {
+        return true;
+    }
     if (a->rn == 31) {
         gen_check_sp_alignment(s);
     }
@@ -4684,6 +4714,9 @@ static bool trans_ST_mult(DisasContext *s, arg_ldst_mult *a)
         return true;
     }
 
+    if (rcg_ldst1_mult(s, a, true)) {
+        return true;
+    }
     if (a->rn == 31) {
         gen_check_sp_alignment(s);
     }
@@ -4843,6 +4876,9 @@ static bool trans_LD_single_repl(DisasContext *s, arg_LD_single_repl *a)
     tcg_rn = cpu_reg_sp(s, a->rn);
 
     mop = finalize_memop_asimd(s, a->scale);
+    if (rcg_do_ld1r(s, a, mop)) {
+        return true;
+    }
     clean_addr = gen_mte_checkN(s, tcg_rn, false, a->p || a->rn != 31,
                                 total, mop);
 
@@ -11268,6 +11304,7 @@ static void aarch64_tr_init_disas_context(DisasContextBase *dcbase,
     dc->nv2_mem_e20 = dc->nv2 && dc->e2h;
     dc->nv2_mem_be = EX_TBFLAG_A64(tb_flags, NV2_MEM_BE);
     dc->fpcr_ah = EX_TBFLAG_A64(tb_flags, AH);
+    dc->fpcr_fiz = EX_TBFLAG_A64(tb_flags, FIZ);
     dc->fpcr_nep = EX_TBFLAG_A64(tb_flags, NEP);
     dc->gcs_en = EX_TBFLAG_A64(tb_flags, GCS_EN);
     dc->gcs_rvcen = EX_TBFLAG_A64(tb_flags, GCS_RVCEN);
