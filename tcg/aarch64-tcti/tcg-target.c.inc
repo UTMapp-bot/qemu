@@ -696,12 +696,11 @@ static void tcg_out_rich(TCGContext *s, const void *gadget,
 /*
  * The last rich_br emitted, for tcti_join_rich_br(): where its gadget
  * address is, where it ends (after the label), or NULL with no jumps
- * gadget, its label, and its jumps gadget.
+ * gadget, and where it branches to.
  */
 static __thread struct {
     tcg_insn_unit *start, *end;
-    TCGLabel *label;
-    const void *jumps;
+    RCGBranch br;
 } tcti_last_rich_br;
 
 /*
@@ -710,16 +709,15 @@ static __thread struct {
  */
 static void tcg_out_rich_br(TCGContext *s, const void *gadget,
                             const uint64_t *words, unsigned nb_words,
-                            const void *jumps, TCGLabel *l)
+                            const RCGBranch *br)
 {
     tcg_insn_unit *start = s->code_ptr;
 
     tcg_out_rich(s, gadget, words, nb_words);
-    tcti_out_label(s, l);
+    tcti_out_label(s, br->label);
     tcti_last_rich_br.start = start;
-    tcti_last_rich_br.end = jumps ? s->code_ptr : NULL;
-    tcti_last_rich_br.label = l;
-    tcti_last_rich_br.jumps = jumps;
+    tcti_last_rich_br.end = br->jumps ? s->code_ptr : NULL;
+    tcti_last_rich_br.br = *br;
 }
 #endif
 
@@ -1187,21 +1185,29 @@ static void tcg_out_exit_tb(TCGContext *s, uintptr_t arg)
 
 #ifdef TCG_HAVE_RCG
 /*
- * An addi_env_goto_tb gadget has just been written at start. If the last
- * rich_br branches here and the code after it starts with one too, swap in
- * its jumps gadget, which does the work of both. The two addi_env_goto_tb
- * gadgets stay: the jumps gadget skips their addresses and reads their
- * words, and goto_tb patching still writes to them.
+ * gadget, one that a goto_tb is part of, has just been written at start. If
+ * the last rich_br branches here, the code after it starts with one too, and
+ * it is the one that its jumps gadget is for, swap that in, which does the
+ * work of all three. The two gadgets stay: the jumps gadget skips their
+ * addresses and reads their words, and goto_tb patching still writes to them.
  */
-static void tcti_join_rich_br(TCGContext *s, tcg_insn_unit *start)
+static void tcti_join_rich_br(TCGContext *s, tcg_insn_unit *start,
+                              const void *gadget)
 {
-    typeof(tcti_last_rich_br) *br = &tcti_last_rich_br;
+    static const void *const starts[] = {
+        [RCG_JUMPS_ADDI_GOTO_TB] = gadget_addi_env_goto_tb,
+        [RCG_JUMPS_ADDI32_GOTO_TB] = gadget_addi32_env_goto_tb,
+        [RCG_JUMPS_GOTO_TB] = gadget_goto_tb,
+    };
+    typeof(tcti_last_rich_br) *last = &tcti_last_rich_br;
 
-    if (br->end && br->label->has_value && br->label->u.value_ptr == start &&
-        *(uint64_t *)br->end == (uintptr_t)gadget_addi_env_goto_tb) {
-        *(uint64_t *)br->start = (uintptr_t)br->jumps;
-        br->end = NULL;
-        trace_rcg_jumps(br->jumps);
+    if (last->end && last->br.label->has_value &&
+        last->br.label->u.value_ptr == start &&
+        starts[last->br.start] == gadget &&
+        *(uint64_t *)last->end == (uintptr_t)gadget) {
+        *(uint64_t *)last->start = (uintptr_t)last->br.jumps;
+        last->end = NULL;
+        trace_rcg_jumps(last->br.jumps);
     }
 }
 #endif
@@ -1236,17 +1242,24 @@ static void tcg_out_goto_tb(TCGContext *s, int which)
                                   : gadget_sti32_addi_env_goto_tb);
             tcg_out64(s, word);
         } else {
+            const void *gadget = i32 ? gadget_addi32_env_goto_tb
+                                     : gadget_addi_env_goto_tb;
+
             tcti_rewind(s, add->start);
-            tcg_out_gadget(s, i32 ? gadget_addi32_env_goto_tb
-                                  : gadget_addi_env_goto_tb);
+            tcg_out_gadget(s, gadget);
 #ifdef TCG_HAVE_RCG
-            tcti_join_rich_br(s, add->start);
+            tcti_join_rich_br(s, add->start, gadget);
 #endif
         }
         tcg_out64(s, offset);
         tcg_out64(s, imm);
     } else {
+        tcg_insn_unit *start = s->code_ptr;
+
         tcg_out_gadget(s, gadget_goto_tb);
+#ifdef TCG_HAVE_RCG
+        tcti_join_rich_br(s, start, gadget_goto_tb);
+#endif
     }
 
     /*

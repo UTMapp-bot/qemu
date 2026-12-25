@@ -43,9 +43,10 @@ DEF(rich, 0, 0, 4, TCG_OPF_CALL_CLOBBER | TCG_OPF_NOT_PRESENT |
     TCG_OPF_SIDE_EFFECTS)
 /*
  * As rich, with the jumps gadget in place of the flags, then the label the
- * gadget branches to if its condition holds; see tcg_gen_rich_br().
+ * gadget branches to if its condition holds, and the enum RCGJumpsStart of
+ * the jumps gadget; see tcg_gen_rich_br().
  */
-DEF(rich_br, 0, 0, 5, TCG_OPF_BB_END | TCG_OPF_COND_BRANCH |
+DEF(rich_br, 0, 0, 6, TCG_OPF_BB_END | TCG_OPF_COND_BRANCH |
     TCG_OPF_CALL_CLOBBER | TCG_OPF_NOT_PRESENT | TCG_OPF_SIDE_EFFECTS)
 #endif
 

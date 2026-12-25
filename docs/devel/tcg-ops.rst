@@ -242,7 +242,7 @@ Function call
          ops would also have written by then, such as the low half of a
          32-byte store. See ``tcg_gen_rich()``.
 
-   * - rich_br gadget, words, nb_words, jumps, label, *<outs>*, *<ins>*
+   * - rich_br gadget, words, nb_words, jumps, label, start, *<outs>*, *<ins>*
 
      - | As rich, with 'jumps' in place of the flags, then 'label', where
          the gadget branches if its condition holds. It ends a basic block,

@@ -508,7 +508,9 @@ static const void *rcg_translate_cond(DisasContext *s,
         const void *gadget = rcg_jcc[cc][cond];
         TCGTemp *out = tcgv_i32_temp(cpu_cc_op);
         uint64_t word = s->cc_op;
-        TCGLabel *taken;
+        RCGBranch br = {
+            .jumps = rcg_jccgoto[cc][cond], .start = RCG_JUMPS_ADDI_GOTO_TB,
+        };
         TCGOp *setter_op;
         int setter;
 
@@ -523,7 +525,7 @@ static const void *rcg_translate_cond(DisasContext *s,
          * After CC_OP_DYNAMIC, the gadget stores nothing: it reads the
          * state from env, cc_op and cc_src2 included, and leaves it there.
          */
-        taken = gen_new_label();
+        br.label = gen_new_label();
         gen_bnd_jmp(s);
         /* A fused setter leaves a SUB or LOGIC state, never DYNAMIC. */
         setter_op = cc == RCG_CC_DYNAMIC ? NULL
@@ -534,19 +536,17 @@ static const void *rcg_translate_cond(DisasContext *s,
                 tcgv_i32_temp(cpu_cc_op)
             };
 
-            tcg_gen_rich_br(gadget, &word, 0, taken, rcg_jccgoto[cc][cond],
-                            NULL, 0, ins, 4);
+            tcg_gen_rich_br(gadget, &word, 0, &br, NULL, 0, ins, 4);
         } else if (setter_op) {
             gadget = rcg_fjcc[setter][cond];
-            tcg_gen_rich_br_join(setter_op, gadget, &word, 1, taken,
-                                 rcg_fjccgoto[setter][cond], &out, 1,
+            br.jumps = rcg_fjccgoto[setter][cond];
+            tcg_gen_rich_br_join(setter_op, gadget, &word, 1, &br, &out, 1,
                                  NULL, 0);
         } else {
-            tcg_gen_rich_br(gadget, &word, 1, taken, rcg_jccgoto[cc][cond],
-                            &out, 1, flags_in, 2);
+            tcg_gen_rich_br(gadget, &word, 1, &br, &out, 1, flags_in, 2);
         }
         s->cc_op_dirty = false;
-        gen_conditional_jump_labels(s, decode->immediate, NULL, taken);
+        gen_conditional_jump_labels(s, decode->immediate, NULL, br.label);
         return gadget;
     }
     if (gen == gen_SETcc) {
