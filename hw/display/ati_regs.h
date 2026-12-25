@@ -318,6 +318,7 @@
 #define MISC_3D_STATE_CNTL_REG                  0x1CA0
 #define MC_SRC1_CNTL                            0x19D8
 #define TEX_CNTL                                0x1800
+#define RB3D_PLANEMASK                          0x1d84
 
 /* CONSTANTS */
 #define GUI_ACTIVE                              0x80000000
