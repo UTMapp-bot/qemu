@@ -23,6 +23,7 @@
 #include "disas/disas.h"
 #include "tcg/tcg.h"
 #include "tcg/tcg-apple-jit.h"
+#include "exec/cputlb.h"
 #include "exec/mmap-lock.h"
 #include "tb-internal.h"
 #include "exec/tb-flush.h"
@@ -658,4 +659,8 @@ void tcg_flush_jmp_cache(CPUState *cpu)
     }
 
     tb_jmp_cache_clear(jc);
+#ifndef CONFIG_USER_ONLY
+    /* It may be to reuse the memory of TBs, so spare no other cache. */
+    tlb_drop_contexts(cpu);
+#endif
 }

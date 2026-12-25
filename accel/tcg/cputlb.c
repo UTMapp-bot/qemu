@@ -111,11 +111,19 @@ static inline uintptr_t tlb_index(CPUState *cpu, uintptr_t mmu_idx,
     return (addr >> TARGET_PAGE_BITS) & size_mask;
 }
 
+/* Find the TLB entry for the address in one of the TLBs.  */
+static inline CPUTLBEntry *tlb_fast_entry(CPUTLBDescFast *fast, vaddr addr)
+{
+    uintptr_t size_mask = fast->mask >> CPU_TLB_ENTRY_BITS;
+
+    return &fast->table[(addr >> TARGET_PAGE_BITS) & size_mask];
+}
+
 /* Find the TLB entry corresponding to the mmu_idx + address pair.  */
 static inline CPUTLBEntry *tlb_entry(CPUState *cpu, uintptr_t mmu_idx,
                                      vaddr addr)
 {
-    return &cpu_tlb_fast(cpu, mmu_idx)->table[tlb_index(cpu, mmu_idx, addr)];
+    return tlb_fast_entry(cpu_tlb_fast(cpu, mmu_idx), addr);
 }
 
 static void tlb_window_reset(CPUTLBDesc *desc, int64_t ns,
@@ -125,9 +133,8 @@ static void tlb_window_reset(CPUTLBDesc *desc, int64_t ns,
     desc->window_max_entries = max_entries;
 }
 
-static void tb_jmp_cache_clear_page(CPUState *cpu, vaddr page_addr)
+static void tb_jmp_cache_clear_page(CPUJumpCache *jc, vaddr page_addr)
 {
-    CPUJumpCache *jc = cpu->tb_jmp_cache;
     int i, i0;
 
     if (unlikely(!jc)) {
@@ -265,12 +272,9 @@ static void tlb_mmu_flush_locked(CPUTLBDesc *desc, CPUTLBDescFast *fast)
     memset(desc->vtable, -1, sizeof(desc->vtable));
 }
 
-static void tlb_flush_one_mmuidx_locked(CPUState *cpu, int mmu_idx,
+static void tlb_resize_and_flush_locked(CPUTLBDesc *desc, CPUTLBDescFast *fast,
                                         int64_t now)
 {
-    CPUTLBDesc *desc = &cpu->neg.tlb.d[mmu_idx];
-    CPUTLBDescFast *fast = cpu_tlb_fast(cpu, mmu_idx);
-
     tlb_mmu_resize_locked(desc, fast, now);
     tlb_mmu_flush_locked(desc, fast);
 }
@@ -297,6 +301,133 @@ static inline void tlb_n_used_entries_dec(CPUState *cpu, uintptr_t mmu_idx)
     cpu->neg.tlb.d[mmu_idx].n_used_entries--;
 }
 
+/*
+ * The TLB entries and the jump cache of one address space, put aside by
+ * tlb_switch_asid(). There are as many as a few processes use that take turns,
+ * and Arm Linux uses three for each of them, if it unmaps the kernel while
+ * user code runs.
+ */
+#define TLB_NB_CONTEXTS 7
+/* The most MMU indexes that a target gives to tlb_switch_asid(). */
+#define TLB_CONTEXT_MODES 5
+
+typedef struct CPUTLBContext {
+    /* Which, and when it was put aside; 0 if nothing here can be used. */
+    uint32_t asid;
+    uint64_t time;
+    /* How many of CPUTLBContexts.flushes were made in it. */
+    uint64_t flushed;
+    /*
+     * The host addresses, if any, for a tlb_reset_dirty() that has yet to be
+     * made in it. This may be of more than was asked for: that only costs a
+     * slow path, which finds that it was not needed.
+     */
+    uintptr_t clean_start, clean_end;
+    /* As CPUTLBCommon.dirty, but a bit for each of d and f. */
+    MMUIdxMap dirty;
+    /* These are for the MMU indexes in idxmap, in their order. */
+    CPUTLBDesc d[TLB_CONTEXT_MODES];
+    CPUTLBDescFast f[TLB_CONTEXT_MODES];
+    CPUJumpCache *jc;
+} CPUTLBContext;
+
+typedef struct {
+    vaddr addr;
+    vaddr len;
+    MMUIdxMap idxmap;
+    unsigned bits;
+} TLBFlushRangeData;
+
+/*
+ * How many flushes of pages can wait to be made in the contexts. Most of these
+ * are not used again for a while, if at all, so each flush is made when they
+ * are; and those that have more than this to make are dropped.
+ */
+#define TLB_NB_FLUSHES 32
+
+typedef struct CPUTLBContexts {
+    MMUIdxMap idxmap;
+    /* What the entries in use belong to, if that is known. */
+    uint32_t asid;
+    bool asid_known;
+    uint64_t time;
+    /*
+     * The last of the flushes to make in contexts, how many there were, and how
+     * many of these before the last context was put aside.
+     */
+    TLBFlushRangeData flushes[TLB_NB_FLUSHES];
+    uint64_t nb_flushes, nb_flushes_seen;
+    CPUTLBContext ctx[TLB_NB_CONTEXTS];
+} CPUTLBContexts;
+
+/* Notes a flush to make in the contexts. Called with tlb_c.lock held. */
+static void tlb_flush_contexts_locked(CPUState *cpu, TLBFlushRangeData d)
+{
+    CPUTLBContexts *c = cpu->neg.tlb.c.contexts;
+
+    if (!c) {
+        return;
+    }
+    if (c->nb_flushes > c->nb_flushes_seen) {
+        /* No context has made the last one yet, so it can be extended. */
+        TLBFlushRangeData *last =
+            &c->flushes[(c->nb_flushes - 1) % TLB_NB_FLUSHES];
+
+        if (last->idxmap == d.idxmap && last->bits == d.bits &&
+            d.addr - last->addr <= last->len) {
+            last->len = MAX(last->len, d.addr - last->addr + d.len);
+            return;
+        }
+    }
+    c->flushes[c->nb_flushes++ % TLB_NB_FLUSHES] = d;
+}
+
+/* The same for tlb_reset_dirty(). */
+static void tlb_reset_dirty_contexts_locked(CPUState *cpu, uintptr_t start,
+                                            uintptr_t length)
+{
+    CPUTLBContexts *c = cpu->neg.tlb.c.contexts;
+
+    for (int i = 0; c && i < TLB_NB_CONTEXTS; i++) {
+        CPUTLBContext *ctx = &c->ctx[i];
+
+        if (ctx->clean_start == ctx->clean_end) {
+            ctx->clean_start = start;
+            ctx->clean_end = start + length;
+        } else {
+            ctx->clean_start = MIN(ctx->clean_start, start);
+            ctx->clean_end = MAX(ctx->clean_end, start + length);
+        }
+    }
+}
+
+/* The MMU indexes that contexts have entries of. */
+static MMUIdxMap context_idxmap(CPUState *cpu)
+{
+    CPUTLBContexts *c = cpu->neg.tlb.c.contexts;
+
+    return c ? c->idxmap : 0;
+}
+
+/* Called with tlb_c.lock held. */
+static void tlb_drop_contexts_locked(CPUState *cpu)
+{
+    CPUTLBContexts *c = cpu->neg.tlb.c.contexts;
+
+    for (int i = 0; c && i < TLB_NB_CONTEXTS; i++) {
+        c->ctx[i].time = 0;
+    }
+}
+
+void tlb_drop_contexts(CPUState *cpu)
+{
+    if (cpu->neg.tlb.c.contexts) {
+        qemu_spin_lock(&cpu->neg.tlb.c.lock);
+        tlb_drop_contexts_locked(cpu);
+        qemu_spin_unlock(&cpu->neg.tlb.c.lock);
+    }
+}
+
 void tlb_init(CPUState *cpu)
 {
     int64_t now = get_clock_realtime();
@@ -306,6 +437,7 @@ void tlb_init(CPUState *cpu)
 
     /* All tlbs are initialized flushed. */
     cpu->neg.tlb.c.dirty = 0;
+    cpu->neg.tlb.c.contexts = NULL;
 
     for (i = 0; i < NB_MMU_MODES; i++) {
         tlb_mmu_init(&cpu->neg.tlb.d[i], cpu_tlb_fast(cpu, i), now);
@@ -323,6 +455,20 @@ void tlb_destroy(CPUState *cpu)
 
         g_free(fast->table);
         g_free(desc->fulltlb);
+    }
+    if (cpu->neg.tlb.c.contexts) {
+        CPUTLBContexts *c = cpu->neg.tlb.c.contexts;
+
+        for (i = 0; i < TLB_NB_CONTEXTS; i++) {
+            for (int j = 0; j < TLB_CONTEXT_MODES; j++) {
+                g_free(c->ctx[i].f[j].table);
+                g_free(c->ctx[i].d[j].fulltlb);
+            }
+            if (c->ctx[i].jc) {
+                g_free_rcu(c->ctx[i].jc, rcu);
+            }
+        }
+        g_free(c);
     }
 }
 
@@ -345,9 +491,10 @@ static void flush_all_helper(CPUState *src, run_on_cpu_func fn,
     }
 }
 
-static void tlb_flush_by_mmuidx_async_work(CPUState *cpu, run_on_cpu_data data)
+/* Flush the TLBs in use, and their jump cache. */
+static void tlb_flush_current(CPUState *cpu, MMUIdxMap asked,
+                              bool drop_contexts)
 {
-    MMUIdxMap asked = data.host_int;
     MMUIdxMap all_dirty, work, to_clean;
     int64_t now = get_clock_realtime();
 
@@ -362,12 +509,23 @@ static void tlb_flush_by_mmuidx_async_work(CPUState *cpu, run_on_cpu_data data)
 
     for (work = to_clean; work != 0; work &= work - 1) {
         int mmu_idx = ctz32(work);
-        tlb_flush_one_mmuidx_locked(cpu, mmu_idx, now);
+        tlb_resize_and_flush_locked(&cpu->neg.tlb.d[mmu_idx],
+                                    cpu_tlb_fast(cpu, mmu_idx), now);
+    }
+    if (drop_contexts) {
+        /* Of any MMU index, as the jump caches are for all. */
+        tlb_drop_contexts_locked(cpu);
+        if (cpu->neg.tlb.c.contexts) {
+            cpu->neg.tlb.c.contexts->asid_known = false;
+        }
     }
 
     qemu_spin_unlock(&cpu->neg.tlb.c.lock);
 
-    tcg_flush_jmp_cache(cpu);
+    /* Not tcg_flush_jmp_cache(), which drops the contexts. */
+    if (cpu->tb_jmp_cache) {
+        tb_jmp_cache_clear(cpu->tb_jmp_cache);
+    }
 
     if (to_clean == ALL_MMUIDX_BITS) {
         qatomic_set(&cpu->neg.tlb.c.full_flush_count,
@@ -381,6 +539,11 @@ static void tlb_flush_by_mmuidx_async_work(CPUState *cpu, run_on_cpu_data data)
                         ctpop16(asked & ~to_clean));
         }
     }
+}
+
+static void tlb_flush_by_mmuidx_async_work(CPUState *cpu, run_on_cpu_data data)
+{
+    tlb_flush_current(cpu, data.host_int, true);
 }
 
 void tlb_flush_by_mmuidx(CPUState *cpu, MMUIdxMap idxmap)
@@ -451,43 +614,50 @@ static inline bool tlb_flush_entry_locked(CPUTLBEntry *tlb_entry, vaddr page)
 }
 
 /* Called with tlb_c.lock held */
-static void tlb_flush_vtlb_page_mask_locked(CPUState *cpu, int mmu_idx,
-                                            vaddr page,
+static void tlb_flush_vtlb_page_mask_locked(CPUTLBDesc *d, vaddr page,
                                             vaddr mask)
 {
-    CPUTLBDesc *d = &cpu->neg.tlb.d[mmu_idx];
     int k;
 
-    assert_cpu_is_self_or_stopped(cpu);
     for (k = 0; k < CPU_VTLB_SIZE; k++) {
         if (tlb_flush_entry_mask_locked(&d->vtable[k], page, mask)) {
-            tlb_n_used_entries_dec(cpu, mmu_idx);
+            d->n_used_entries--;
         }
     }
 }
 
-static inline void tlb_flush_vtlb_page_locked(CPUState *cpu, int mmu_idx,
-                                              vaddr page)
-{
-    tlb_flush_vtlb_page_mask_locked(cpu, mmu_idx, page, -1);
-}
-
 /* Return true if the entire tlb was flushed. */
-static bool tlb_flush_page_locked(CPUState *cpu, int midx, vaddr page)
+static bool tlb_flush_page_locked(CPUTLBDesc *d, CPUTLBDescFast *f, vaddr page)
 {
-    vaddr lp_addr = cpu->neg.tlb.d[midx].large_page_addr;
-    vaddr lp_mask = cpu->neg.tlb.d[midx].large_page_mask;
-
     /* Check if we need to flush due to large pages.  */
-    if ((page & lp_mask) == lp_addr) {
-        tlb_flush_one_mmuidx_locked(cpu, midx, get_clock_realtime());
+    if ((page & d->large_page_mask) == d->large_page_addr) {
+        tlb_resize_and_flush_locked(d, f, get_clock_realtime());
         return true;
     }
-    if (tlb_flush_entry_locked(tlb_entry(cpu, midx, page), page)) {
-        tlb_n_used_entries_dec(cpu, midx);
+    if (tlb_flush_entry_locked(tlb_fast_entry(f, page), page)) {
+        d->n_used_entries--;
     }
-    tlb_flush_vtlb_page_locked(cpu, midx, page);
+    tlb_flush_vtlb_page_mask_locked(d, page, -1);
     return false;
+}
+
+/*
+ * Discard jump cache entries for any tb which might potentially overlap the
+ * flushed pages, which includes the previous; or all, if the entire tlb was
+ * flushed, or that takes less time than to clear each entry.
+ */
+static void tb_jmp_cache_flush_pages(CPUJumpCache *jc, vaddr addr, vaddr n,
+                                     bool all)
+{
+    if (all || n >= TB_JMP_CACHE_SIZE / TB_JMP_PAGE_SIZE) {
+        if (jc) {
+            tb_jmp_cache_clear(jc);
+        }
+        return;
+    }
+    for (vaddr i = 0; i <= n; i++) {
+        tb_jmp_cache_clear_page(jc, addr + (i - 1) * TARGET_PAGE_SIZE);
+    }
 }
 
 /**
@@ -504,28 +674,30 @@ static void tlb_flush_page_by_mmuidx_async_0(CPUState *cpu,
                                              MMUIdxMap idxmap)
 {
     int mmu_idx;
-    bool flush_all = false;
+    MMUIdxMap flush_all = 0;
 
     assert_cpu_is_self_or_stopped(cpu);
 
     qemu_spin_lock(&cpu->neg.tlb.c.lock);
     for (mmu_idx = 0; mmu_idx < NB_MMU_MODES; mmu_idx++) {
         if ((idxmap >> mmu_idx) & 1) {
-            flush_all |= tlb_flush_page_locked(cpu, mmu_idx, addr);
+            if (tlb_flush_page_locked(&cpu->neg.tlb.d[mmu_idx],
+                                      cpu_tlb_fast(cpu, mmu_idx), addr)) {
+                flush_all |= 1u << mmu_idx;
+            }
         }
+    }
+    tlb_flush_contexts_locked(cpu, (TLBFlushRangeData){
+        .addr = addr, .len = TARGET_PAGE_SIZE, .idxmap = idxmap,
+        .bits = target_long_bits(),
+    });
+    if (flush_all & ~context_idxmap(cpu)) {
+        /* Their jump caches are also for this MMU index. */
+        tlb_drop_contexts_locked(cpu);
     }
     qemu_spin_unlock(&cpu->neg.tlb.c.lock);
 
-    /*
-     * Discard jump cache entries for any tb which might potentially
-     * overlap the flushed page, which includes the previous.
-     */
-    if (flush_all) {
-        tcg_flush_jmp_cache(cpu);
-    } else {
-        tb_jmp_cache_clear_page(cpu, addr - TARGET_PAGE_SIZE);
-        tb_jmp_cache_clear_page(cpu, addr);
-    }
+    tb_jmp_cache_flush_pages(cpu->tb_jmp_cache, addr, 1, flush_all);
 }
 
 /**
@@ -632,12 +804,10 @@ void tlb_flush_page_all_cpus_synced(CPUState *src, vaddr addr)
 }
 
 /* Return true if the entire tlb was flushed. */
-static bool tlb_flush_range_locked(CPUState *cpu, int midx,
+static bool tlb_flush_range_locked(CPUTLBDesc *d, CPUTLBDescFast *f,
                                    vaddr addr, vaddr len,
                                    unsigned bits)
 {
-    CPUTLBDesc *d = &cpu->neg.tlb.d[midx];
-    CPUTLBDescFast *f = cpu_tlb_fast(cpu, midx);
     vaddr mask = MAKE_64BIT_MASK(0, bits);
     vaddr lp_addr = d->large_page_addr;
     vaddr lp_last = ~d->large_page_mask;
@@ -653,7 +823,7 @@ static bool tlb_flush_range_locked(CPUState *cpu, int midx,
      * test all of the entries in the TLB than it will to flush it all.
      */
     if (mask < f->mask || len > f->mask) {
-        tlb_flush_one_mmuidx_locked(cpu, midx, get_clock_realtime());
+        tlb_resize_and_flush_locked(d, f, get_clock_realtime());
         return true;
     }
 
@@ -664,33 +834,26 @@ static bool tlb_flush_range_locked(CPUState *cpu, int midx,
     if (lp_addr != (vaddr)-1 &&
         (lp_last >= mask || ((addr - lp_addr) & mask) <= lp_last ||
          ((lp_addr - addr) & mask) < len)) {
-        tlb_flush_one_mmuidx_locked(cpu, midx, get_clock_realtime());
+        tlb_resize_and_flush_locked(d, f, get_clock_realtime());
         return true;
     }
 
     for (vaddr i = 0; i < len; i += TARGET_PAGE_SIZE) {
         vaddr page = addr + i;
-        CPUTLBEntry *entry = tlb_entry(cpu, midx, page);
+        CPUTLBEntry *entry = tlb_fast_entry(f, page);
 
         if (tlb_flush_entry_mask_locked(entry, page, mask)) {
-            tlb_n_used_entries_dec(cpu, midx);
+            d->n_used_entries--;
         }
-        tlb_flush_vtlb_page_mask_locked(cpu, midx, page, mask);
+        tlb_flush_vtlb_page_mask_locked(d, page, mask);
     }
     return false;
 }
 
-typedef struct {
-    vaddr addr;
-    vaddr len;
-    MMUIdxMap idxmap;
-    unsigned bits;
-} TLBFlushRangeData;
-
 static void tlb_flush_range_by_mmuidx_async_0(CPUState *cpu,
                                               TLBFlushRangeData d)
 {
-    bool flush_all = false;
+    MMUIdxMap flush_all = 0;
     int mmu_idx;
 
     assert_cpu_is_self_or_stopped(cpu);
@@ -698,30 +861,22 @@ static void tlb_flush_range_by_mmuidx_async_0(CPUState *cpu,
     qemu_spin_lock(&cpu->neg.tlb.c.lock);
     for (mmu_idx = 0; mmu_idx < NB_MMU_MODES; mmu_idx++) {
         if ((d.idxmap >> mmu_idx) & 1) {
-            flush_all |= tlb_flush_range_locked(cpu, mmu_idx, d.addr,
-                                                d.len, d.bits);
+            if (tlb_flush_range_locked(&cpu->neg.tlb.d[mmu_idx],
+                                       cpu_tlb_fast(cpu, mmu_idx),
+                                       d.addr, d.len, d.bits)) {
+                flush_all |= 1u << mmu_idx;
+            }
         }
+    }
+    tlb_flush_contexts_locked(cpu, d);
+    if (flush_all & ~context_idxmap(cpu)) {
+        /* Their jump caches are also for this MMU index. */
+        tlb_drop_contexts_locked(cpu);
     }
     qemu_spin_unlock(&cpu->neg.tlb.c.lock);
 
-    /*
-     * If the length is larger than the jump cache size, then it will take
-     * longer to clear each entry individually than it will to clear it all.
-     */
-    if (flush_all || d.len >= (TARGET_PAGE_SIZE * TB_JMP_CACHE_SIZE)) {
-        tcg_flush_jmp_cache(cpu);
-        return;
-    }
-
-    /*
-     * Discard jump cache entries for any tb which might potentially
-     * overlap the flushed pages, which includes the previous.
-     */
-    d.addr -= TARGET_PAGE_SIZE;
-    for (vaddr i = 0, n = d.len / TARGET_PAGE_SIZE + 1; i < n; i++) {
-        tb_jmp_cache_clear_page(cpu, d.addr);
-        d.addr += TARGET_PAGE_SIZE;
-    }
+    tb_jmp_cache_flush_pages(cpu->tb_jmp_cache, d.addr,
+                             d.len / TARGET_PAGE_SIZE, flush_all);
 }
 
 static void tlb_flush_range_by_mmuidx_async_1(CPUState *cpu,
@@ -879,6 +1034,23 @@ static inline void copy_tlb_helper_locked(CPUTLBEntry *d, const CPUTLBEntry *s)
     *d = *s;
 }
 
+static void tlb_reset_dirty_locked(CPUTLBDesc *desc, CPUTLBDescFast *fast,
+                                   uintptr_t start, uintptr_t length)
+{
+    unsigned int n = tlb_n_entries(fast);
+    unsigned int i;
+
+    for (i = 0; i < n; i++) {
+        tlb_reset_dirty_range_locked(&desc->fulltlb[i], &fast->table[i],
+                                     start, length);
+    }
+
+    for (i = 0; i < CPU_VTLB_SIZE; i++) {
+        tlb_reset_dirty_range_locked(&desc->vfulltlb[i], &desc->vtable[i],
+                                     start, length);
+    }
+}
+
 /* This is a cross vCPU call (i.e. another vCPU resetting the flags of
  * the target vCPU).
  * We must take tlb_c.lock to avoid racing with another vCPU update. The only
@@ -890,21 +1062,10 @@ void tlb_reset_dirty(CPUState *cpu, uintptr_t start, uintptr_t length)
 
     qemu_spin_lock(&cpu->neg.tlb.c.lock);
     for (mmu_idx = 0; mmu_idx < NB_MMU_MODES; mmu_idx++) {
-        CPUTLBDesc *desc = &cpu->neg.tlb.d[mmu_idx];
-        CPUTLBDescFast *fast = cpu_tlb_fast(cpu, mmu_idx);
-        unsigned int n = tlb_n_entries(fast);
-        unsigned int i;
-
-        for (i = 0; i < n; i++) {
-            tlb_reset_dirty_range_locked(&desc->fulltlb[i], &fast->table[i],
-                                         start, length);
-        }
-
-        for (i = 0; i < CPU_VTLB_SIZE; i++) {
-            tlb_reset_dirty_range_locked(&desc->vfulltlb[i], &desc->vtable[i],
-                                         start, length);
-        }
+        tlb_reset_dirty_locked(&cpu->neg.tlb.d[mmu_idx],
+                               cpu_tlb_fast(cpu, mmu_idx), start, length);
     }
+    tlb_reset_dirty_contexts_locked(cpu, start, length);
     qemu_spin_unlock(&cpu->neg.tlb.c.lock);
 }
 
@@ -943,6 +1104,199 @@ static void tlb_set_dirty(CPUState *cpu, vaddr addr, ram_addr_t ram_addr)
         }
     }
     qemu_spin_unlock(&cpu->neg.tlb.c.lock);
+}
+
+/*
+ * Does to a context what was to be done to it since it was put aside. Returns
+ * whether that was possible. Called with tlb_c.lock held.
+ */
+static bool tlb_context_catch_up_locked(CPUTLBContexts *c, CPUTLBContext *ctx)
+{
+    if (c->nb_flushes - ctx->flushed > TLB_NB_FLUSHES) {
+        return false;
+    }
+    for (; ctx->flushed < c->nb_flushes; ctx->flushed++) {
+        const TLBFlushRangeData *flush =
+            &c->flushes[ctx->flushed % TLB_NB_FLUSHES];
+        bool all = false;
+        int i = 0;
+
+        for (MMUIdxMap work = c->idxmap; work; work &= work - 1, i++) {
+            if ((ctx->dirty & (1u << i)) &&
+                ((flush->idxmap >> ctz32(work)) & 1)) {
+                all |= tlb_flush_range_locked(&ctx->d[i], &ctx->f[i],
+                                              flush->addr, flush->len,
+                                              flush->bits);
+            }
+        }
+        tb_jmp_cache_flush_pages(ctx->jc, flush->addr,
+                                 flush->len / TARGET_PAGE_SIZE, all);
+    }
+    if (ctx->clean_start != ctx->clean_end) {
+        for (MMUIdxMap work = ctx->dirty; work; work &= work - 1) {
+            int i = ctz32(work);
+
+            tlb_reset_dirty_locked(&ctx->d[i], &ctx->f[i], ctx->clean_start,
+                                   ctx->clean_end - ctx->clean_start);
+        }
+    }
+    return true;
+}
+
+/* Whether tlb_mmu_resize_locked() would make it larger. */
+static bool tlb_too_full(const CPUTLBDesc *desc, CPUTLBDescFast *fast)
+{
+    size_t n = tlb_n_entries(fast);
+
+    return desc->n_used_entries > n / 4 * 3 && n < 1 << CPU_TLB_DYN_MAX_BITS;
+}
+
+void tlb_switch_asid(CPUState *cpu, MMUIdxMap idxmap, uint32_t old,
+                     uint32_t new)
+{
+    CPUTLBCommon *common = &cpu->neg.tlb.c;
+    CPUTLBContexts *c = common->contexts;
+    CPUTLBContext *ctx;
+    CPUJumpCache *jc;
+    int64_t now = get_clock_realtime();
+    MMUIdxMap dirty = 0;
+    bool found = false, clear_jc = false;
+    int i;
+
+    assert_cpu_is_self_or_stopped(cpu);
+    if (old == new) {
+        return;
+    }
+    if (!c) {
+        assert(ctpop32(idxmap) <= TLB_CONTEXT_MODES);
+        c = g_new0(CPUTLBContexts, 1);
+        c->idxmap = idxmap;
+        c->time = 1;
+    }
+    assert(c->idxmap == idxmap);
+
+    /* The one for @new, or else what was put aside the longest ago. */
+    ctx = &c->ctx[0];
+    for (i = 0; i < TLB_NB_CONTEXTS; i++) {
+        if (c->ctx[i].time && c->ctx[i].asid == new) {
+            ctx = &c->ctx[i];
+            found = true;
+            break;
+        }
+        if (c->ctx[i].time < ctx->time) {
+            ctx = &c->ctx[i];
+        }
+    }
+
+    qemu_spin_lock(&common->lock);
+    common->contexts = c;
+    found = found && tlb_context_catch_up_locked(c, ctx);
+    i = 0;
+    for (MMUIdxMap work = idxmap; work; work &= work - 1, i++) {
+        int mmu_idx = ctz32(work);
+        MMUIdxMap bit = 1u << mmu_idx, ctx_bit = 1u << i;
+        CPUTLBDesc *desc = &cpu->neg.tlb.d[mmu_idx], d;
+        CPUTLBDescFast *fast = cpu_tlb_fast(cpu, mmu_idx), f;
+
+        if (!(common->dirty & bit) && !(ctx->dirty & ctx_bit)) {
+            /* Neither has an entry. */
+            continue;
+        }
+        if (!ctx->f[i].table) {
+            tlb_mmu_init(&ctx->d[i], &ctx->f[i], now);
+        } else if ((ctx->dirty & ctx_bit) &&
+                   (!found || tlb_too_full(&ctx->d[i], &ctx->f[i]))) {
+            /*
+             * This is also the time to make one larger that got too full, as
+             * it may never be flushed otherwise.
+             */
+            tlb_resize_and_flush_locked(&ctx->d[i], &ctx->f[i], now);
+            ctx->dirty &= ~ctx_bit;
+            /* It is no longer known what large pages the TBs may be from. */
+            clear_jc = true;
+        }
+        d = *desc;
+        *desc = ctx->d[i];
+        ctx->d[i] = d;
+        f = *fast;
+        *fast = ctx->f[i];
+        ctx->f[i] = f;
+        if (common->dirty & bit) {
+            dirty |= ctx_bit;
+        }
+        if (ctx->dirty & ctx_bit) {
+            common->dirty |= bit;
+        } else {
+            common->dirty &= ~bit;
+        }
+    }
+    ctx->dirty = dirty;
+    ctx->asid = old;
+    ctx->time = ++c->time;
+    ctx->flushed = c->nb_flushes;
+    c->nb_flushes_seen = c->nb_flushes;
+    ctx->clean_start = ctx->clean_end = 0;
+    c->asid = new;
+    c->asid_known = true;
+    qemu_spin_unlock(&common->lock);
+
+    if (!ctx->jc) {
+        ctx->jc = g_new0(CPUJumpCache, 1);
+    } else if (!found || clear_jc) {
+        tb_jmp_cache_clear(ctx->jc);
+    }
+    /* Other CPUs may be about to look for an invalidated TB in either. */
+    jc = cpu->tb_jmp_cache;
+    qatomic_set(&cpu->tb_jmp_cache, ctx->jc);
+    ctx->jc = jc;
+}
+
+static bool tlb_has_asid(uint32_t asids, uint16_t asid)
+{
+    return (asids & 0xffff) == asid || asids >> 16 == asid;
+}
+
+static void tlb_flush_asid_async_work(CPUState *cpu, run_on_cpu_data data)
+{
+    CPUTLBContexts *c = cpu->neg.tlb.c.contexts;
+    MMUIdxMap idxmap = data.target_ptr >> 16;
+    uint16_t asid = data.target_ptr;
+
+    /* Without contexts, it never changed the ASID, which can be any. */
+    if (!c || !c->asid_known) {
+        tlb_flush_by_mmuidx(cpu, idxmap);
+        return;
+    }
+    if (tlb_has_asid(c->asid, asid)) {
+        tlb_flush_current(cpu, idxmap, false);
+    }
+    qemu_spin_lock(&cpu->neg.tlb.c.lock);
+    for (int i = 0; i < TLB_NB_CONTEXTS; i++) {
+        if (tlb_has_asid(c->ctx[i].asid, asid)) {
+            c->ctx[i].time = 0;
+        }
+    }
+    qemu_spin_unlock(&cpu->neg.tlb.c.lock);
+}
+
+static run_on_cpu_data tlb_flush_asid_data(MMUIdxMap idxmap, uint16_t asid)
+{
+    return RUN_ON_CPU_TARGET_PTR((vaddr)idxmap << 16 | asid);
+}
+
+void tlb_flush_asid(CPUState *cpu, MMUIdxMap idxmap, uint16_t asid)
+{
+    assert_cpu_is_self_or_stopped(cpu);
+    tlb_flush_asid_async_work(cpu, tlb_flush_asid_data(idxmap, asid));
+}
+
+void tlb_flush_asid_all_cpus_synced(CPUState *src_cpu, MMUIdxMap idxmap,
+                                    uint16_t asid)
+{
+    const run_on_cpu_func fn = tlb_flush_asid_async_work;
+
+    flush_all_helper(src_cpu, fn, tlb_flush_asid_data(idxmap, asid));
+    async_safe_run_on_cpu(src_cpu, fn, tlb_flush_asid_data(idxmap, asid));
 }
 
 /* Our TLB does not support large pages, so remember the area covered by
@@ -1100,7 +1454,7 @@ void tlb_set_page_full(CPUState *cpu, int mmu_idx,
     tlb->c.dirty |= 1 << mmu_idx;
 
     /* Make sure there's no cached translation for the new page.  */
-    tlb_flush_vtlb_page_locked(cpu, mmu_idx, addr_page);
+    tlb_flush_vtlb_page_mask_locked(desc, addr_page, -1);
 
     /*
      * Only evict the old entry to the victim tlb if it's for a

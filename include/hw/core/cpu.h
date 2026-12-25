@@ -318,6 +318,8 @@ typedef struct CPUTLBCommon {
      * Protected by tlb_c.lock.
      */
     MMUIdxMap dirty;
+    /* The entries of other address spaces: see tlb_switch_asid(). */
+    struct CPUTLBContexts *contexts;
     /*
      * Statistics.  These are not lock protected, but are read and
      * written atomically.  This allows the monitor to print a snapshot
