@@ -11,4 +11,8 @@
 REGS('r', TCG_MASK_GP_REGISTERS)
 REGS('w', TCG_MASK_VECTOR_REGISTERS)
 
-/* There are no gadgets that take a constant from the register allocator. */
+/* The fixed data registers of the 128-bit guest load/store gadgets. */
+REGS('a', 1u << TCG_REG_R0)
+REGS('b', 1u << TCG_REG_R1)
+REGS('c', 1u << TCG_REG_R2)
+REGS('d', 1u << TCG_REG_R3)
