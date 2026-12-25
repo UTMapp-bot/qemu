@@ -1169,6 +1169,26 @@ static void gen_adc_CC(int sf, TCGv_i64 dest, TCGv_i64 t0, TCGv_i64 t1)
  */
 
 /*
+ * Set the syndrome that a data abort of a load or store of a GPR has.
+ */
+static void set_ldst_syndrome(DisasContext *s, MemOp memop, bool iss_valid,
+                              unsigned int iss_srt, bool iss_sf, bool iss_ar)
+{
+    if (iss_valid) {
+        uint32_t syn;
+
+        syn = syn_data_abort_with_iss(0,
+                                      (memop & MO_SIZE),
+                                      (memop & MO_SIGN) != 0,
+                                      iss_srt,
+                                      iss_sf,
+                                      iss_ar,
+                                      0, 0, 0, 0, 0, false);
+        disas_set_insn_syndrome(s, syn);
+    }
+}
+
+/*
  * Store from GPR register to memory.
  */
 static void do_gpr_st_memidx(DisasContext *s, TCGv_i64 source,
@@ -1178,19 +1198,7 @@ static void do_gpr_st_memidx(DisasContext *s, TCGv_i64 source,
                              bool iss_sf, bool iss_ar)
 {
     tcg_gen_qemu_st_i64(source, tcg_addr, memidx, memop);
-
-    if (iss_valid) {
-        uint32_t syn;
-
-        syn = syn_data_abort_with_iss(0,
-                                      (memop & MO_SIZE),
-                                      false,
-                                      iss_srt,
-                                      iss_sf,
-                                      iss_ar,
-                                      0, 0, 0, 0, 0, false);
-        disas_set_insn_syndrome(s, syn);
-    }
+    set_ldst_syndrome(s, memop & ~MO_SIGN, iss_valid, iss_srt, iss_sf, iss_ar);
 }
 
 static void do_gpr_st(DisasContext *s, TCGv_i64 source,
@@ -1217,19 +1225,7 @@ static void do_gpr_ld_memidx(DisasContext *s, TCGv_i64 dest, TCGv_i64 tcg_addr,
         g_assert((memop & MO_SIZE) <= MO_32);
         tcg_gen_ext32u_i64(dest, dest);
     }
-
-    if (iss_valid) {
-        uint32_t syn;
-
-        syn = syn_data_abort_with_iss(0,
-                                      (memop & MO_SIZE),
-                                      (memop & MO_SIGN) != 0,
-                                      iss_srt,
-                                      iss_sf,
-                                      iss_ar,
-                                      0, 0, 0, 0, 0, false);
-        disas_set_insn_syndrome(s, syn);
-    }
+    set_ldst_syndrome(s, memop, iss_valid, iss_srt, iss_sf, iss_ar);
 }
 
 static void do_gpr_ld(DisasContext *s, TCGv_i64 dest, TCGv_i64 tcg_addr,
@@ -3831,6 +3827,23 @@ static void op_addr_ldstpair_post(DisasContext *s, arg_ldstpair *a,
     }
 }
 
+/* The MemOp of a pair of general registers, each of size sz, as one access. */
+static MemOp ldstpair_memop(DisasContext *s, MemOp sz)
+{
+    /*
+     * With LSE2, non-sign-extending pairs are treated atomically if
+     * aligned, and if unaligned one of the pair will be completely
+     * within a 16-byte block and that element will be atomic.
+     * Otherwise each element is separately atomic.
+     * In all cases, issue one operation with the correct atomicity.
+     */
+    MemOp mop = sz + 1;
+
+    mop |= (sz == 2 ? MO_ALIGN_4 : MO_ALIGN_8);
+    mop |= (s->align_mem ? 0 : MO_ALIGN_TLB_ONLY);
+    return finalize_memop_pair(s, mop);
+}
+
 static bool trans_STP(DisasContext *s, arg_ldstpair *a)
 {
     uint64_t offset = a->imm << a->sz;
@@ -3843,17 +3856,8 @@ static bool trans_STP(DisasContext *s, arg_ldstpair *a)
     /*
      * We built mop above for the single logical access -- rebuild it
      * now for the paired operation.
-     *
-     * With LSE2, non-sign-extending pairs are treated atomically if
-     * aligned, and if unaligned one of the pair will be completely
-     * within a 16-byte block and that element will be atomic.
-     * Otherwise each element is separately atomic.
-     * In all cases, issue one operation with the correct atomicity.
      */
-    mop = a->sz + 1;
-    mop |= (a->sz == 2 ? MO_ALIGN_4 : MO_ALIGN_8);
-    mop |= (s->align_mem ? 0 : MO_ALIGN_TLB_ONLY);
-    mop = finalize_memop_pair(s, mop);
+    mop = ldstpair_memop(s, a->sz);
     if (a->sz == 2) {
         TCGv_i64 tmp = tcg_temp_new_i64();
 
@@ -3891,19 +3895,10 @@ static bool trans_LDP(DisasContext *s, arg_ldstpair *a)
      * We built mop above for the single logical access -- rebuild it
      * now for the paired operation.
      *
-     * With LSE2, non-sign-extending pairs are treated atomically if
-     * aligned, and if unaligned one of the pair will be completely
-     * within a 16-byte block and that element will be atomic.
-     * Otherwise each element is separately atomic.
-     * In all cases, issue one operation with the correct atomicity.
-     *
      * This treats sign-extending loads like zero-extending loads,
      * since that reuses the most code below.
      */
-    mop = a->sz + 1;
-    mop |= (a->sz == 2 ? MO_ALIGN_4 : MO_ALIGN_8);
-    mop |= (s->align_mem ? 0 : MO_ALIGN_TLB_ONLY);
-    mop = finalize_memop_pair(s, mop);
+    mop = ldstpair_memop(s, a->sz);
     if (a->sz == 2) {
         int o2 = s->be_data == MO_LE ? 32 : 0;
         int o1 = o2 ^ 32;
