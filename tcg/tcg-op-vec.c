@@ -754,6 +754,44 @@ void tcg_gen_bitsel_vec(unsigned vece, TCGv_vec r, TCGv_vec a,
     }
 }
 
+static void check_fp_vec(TCGv_vec r, unsigned vece)
+{
+    tcg_debug_assert(vece == MO_32 || vece == MO_64);
+    tcg_debug_assert(tcg_can_emit_vec_op(INDEX_op_fp2_vec,
+                                         tcgv_vec_temp(r)->base_type,
+                                         vece) > 0);
+}
+
+void tcg_gen_fp1_vec(TCGFpOp1 op, unsigned vece, TCGv_vec r, TCGv_vec a)
+{
+    check_fp_vec(r, vece);
+    vec_gen_3(INDEX_op_fp1_vec, tcgv_vec_temp(r)->base_type, vece,
+              tcgv_vec_arg(r), tcgv_vec_arg(a), op);
+}
+
+void tcg_gen_fp2_vec(TCGFpOp2 op, unsigned vece, TCGv_vec r,
+                     TCGv_vec a, TCGv_vec b)
+{
+    check_fp_vec(r, vece);
+    vec_gen_4(INDEX_op_fp2_vec, tcgv_vec_temp(r)->base_type, vece,
+              tcgv_vec_arg(r), tcgv_vec_arg(a), tcgv_vec_arg(b), op);
+}
+
+void tcg_gen_fpmadd_vec(unsigned flags, unsigned vece, TCGv_vec r,
+                        TCGv_vec a, TCGv_vec b, TCGv_vec c)
+{
+    TCGOp *op = tcg_emit_op(INDEX_op_fpmadd_vec, 5);
+
+    check_fp_vec(r, vece);
+    TCGOP_TYPE(op) = tcgv_vec_temp(r)->base_type;
+    TCGOP_VECE(op) = vece;
+    op->args[0] = tcgv_vec_arg(r);
+    op->args[1] = tcgv_vec_arg(a);
+    op->args[2] = tcgv_vec_arg(b);
+    op->args[3] = tcgv_vec_arg(c);
+    op->args[4] = flags;
+}
+
 void tcg_gen_cmpsel_vec(TCGCond cond, unsigned vece, TCGv_vec r,
                         TCGv_vec a, TCGv_vec b, TCGv_vec c, TCGv_vec d)
 {
