@@ -912,30 +912,32 @@ simple("goto_tb", *GOTO_TB, operands=EXIT_OFS_OPERAND)
 # A goto_tb right after an addi_env, as nearly every TB leaves: the guest pc
 # moved on by a constant, then the jump to the next TB, in one gadget. Every
 # register is dead at a goto_tb, so it needs no register variants. The stream
-# holds addi_env's offset and immediate, then goto_tb's target. See
-# tcg_out_goto_tb().
-simple("addi_env_goto_tb",
-    "ldp x26, x27, [x28], #16",
-    "ldr x24, [x14, x26]",
-    "add x24, x24, x27",
-    "str x24, [x14, x26]",
-    *GOTO_TB,
-    operands=EXIT_OFS_OPERAND
-)
+# holds addi_env's offset and immediate, then goto_tb's target. addi32_env is
+# for a 32-bit pc. See tcg_out_goto_tb().
+for name, r in (("addi_env", "x"), ("addi32_env", "w")):
+    simple(f"{name}_goto_tb",
+        "ldp x26, x27, [x28], #16",
+        f"ldr {r}24, [x14, x26]",
+        f"add {r}24, {r}24, {r}27",
+        f"str {r}24, [x14, x26]",
+        *GOTO_TB,
+        operands=EXIT_OFS_OPERAND
+    )
 
 # The same with an sti32_env just before, as x86 stores cc_op when a TB
 # leaves: the stream starts with sti32_env's word.
-simple("sti32_addi_env_goto_tb",
-    "ldp x26, x27, [x28], #16",
-    "asr x24, x26, #32",
-    "str w26, [x14, x24]",
-    "ldr x24, [x14, x27]",
-    "ldr x26, [x28], #8",
-    "add x24, x24, x26",
-    "str x24, [x14, x27]",
-    *GOTO_TB,
-    operands=EXIT_OFS_OPERAND
-)
+for name, r in (("addi_env", "x"), ("addi32_env", "w")):
+    simple(f"sti32_{name}_goto_tb",
+        "ldp x26, x27, [x28], #16",
+        "asr x24, x26, #32",
+        "str w26, [x14, x24]",
+        f"ldr {r}24, [x14, x27]",
+        "ldr x26, [x28], #8",
+        f"add {r}24, {r}24, {r}26",
+        f"str {r}24, [x14, x27]",
+        *GOTO_TB,
+        operands=EXIT_OFS_OPERAND
+    )
 
 # goto_ptr: continue with the gadget stream whose address is in a register --
 # the next TB's, as helper_lookup_tb_ptr() found it, or the epilogue stream
@@ -1109,33 +1111,39 @@ ldst_dn("ld32s_i64", "ldrsw Xd, [Xn, x27]")
 
 START_COLLECTION("store")
 
-# Two 64-bit env slots side by side, as one gadget: the guest registers sit
+# Two env slots side by side, as one gadget: the guest registers sit
 # next to each other in env, so a TB's syncs and reloads of them come in
 # runs, and so do the halves of a 128-bit value moved to or from an XMM
-# register. The stream holds the offset of the lower slot, Xd's; Xm's is 8
-# above it. See tcg_out_ld() and tcg_out_st(). The loads are two LDRs, as
-# an LDP of one register to both is unpredictable.
-with_pair("stp_env", ('d', 'm'), "ldr x27, [x28], #8", "add x27, x14, x27",
-          "stp Xd, Xm, [x27]")
-with_pair("ldp_env", ('d', 'm'), "ldr x27, [x28], #8", "add x27, x14, x27",
-          "ldr Xd, [x27]", "ldr Xm, [x27, #8]")
+# register. The stream holds the offset of the lower slot, Xd's; Xm's is just
+# above it. See tcti_out_env_ldst(). The loads are two LDRs, as an LDP of one
+# register to both is unpredictable. The names with 32 are for 32-bit slots.
+for bits, r, size in (("", "X", 8), ("32", "W", 4)):
+    with_pair(f"stp{bits}_env", ('d', 'm'), "ldr x27, [x28], #8",
+              "add x27, x14, x27", f"stp {r}d, {r}m, [x27]")
+    with_pair(f"ldp{bits}_env", ('d', 'm'), "ldr x27, [x28], #8",
+              "add x27, x14, x27", f"ldr {r}d, [x27]",
+              f"ldr {r}m, [x27, #{size}]")
 
-# A 64-bit env slot updated by an add or and of an immediate, as one gadget
+# An env slot updated by an add or and of an immediate, as one gadget
 # for the load, the op and the store: Xn = the slot, Xd = Xn op imm, Xd back
 # to the slot. Above all this is the guest pc, which a TB moves on by a
 # constant before leaving to another page. The stream holds the offset, then
 # the immediate. See tcg_out_st().
 for op in ("add", "and"):
-    with_pair(f"{op}i_env", ('d', 'n'), "ldp x26, x27, [x28], #16", "ldr Xn, [x14, x26]",
-              f"{op} Xd, Xn, x27", "str Xd, [x14, x26]")
+    for bits, r in (("", "X"), ("32", "W")):
+        with_pair(f"{op}i{bits}_env", ('d', 'n'), "ldp x26, x27, [x28], #16",
+                  f"ldr {r}n, [x14, x26]", f"{op} {r}d, {r}n, {r.lower()}27",
+                  f"str {r}d, [x14, x26]")
 
 # The same without the store, for when the result goes elsewhere: Xn = the
 # slot (which Xn keeps), Xd = Xn op imm. Above all a guest address, a register
 # plus a displacement. The stream holds the offset, then the immediate. See
 # tcti_note_env_rmw().
 for op in ("add", "and"):
-    with_pair(f"ld_{op}i_env", ('d', 'n'), "ldp x26, x27, [x28], #16",
-              "ldr Xn, [x14, x26]", f"{op} Xd, Xn, x27")
+    for bits, r in (("", "X"), ("32", "W")):
+        with_pair(f"ld_{op}i{bits}_env", ('d', 'n'),
+                  "ldp x26, x27, [x28], #16", f"ldr {r}n, [x14, x26]",
+                  f"{op} {r}d, {r}n, {r.lower()}27")
 
 # A constant stored to an env slot: above all x86's cc_op, set as a TB
 # leaves. sti32_env's one stream word holds the constant in its low half and
