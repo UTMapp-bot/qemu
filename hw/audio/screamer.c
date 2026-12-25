@@ -587,6 +587,7 @@ static void screamer_write(void *opaque, hwaddr addr,
     case CODEC_STAT_REG:
     case CLIP_CNT_REG:
     case BYTE_SWAP_REG:
+    case FRAME_CNT_REG:
         s->regs[addr] = val & 0xffffffff;
         break;
     default:
