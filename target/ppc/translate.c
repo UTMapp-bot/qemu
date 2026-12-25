@@ -2667,6 +2667,21 @@ static void gen_lookup_and_goto_ptr(DisasContext *ctx)
     }
 }
 
+/* The same, after a branch, which changes nothing but cpu_nip and cpu_lr */
+static void gen_branch_and_goto_ptr(DisasContext *ctx)
+{
+    TCGv_i64 pc;
+
+    if (unlikely(ctx->singlestep_flags) ||
+        (tb_cflags(ctx->base.tb) & CF_NO_GOTO_PTR)) {
+        gen_lookup_and_goto_ptr(ctx);
+        return;
+    }
+    pc = tcg_temp_new_i64();
+    tcg_gen_extu_tl_i64(pc, cpu_nip);
+    translator_lookup_and_goto_ptr(&ctx->base, pc);
+}
+
 /***                                Branch                                 ***/
 static void gen_goto_tb(DisasContext *ctx, unsigned tb_slot_idx,
                         target_ulong dest)
@@ -2681,7 +2696,7 @@ static void gen_goto_tb(DisasContext *ctx, unsigned tb_slot_idx,
         tcg_gen_exit_tb(ctx->base.tb, tb_slot_idx);
     } else {
         tcg_gen_movi_tl(cpu_nip, dest & ~3);
-        gen_lookup_and_goto_ptr(ctx);
+        gen_branch_and_goto_ptr(ctx);
     }
 }
 

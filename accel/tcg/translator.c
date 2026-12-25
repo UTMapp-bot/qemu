@@ -23,6 +23,8 @@
 #include "internal-common.h"
 #include "disas/disas.h"
 #include "tb-internal.h"
+#include "tb-hash.h"
+#include "tb-jmp-cache.h"
 
 #ifndef CONFIG_USER_ONLY
 static void set_can_do_io(DisasContextBase *db, bool val)
@@ -150,6 +152,89 @@ bool translator_use_goto_tb(DisasContextBase *db, vaddr dest)
 
     /* Check for the dest on the same page as the start of the TB.  */
     return use_cross_page_goto_tb() || translator_is_same_page(db, dest);
+}
+
+/*
+ * What helper_lookup_tb_ptr() does when the jump cache has the TB, inline.
+ * This is worth it for returns and other branches to an address in a register.
+ */
+void translator_lookup_and_goto_ptr(DisasContextBase *db, TCGv_i64 pc)
+{
+#ifndef CONFIG_USER_ONLY
+    const uint32_t special = CF_COUNT_MASK | CF_NO_GOTO_TB | CF_NO_GOTO_PTR |
+                             CF_SINGLE_STEP | CF_MEMI_ONLY | CF_USE_ICOUNT |
+                             CF_NOIRQ | CF_PCREL | CF_BP_PAGE | CF_STEP_ATOMIC;
+    const intptr_t cpu = -(intptr_t)sizeof(CPUState);
+    TranslationBlock *tb = db->tb;
+    uint32_t cflags = tb_cflags(tb);
+    TCGLabel *miss;
+    TCGv_ptr jc, entry, next;
+    TCGv_i64 hash, t, diff;
+
+    if ((cflags & special) || db->plugin_enabled ||
+        qemu_loglevel_mask(CPU_LOG_TB_CPU | CPU_LOG_EXEC)) {
+        tcg_gen_lookup_and_goto_ptr();
+        return;
+    }
+
+    miss = gen_new_label();
+    jc = tcg_temp_new_ptr();
+    entry = tcg_temp_new_ptr();
+    next = tcg_temp_new_ptr();
+    hash = tcg_temp_new_i64();
+    t = tcg_temp_new_i64();
+    diff = tcg_temp_new_i64();
+
+    /* tb_jmp_cache_hash_func() */
+    tcg_gen_shri_i64(t, pc, TARGET_PAGE_BITS - TB_JMP_PAGE_BITS);
+    tcg_gen_xor_i64(t, t, pc);
+    tcg_gen_shri_i64(hash, t, TARGET_PAGE_BITS - TB_JMP_PAGE_BITS);
+    tcg_gen_andi_i64(hash, hash, TB_JMP_PAGE_MASK);
+    tcg_gen_andi_i64(t, t, TB_JMP_ADDR_MASK);
+    tcg_gen_or_i64(hash, hash, t);
+
+    tcg_gen_ld_ptr(jc, tcg_env, cpu + offsetof(CPUState, tb_jmp_cache));
+    tcg_gen_muli_i64(hash, hash, sizeof_field(CPUJumpCache, array[0]));
+    tcg_gen_trunc_i64_ptr(entry, hash);
+    tcg_gen_add_ptr(entry, entry, jc);
+
+    /*
+     * tb_jmp_cache_get(), and only the helper looks for breakpoints.  TCG
+     * takes time for each branch, so collect the differences: these are 0.
+     */
+    tcg_gen_ld_ptr(next, entry, offsetof(CPUJumpCache, array[0].tb));
+    tcg_gen_extu_ptr_i64(diff, next);
+    tcg_gen_setcondi_i64(TCG_COND_EQ, diff, diff, 0);
+    tcg_gen_ld_i64(t, entry, offsetof(CPUJumpCache, array[0].pc));
+    tcg_gen_xor_i64(t, t, pc);
+    tcg_gen_or_i64(diff, diff, t);
+    tcg_gen_ld_i64(t, entry, offsetof(CPUJumpCache, array[0].gen));
+    tcg_gen_ld_i64(hash, jc, offsetof(CPUJumpCache, gen));
+    tcg_gen_xor_i64(t, t, hash);
+    tcg_gen_or_i64(diff, diff, t);
+    tcg_gen_ld_i64(t, tcg_env,
+                   cpu + offsetof(CPUState, breakpoints.tqh_first));
+    tcg_gen_or_i64(diff, diff, t);
+    tcg_gen_brcondi_i64(TCG_COND_NE, diff, 0, miss);
+
+    /* tb_lookup() */
+    QEMU_BUILD_BUG_ON(offsetof(TranslationBlock, cflags) !=
+                      offsetof(TranslationBlock, flags) + 4);
+    tcg_gen_ld_i64(diff, next, offsetof(TranslationBlock, flags));
+    tcg_gen_xori_i64(diff, diff, HOST_BIG_ENDIAN
+                     ? deposit64(cflags, 32, 32, tb->flags)
+                     : deposit64(tb->flags, 32, 32, cflags));
+    tcg_gen_ld_i64(t, next, offsetof(TranslationBlock, cs_base));
+    tcg_gen_xori_i64(t, t, tb->cs_base);
+    tcg_gen_or_i64(diff, diff, t);
+    tcg_gen_brcondi_i64(TCG_COND_NE, diff, 0, miss);
+
+    tcg_gen_ld_ptr(next, next, offsetof(TranslationBlock, tc.ptr));
+    tcg_gen_goto_ptr(next);
+
+    gen_set_label(miss);
+#endif
+    tcg_gen_lookup_and_goto_ptr();
 }
 
 void translator_loop(CPUState *cpu, TranslationBlock *tb, int *max_insns,

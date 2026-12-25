@@ -165,6 +165,17 @@ void translator_loop(CPUState *cpu, TranslationBlock *tb, int *max_insns,
 bool translator_use_goto_tb(DisasContextBase *db, vaddr dest);
 
 /**
+ * translator_lookup_and_goto_ptr
+ * @db: Disassembly context
+ * @pc: the next pc, which the CPU state has already
+ *
+ * Like tcg_gen_lookup_and_goto_ptr(), but look into the TB jump cache first
+ * without a helper.  Only for the end of a TB which left the state unchanged
+ * that TCGCPUOps.get_tb_cpu_state() returns, except for the pc.
+ */
+void translator_lookup_and_goto_ptr(DisasContextBase *db, TCGv_i64 pc);
+
+/**
  * translator_io_start
  * @db: Disassembly context
  *
