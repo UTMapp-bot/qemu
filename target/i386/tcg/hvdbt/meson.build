@@ -75,5 +75,5 @@ hvdbt_translator = files(
 )
 
 hvdbt = declare_dependency(
-  sources: [hvdbt_translator, hvdbt_images],
+  sources: [files('host.c'), hvdbt_translator, hvdbt_images],
   dependencies: hvdbt_framework)
