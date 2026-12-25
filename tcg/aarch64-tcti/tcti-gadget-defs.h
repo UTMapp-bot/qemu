@@ -86,6 +86,15 @@ QEMU_BUILD_BUG_ON(sizeof_field(CPUTLBEntry, addend) != 8);
     ((1 << TCG_LOOKUP_JC_BITS) - (1 << (TCG_LOOKUP_JC_BITS / 2)))
 #define TCTI_LK_ADDR_MASK ((1 << (TCG_LOOKUP_JC_BITS / 2)) - 1)
 
+/* CPUState's fields that a target's own lookup gadgets reach from env */
+#define TCTI_LOOKUP_CPU_OFS(field) \
+    ((int)offsetof(CPUState, field) - (int)sizeof(CPUState))
+#define TCTI_LOOKUP_CFLAGS_OFS  TCTI_LOOKUP_CPU_OFS(tcg_cflags)
+#define TCTI_LOOKUP_JC_OFS      TCTI_LOOKUP_CPU_OFS(tb_jmp_cache)
+#define TCTI_LOOKUP_BP_OFS      TCTI_LOOKUP_CPU_OFS(breakpoints.tqh_first)
+#define TCTI_LOOKUP_IO_OFS      TCTI_LOOKUP_CPU_OFS(neg.can_do_io)
+QEMU_BUILD_BUG_ON(TCTI_LOOKUP_IO_OFS < -256);
+
 QEMU_BUILD_BUG_ON(TCTI_LK(extra_ofs) != TCTI_LK(flags_ofs) + 8);
 QEMU_BUILD_BUG_ON(TCTI_LK(mode_mask) != TCTI_LK(extra_mask) + 8);
 QEMU_BUILD_BUG_ON(TCTI_LK(zero_ofs) != TCTI_LK(mode) + 8);
