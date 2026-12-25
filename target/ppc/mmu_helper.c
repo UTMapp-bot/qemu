@@ -24,6 +24,7 @@
 #include "kvm_ppc.h"
 #include "mmu-hash64.h"
 #include "mmu-hash32.h"
+#include "mmu-books.h"
 #include "exec/cputlb.h"
 #include "exec/page-protection.h"
 #include "exec/target_page.h"
@@ -270,14 +271,47 @@ void ppc_tlb_invalidate_all(CPUPPCState *env)
         booke206_flush_tlb(env, -1, 0);
         break;
     case POWERPC_MMU_32B:
-        env->tlb_need_flush = 0;
-        tlb_flush(env_cpu(env));
+        env->tlb_need_flush |= TLB_NEED_LOCAL_FLUSH;
+        check_tlb_flush(env, false);
         break;
     default:
         /* XXX: TODO */
         cpu_abort(env_cpu(env), "Unknown MMU model %x\n", env->mmu_model);
         break;
     }
+}
+
+/*
+ * tlbie names a page within a segment, but not the segment: the page goes from
+ * all of them, and from the TLBs set aside for other segment registers.  Other
+ * CPUs follow at the next sync, see check_tlb_flush().
+ *
+ * Actual CPUs invalidate all pages with the same low bits in their number, as
+ * these share a set of the TLB, and an OS may use a tlbie for each of the 64
+ * sets to flush everything, perhaps with a sync after each.  So do that once
+ * all of them have had one, and also if there are too many for the other CPUs
+ * before a sync.
+ */
+static void hash32_tlbie(CPUPPCState *env, target_ulong addr)
+{
+    bool others = CPU_NEXT(first_cpu);
+
+    env->tlbie_sets |= 1ull << extract32(addr, TARGET_PAGE_BITS, 6);
+    if (env->tlbie_sets == UINT64_MAX ||
+        env->nb_tlbie_pages == PPC_TLBIE_PAGES) {
+        env->tlbie_sets = 0;
+        env->tlb_need_flush |= TLB_NEED_LOCAL_FLUSH;
+        if (others) {
+            env->tlb_need_flush |= TLB_NEED_GLOBAL_FLUSH;
+        }
+        return;
+    }
+    if (others) {
+        env->tlbie_pages[env->nb_tlbie_pages++] = addr;
+        env->tlb_need_flush |= TLB_NEED_PAGE_FLUSH;
+    }
+    tlb_flush_page_bits_by_mmuidx(env_cpu(env), addr,
+                                  PPC_TRANSLATED_MMUIDX_BITS, 28);
 }
 
 void ppc_tlb_invalidate_one(CPUPPCState *env, target_ulong addr)
@@ -301,13 +335,7 @@ void ppc_tlb_invalidate_one(CPUPPCState *env, target_ulong addr)
         ppc6xx_tlb_invalidate_virt(env, addr, 1);
         break;
     case POWERPC_MMU_32B:
-        /*
-         * Actual CPUs invalidate entire congruence classes based on
-         * the geometry of their TLBs and some OSes take that into
-         * account, we just mark the TLB to be flushed later (context
-         * synchronizing event or sync instruction on 32-bit).
-         */
-        env->tlb_need_flush |= TLB_NEED_LOCAL_FLUSH;
+        hash32_tlbie(env, addr);
         break;
     default:
         /* Should never reach here with other MMU models */
@@ -371,7 +399,11 @@ void HELPER(store_sr)(CPUPPCState *env, target_ulong srnum, target_ulong value)
             }
         }
 #else
-        env->tlb_need_flush |= TLB_NEED_LOCAL_FLUSH;
+        if (env->mmu_model == POWERPC_MMU_32B) {
+            env->tlb_need_flush |= TLB_NEED_SR_SWITCH;
+        } else {
+            env->tlb_need_flush |= TLB_NEED_LOCAL_FLUSH;
+        }
 #endif
     }
 }
@@ -1362,6 +1394,13 @@ bool ppc_cpu_tlb_fill(CPUState *cs, vaddr eaddr, int size,
 
     if (ppc_xlate(cpu, eaddr, access_type, &raddr,
                   &page_size, &prot, mmu_idx, !probe)) {
+        if (cpu->env.mmu_model == POWERPC_MMU_32B && !mmuidx_real(mmu_idx)) {
+            /* This may come from a new value of the segment register. */
+            unsigned sr = extract32(eaddr, 28, 4);
+
+            cpu->env.sr_tlb_mixed |=
+                (uint32_t)cpu->env.sr[sr] != cpu->env.sr_tlb[sr];
+        }
         tlb_set_page(cs, eaddr & TARGET_PAGE_MASK, raddr & TARGET_PAGE_MASK,
                      prot, mmu_idx, 1UL << page_size);
         return true;
