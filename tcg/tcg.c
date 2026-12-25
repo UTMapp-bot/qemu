@@ -6118,7 +6118,7 @@ bool tcg_rich_access(MemOp memop, bool *align)
 
     /* An alignment that is less than the size counts as the size. */
     *align = aa.align != MO_8;
-    return aa.align <= size && (size < MO_128 || have_lse2);
+    return aa.align <= size && (aa.atom < MO_128 || have_lse2);
 }
 
 /*
