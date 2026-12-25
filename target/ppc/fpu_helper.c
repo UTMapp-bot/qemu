@@ -1045,21 +1045,6 @@ void HELPER(rcg_fcmp)(CPUPPCState *env, uint32_t ordered, uint32_t crf,
 #endif /* CONFIG_TCG_THREADED_INTERPRETER */
 #endif /* !CONFIG_USER_ONLY */
 
-/* fsel - fsel. */
-uint64_t HELPER(FSEL)(uint64_t a, uint64_t b, uint64_t c)
-{
-    CPU_DoubleU fa;
-
-    fa.ll = a;
-
-    if ((!float64_is_neg(fa.d) || float64_is_zero(fa.d)) &&
-        !float64_is_any_nan(fa.d)) {
-        return c;
-    } else {
-        return b;
-    }
-}
-
 uint32_t HELPER(FTDIV)(uint64_t fra, uint64_t frb)
 {
     int fe_flag = 0;
