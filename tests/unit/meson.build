@@ -198,6 +198,10 @@ if have_ga and host_os in ['freebsd', 'linux']
   test_deps += {'test-qga': qga}
 endif
 
+if hvdbt.found()
+  tests += {'test-hvdbt-translate': [hvdbt_translator]}
+endif
+
 test_env = environment()
 test_env.set('G_TEST_SRCDIR', meson.current_source_dir())
 test_env.set('G_TEST_BUILDDIR', meson.current_build_dir())
