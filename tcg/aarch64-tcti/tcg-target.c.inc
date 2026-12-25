@@ -679,6 +679,12 @@ static int tcti_inline_fp_form(const TCGInlineFP *fp)
 }
 
 #ifdef TCG_HAVE_RCG
+/* The last rich op's gadget and where it is, for tcti_out_own_lookup(). */
+static __thread struct {
+    tcg_insn_unit *start, *end;
+    const void *gadget;
+} tcti_last_rich;
+
 /*
  * An RCG gadget, for a whole guest instruction: its address, then the
  * operand words it loads first (rcg-gen.py's TctiHarness). Its slow paths
@@ -687,10 +693,13 @@ static int tcti_inline_fp_form(const TCGInlineFP *fp)
 static void tcg_out_rich(TCGContext *s, const void *gadget,
                          const uint64_t *words, unsigned nb_words)
 {
+    tcti_last_rich.start = s->code_ptr;
+    tcti_last_rich.gadget = gadget;
     tcg_out_gadget(s, gadget);
     for (unsigned i = 0; i < nb_words; i++) {
         tcg_out64(s, words[i]);
     }
+    tcti_last_rich.end = s->code_ptr;
 }
 
 /*
@@ -977,6 +986,9 @@ static void tcti_rewind(TCGContext *s, tcg_insn_unit *to)
 #ifdef TCG_HAVE_RCG
     if (tcti_last_rich_br.end > to) {
         tcti_last_rich_br.end = NULL;
+    }
+    if (tcti_last_rich.end > to) {
+        tcti_last_rich.end = NULL;
     }
 #endif
     s->code_ptr = to;
@@ -1279,6 +1291,44 @@ static void tcg_out_goto_tb(TCGContext *s, int which)
     set_jmp_reset_offset(s, which);
 }
 
+#ifdef TCG_HAVE_RCG
+/*
+ * Put a gadget of the target's own in place of the last lookup_tb, and of the
+ * rich op before it if there is one that does both.
+ */
+static bool tcti_out_own_lookup(TCGContext *s)
+{
+    tcg_insn_unit *start = tcti_last_lookup.start;
+    const void *gadget = NULL;
+
+    for (int i = 0; i < TCG_LOOKUP_NB_OWN; i++) {
+        const void *after = tcg_lookup_key.own[i].after;
+
+        if (!after && !gadget) {
+            gadget = tcg_lookup_key.own[i].gadget;
+        } else if (after && tcti_last_rich.end == tcti_last_lookup.start &&
+                   tcti_last_rich.gadget == after &&
+                   !tcti_label_within(s, tcti_last_rich.start, s->code_ptr)) {
+            gadget = tcg_lookup_key.own[i].gadget;
+            start = tcti_last_rich.start;
+        }
+    }
+    if (!gadget) {
+        return false;
+    }
+    trace_rcg_jumps(gadget);
+    tcti_rewind(s, start);
+    /* rcg.py's LOOKUP_WORDS; the last is for the gadget to write. */
+    tcg_out_gadget(s, gadget);
+    tcg_out64(s, (uintptr_t)helper_lookup_tb_ptr);
+    tcg_out64(s, (uintptr_t)tcg_lookup_key.loglevel);
+    tcg_out64(s, tcg_lookup_key.log_mask);
+    tcg_out64(s, 0);
+    tcti_last_lookup.end = NULL;
+    return true;
+}
+#endif
+
 /*
  * Continue with the gadget stream at a0 without leaving it: the next TB's,
  * or tcg_code_gen_epilogue's, which exits to the main loop.
@@ -1295,6 +1345,11 @@ static void tcg_out_goto_ptr(TCGContext *s, TCGReg a0)
     if (a0 == TCG_REG_R0 && tcti_last_lookup.end == s->code_ptr &&
         !tcti_label_within(s, tcti_last_lookup.start, s->code_ptr)) {
         tcg_debug_assert(!tcg_splitwx_diff);
+#ifdef TCG_HAVE_RCG
+        if (tcti_out_own_lookup(s)) {
+            return;
+        }
+#endif
         *(uint64_t *)tcti_last_lookup.start =
             (uintptr_t)(tcg_lookup_key.pc32 ? gadget_lookup_tb32_predict
                                             : gadget_lookup_tb_predict);
@@ -2816,6 +2871,7 @@ static void tcg_out_tb_start(TCGContext *s)
 {
     /* Nothing from a previous (or restarted) translation may be fused. */
 #ifdef TCG_HAVE_RCG
+    tcti_last_rich.end = NULL;
     tcti_last_rich_br.end = NULL;
 #endif
     tcti_forget_notes();

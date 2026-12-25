@@ -849,6 +849,64 @@ class Body:
                       *([f"mov {result}, {t}"] if result else []),
                       f"b {join}b"]
 
+    def lookup_tb(self, pc, flags):
+        """ Goes on with the TB for the guest's pc in the x register pc, as
+        TCTI's lookup_tb_predict gadget does for any target, but with what
+        that one gets from tcg_lookup_key known: the state's flags are the
+        32-bit word at the operand flags of env, and its cs_base is always
+        0. The gadget's words are LOOKUP_WORDS, tcg_lookup_key.own names it,
+        and the pc is in env already, for the helper. Clobbers all of the
+        registers for values. """
+        assert self.spec.words == LOOKUP_WORDS, self.spec.name
+        helper, level, mask, code = (self.word(x) for x in LOOKUP_WORDS)
+        tb, h, t = "x1", "x2", "x3"
+        flags_reg, cflags, jc, entry = "w9", "w10", "x11", "x12"
+        second, hit, wrong, miss = (*self._labels(), *self._labels())
+        done, _ = self._labels()
+
+        def way(fail):
+            return [f"ldp {tb}, {t}, [{entry}, %[jc_array]]",
+                    f"cbz {tb}, {fail}f", f"cmp {t}, {pc}", f"b.ne {fail}f",
+                    f"ldp {w(t)}, w13, [{tb}, %[tb_flags]]",
+                    f"cmp {w(t)}, {flags_reg}", f"ccmp w13, {cflags}, #0, eq",
+                    f"b.ne {fail}f"]
+
+        self.emit(
+            f"ldr {flags_reg}, [{self.env}, {flags}]",
+            f"mov x10, %[cflags_ofs]", f"ldr {cflags}, [{self.env}, x10]",
+            f"mov {jc}, %[jc_ofs]", f"ldr {jc}, [{self.env}, {jc}]",
+            # Breakpoints, and the log bits that want each TB
+            f"mov {h}, %[bp_ofs]", f"ldr {h}, [{self.env}, {h}]",
+            f"ldr {w(t)}, [{level}]", f"tst {w(t)}, {w(mask)}",
+            f"ccmp {h}, #0, #0, eq", f"b.ne {miss}f",
+            # tb_jmp_cache_hash_func(), whose entry has a partner beside it
+            f"eor {t}, {pc}, {pc}, lsr %[hash_shift]",
+            f"lsr {h}, {t}, %[hash_shift]", f"and {h}, {h}, %[hash_page]",
+            f"and {t}, {t}, %[hash_addr]", f"orr {h}, {h}, {t}",
+            f"add {entry}, {jc}, {h}, lsl #4",
+            *way(second), f"{hit}:",
+            f"mov {w(h)}, #1", f"strb {w(h)}, [{self.env}, %[io_ofs]]",
+            f"ldr {t}, [{tb}, %[tb_code]]", f"cmp {t}, {code}",
+            f"b.ne {wrong}f",
+            # Into the TB past its exit check: see tcti-gadget-gen.py's
+            # tb_entry(). The CPU gets here with the code of the last time.
+            f"mov x28, {code}",
+            f"ldr {w(h)}, [{self.env}, %[exit_ofs]]",
+            f"tbnz {w(h)}, #31, {done}f",
+            f"tbnz {cflags}, %[icount_bit], {done}f",
+            "add x28, x28, %[exit_check_size]", f"{done}:")
+        self.cold += [
+            f"{second}:", f"eor {h}, {h}, #1",
+            f"add {entry}, {jc}, {h}, lsl #4", *way(miss), f"b {hit}b",
+            f"{wrong}:", f"str {t}, [x28, #-8]", f"mov {code}, {t}",
+            f"mov x28, {t}", f"ldr {w(h)}, [{self.env}, %[exit_ofs]]",
+            f"tbnz {w(h)}, #31, {done}b",
+            f"tbnz {cflags}, %[icount_bit], {done}b",
+            "add x28, x28, %[exit_check_size]", f"b {done}b",
+            f"{miss}:", f"str {self.h.retaddr}, [{self.h.getpc}]",
+            *self.h.save, f"mov x0, {self.env}", f"blr {helper}",
+            "mov x27, x0", *self.h.restore, "mov x28, x27", f"b {done}b"]
+
     def branch(self, arm):
         """ The harness's branch to the gadget's target if arm holds, or if
         Target made this gadget of one that branches, the jump each way. """
@@ -859,6 +917,25 @@ class Body:
         else:
             self.emit(*self.h.branch(arm, self._labels()))
 
+
+# The words of a gadget that uses Body.lookup_tb(): helper_lookup_tb_ptr(), where
+# the log level is, the log bits that want to see each TB, and the code of the
+# TB that it found the last time, which it writes itself.
+LOOKUP_WORDS = ["helper", "loglevel", "log_mask", "code"]
+LOOKUP_OPERANDS = {
+    "cflags_ofs": "TCTI_LOOKUP_CFLAGS_OFS",
+    "jc_ofs": "TCTI_LOOKUP_JC_OFS",
+    "bp_ofs": "TCTI_LOOKUP_BP_OFS",
+    "io_ofs": "TCTI_LOOKUP_IO_OFS",
+    "jc_array": "TCG_LOOKUP_JC_ARRAY_OFS",
+    "hash_shift": "TCTI_LK_HASH_SHIFT",
+    "hash_page": "TCTI_LK_PAGE_MASK",
+    "hash_addr": "TCTI_LK_ADDR_MASK",
+    "tb_flags": "offsetof(TranslationBlock, flags)",
+    "tb_code": "offsetof(TranslationBlock, tc.ptr)",
+    "icount_bit": "__builtin_ctz(CF_USE_ICOUNT)",
+    "exit_check_size": "TCTI_EXIT_CHECK_SIZE",
+}
 
 # The "i" asm operands that Body and TctiHarness use, which the C compiler
 # works out from QEMU's definitions. They are the TLB lookup's (see

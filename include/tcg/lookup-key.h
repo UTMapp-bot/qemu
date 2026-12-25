@@ -32,6 +32,8 @@
  *
  * Each field is 64 bits, so that a gadget loads them in pairs.
  */
+#define TCG_LOOKUP_NB_OWN 5
+
 typedef struct TCGLookupKey {
     int64_t flags_ofs, extra_ofs;
     uint64_t extra_mask, mode_mask;
@@ -48,6 +50,16 @@ typedef struct TCGLookupKey {
     uint64_t log_mask;
     int64_t io_ofs;
     bool pc32;
+
+    /*
+     * RCG gadgets of the target for this, which know its fields (see
+     * Body.lookup_tb() in rcg.py): the one that takes the place of the lookup
+     * and of the rich op before it, whose gadget is after, or for NULL only
+     * of the lookup.
+     */
+    struct {
+        const void *after, *gadget;
+    } own[TCG_LOOKUP_NB_OWN];
 } TCGLookupKey;
 
 extern TCGLookupKey tcg_lookup_key;
