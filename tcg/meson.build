@@ -28,6 +28,8 @@ if host_os == 'linux'
 endif
 
 if get_option('tcg_threaded_interpreter')
+  tcg_ss.add(files('tcg-inline-fp.c'))
+
   # The gadgets TCTI dispatches through are generated, a few collections of
   # them to a file so that the compile parallelises. The list must match what
   # tcti-gadget-gen.py writes.

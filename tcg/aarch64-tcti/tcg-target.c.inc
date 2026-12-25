@@ -46,6 +46,7 @@
 #endif
 
 #include "disas/dis-asm.h"
+#include "tcg/tcg-inline-fp.h"
 #include "tcti-gadget-defs.h"
 
 /* The helper the lookup gadgets stand in for (accel/tcg/tcg-runtime.h). */
@@ -640,6 +641,44 @@ static const void *const tcti_call_env[TCTI_ENV_ARGS] = {
 };
 
 /*
+ * The inline float gadgets (tcg/tcg-inline-fp.h), indexed [env][op][form]:
+ * "_env" computes the arguments from env and stream offsets.
+ */
+#define TCTI_INLINE_FP_FORMS(prefix, op) {                                  \
+    gadget_ ## prefix ## _ ## op ## _ps16, gadget_ ## prefix ## _ ## op ## _ps32, \
+    gadget_ ## prefix ## _ ## op ## _pd16, gadget_ ## prefix ## _ ## op ## _pd32, \
+    gadget_ ## prefix ## _ ## op ## _ss, gadget_ ## prefix ## _ ## op ## _sd, \
+}
+#define TCTI_INLINE_FP_OPS(prefix) {                                        \
+    [TCG_INLINE_FP_ADD] = TCTI_INLINE_FP_FORMS(prefix, add),                \
+    [TCG_INLINE_FP_SUB] = TCTI_INLINE_FP_FORMS(prefix, sub),                \
+    [TCG_INLINE_FP_MUL] = TCTI_INLINE_FP_FORMS(prefix, mul),                \
+    [TCG_INLINE_FP_DIV] = TCTI_INLINE_FP_FORMS(prefix, div),                \
+    [TCG_INLINE_FP_MIN] = TCTI_INLINE_FP_FORMS(prefix, min),                \
+    [TCG_INLINE_FP_MAX] = TCTI_INLINE_FP_FORMS(prefix, max),                \
+}
+
+static const void *const tcti_inline_fp[2][TCG_INLINE_FP_MAX + 1][6] = {
+    TCTI_INLINE_FP_OPS(inline_fp), TCTI_INLINE_FP_OPS(inline_fp_env),
+};
+
+/* The form's index in tcti_inline_fp: ps16, ps32, pd16, pd32, ss, sd. */
+static int tcti_inline_fp_form(const TCGInlineFP *fp)
+{
+    bool dbl = fp->esize == MO_64;
+
+    switch (fp->bytes) {
+    case 16:
+        return dbl ? 2 : 0;
+    case 32:
+        return dbl ? 3 : 1;
+    default:
+        return dbl ? 5 : 4;
+    }
+}
+
+
+/*
  * The last lookup_tb gadget emitted, for tcg_out_goto_ptr(), specifying where
  * its gadget address is and where its stream ends.
  */
@@ -653,6 +692,7 @@ static __thread struct {
 static void tcg_out_call(TCGContext *s, const tcg_insn_unit *func,
                          const TCGHelperInfo *info)
 {
+    const TCGInlineFP *fp = tcg_inline_fp(func);
     int n = tcti_env_args.n, first = -1, top = -1;
     intptr_t offset[TCTI_ENV_ARGS];
     unsigned seen = 0;
@@ -714,6 +754,29 @@ static void tcg_out_call(TCGContext *s, const tcg_insn_unit *func,
         tcg_out64(s, (uintptr_t)func);
         tcg_out64(s, (uintptr_t)&tcg_lookup_key);
         tcti_last_lookup.end = s->code_ptr;
+        return;
+    }
+
+    /*
+     * A registered float helper: its gadget does the operation itself when
+     * it can. With all four arguments env plus constants, it computes them
+     * too, in place of the gadgets that did.
+     */
+    if (fp) {
+        bool env = first >= 0 && top == 3;
+
+        if (env) {
+            tcti_rewind(s, tcti_env_args.e[first].start);
+        }
+        tcg_out_gadget(s, tcti_inline_fp[env][fp->op][tcti_inline_fp_form(fp)]);
+        tcg_out64(s, (uintptr_t)func);
+        if (env) {
+            for (int r = 0; r <= top; r++) {
+                tcg_out64(s, offset[r]);
+            }
+        }
+        tcg_out64(s, fp->status_ofs);
+        tcg_out64(s, fp->status_mask | (uint64_t)fp->status_want << 32);
         return;
     }
 
