@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-2.0-or-later
-""" RCG's gadget generator for x86-64 guests.
+""" RCG's gadget generator for x86 guests.
 
 RCG, the rich code generator, runs a guest instruction under TCTI as one
 gadget that does the whole instruction, where TCG would run a gadget for
@@ -16,10 +16,11 @@ are a harness's business, not the body's (see rcg.Harness), so that the same
 bodies can run under more than one harness: a gadget is a harness around a
 body.
 
-The same tables give the x86-64 system tests that check RCG against TCG
-(in tests/tcg/x86_64/system), which run every form over awkward values and
-fault in the middle of every memory form. The options, which are those of
-every target's generator (see rcg.py):
+The same tables give the system tests that check RCG against TCG (in
+tests/tcg/x86_64/system, and i386/system for 32-bit code), which run every
+form over awkward values and fault in the middle of every memory form. The
+options, which are those of every target's generator (see rcg.py), with
+--target x86_64 or i386:
 
     rcg-gen.py --check               render every gadget's body and check it
     rcg-gen.py --gadgets DIR         write the gadgets and their table
@@ -27,10 +28,13 @@ every target's generator (see rcg.py):
     rcg-gen.py --coverage ordered|plain NM TRACE...
                                      check that tests took every gadget
 
-Only 64-bit code without LOCK is covered, and the 32-bit address size
-only without a memory operand; anything else is left to TCG.
+The x86_64 target has gadgets for 64-bit code and for 32-bit code (code32),
+the i386 target only the latter, with registers of 32 bits (Body.slot).
+Instructions with LOCK, and with a memory operand at another address size than
+the code's, are left to TCG.
 """
 
+import copy
 import os
 import re
 import sys
@@ -103,7 +107,8 @@ def ea_words(shape, seg):
 
 
 # The operand words that always fit in 32 bits, signed: env offsets,
-# MemOpIdxs, the CPUTLBDescFast's offset and a CC_OP. disp and imm may not.
+# MemOpIdxs, the CPUTLBDescFast's offset and a CC_OP. disp and imm do so only
+# in the i386 target.
 NARROW_WORDS = ("d", "s", "s1", "base", "index", "seg", "oi2", "ccop", "v",
                 "c")
 
@@ -835,17 +840,20 @@ class CondSpec(rcg.Gadget):
         return ["d", "s"]
 
 
-def cond_specs():
+def cond_specs(target):
     """ Every condition gadget there is: P and NP only from PF_CLASSES, and
     from DYNAMIC only jcc gadgets, for every condition. """
     for cls, width in CC_CLASSES:
+        if (width or 0) > target.slot:
+            continue
         for cond in range(16):
             if cond >> 1 == 5 and cls not in PF_CLASSES:
                 continue
             yield CondSpec("jcc", cls, width, cond)
             yield CondSpec("setcc", cls, width, cond)
             for cmov_width in CMOV_WIDTHS:
-                yield CondSpec("cmov", cls, width, cond, cmov_width)
+                if cmov_width <= target.slot:
+                    yield CondSpec("cmov", cls, width, cond, cmov_width)
     for cond in range(16):
         yield CondSpec("jcc", *DYNAMIC, cond)
 
@@ -869,6 +877,7 @@ class FusedSpec(rcg.Gadget):
         self.shape = setter.shape
         self.seg = setter.seg
         self.ordered = setter.ordered
+        self.code32 = setter.code32
         self.loads = setter.loads
 
     @property
@@ -884,30 +893,30 @@ class FusedSpec(rcg.Gadget):
 FUSED_MEMORY_WIDTHS = (8, 32, 64)
 
 
-def fused_setters():
+def fused_setters(target):
     """ The setters a Jcc right after them can join, in rcg_fused_setter's
     order: CMP and TEST of two registers, of a register and an immediate,
     and with memory at shape b with no segment base. Nearly all memory CMPs
     and TESTs use shape b. """
-    for op in ALU_OPS:
-        if op.name in ("cmp", "test"):
-            for form in ("rr", "ri"):
-                for width in WIDTHS:
-                    yield Spec("alu", op, form, width)
-    for op in ALU_OPS:
-        if op.name in ("cmp", "test"):
-            for form in op.forms:
-                if "m" in form:
-                    for width in FUSED_MEMORY_WIDTHS:
-                        for ordered in (False, True):
-                            yield Spec("alu", op, form, width, "b", False,
-                                       ordered)
+    ops = [op for op in ALU_OPS if op.name in ("cmp", "test")]
+    for op in ops:
+        for form in ("rr", "ri"):
+            for width in WIDTHS:
+                yield from with_memory(target, Spec("alu", op, form, width))
+    for op in ops:
+        for form in op.forms:
+            if "m" in form:
+                for width in FUSED_MEMORY_WIDTHS:
+                    for spec in with_memory(target,
+                                            Spec("alu", op, form, width)):
+                        if spec.shape == "b" and not spec.seg:
+                            yield spec
 
 
-def fused_specs():
+def fused_specs(target):
     """ Every fused gadget: all conditions but P and NP, which are read only
     from PF_CLASSES and DYNAMIC, which no setter here leaves. """
-    for setter in fused_setters():
+    for setter in fused_setters(target):
         for cond in range(16):
             if cond >> 1 != 5:
                 yield FusedSpec(setter, cond)
@@ -928,11 +937,13 @@ class Spec(rcg.Gadget):
     destination's, for CALL and JMP the target's (i for CALL rel32), for
     RET i and for LEAVE r. shape and seg are the memory operand's, if any.
     ordered is for the twin that keeps the guest's memory order
-    (tcg_ldst_ordered()).
+    (tcg_ldst_ordered()). code32 is for code that is not 64-bit code: its
+    addresses are 32 bits wide, and any segment may have a base, that of the
+    stack included, which seg is for if there is no memory operand.
     """
 
     def __init__(self, kind, op, form, width, shape=None, seg=False,
-                 ordered=False):
+                 ordered=False, code32=False):
         self.kind = kind
         self.op = op
         self.form = form
@@ -940,6 +951,7 @@ class Spec(rcg.Gadget):
         self.shape = shape
         self.seg = seg
         self.ordered = ordered
+        self.code32 = code32
 
     @property
     def has_mem(self):
@@ -951,7 +963,11 @@ class Spec(rcg.Gadget):
         parts = [self.op.name if self.op else self.kind, self.form,
                  str(self.width)]
         if self.has_mem:
-            parts.append(self.shape + ("_seg" if self.seg else ""))
+            parts.append(self.shape)
+        if self.seg:
+            parts.append("seg")
+        if self.code32 and self.accesses_memory:
+            parts.append("a32")
         if self.ordered:
             parts.append("ord")
         return "_".join(parts)
@@ -1012,6 +1028,8 @@ class Spec(rcg.Gadget):
                      else ["s"] if self.form == "r" else [])
             if self.kind != "jmp":
                 words.append("imm")
+            if self.seg and not self.has_mem:
+                words.append("seg")
             if self.accesses_memory:
                 words += ["oi", "tlb"]
             return words
@@ -1046,6 +1064,8 @@ class Spec(rcg.Gadget):
                 words.append(operand)
         if self.kind == "shift" and self.form[1] == "r":
             words.append("ccop")
+        if self.seg and not self.has_mem:
+            words.append("seg")
         if self.accesses_memory:
             words += ["oi", "oi2", "tlb"] if self.width == 256 else \
                      ["oi", "tlb"]
@@ -1107,126 +1127,145 @@ class Spec(rcg.Gadget):
         return "CC_OP_EFLAGS" if self.kind == "vcomi" else None
 
 
-def specs():
-    """ Every gadget there is. """
+def specs(target):
+    """ Every gadget of target there is but those that read a condition. """
     for op in ALU_OPS:
         for form in op.forms:
             for width in WIDTHS:
-                yield from with_memory(Spec("alu", op, form, width))
+                yield from with_memory(target, Spec("alu", op, form, width))
     for width in WIDTHS:
-        yield Spec("zero", None, "rr", width)
+        yield from with_memory(target, Spec("zero", None, "rr", width))
     for form in MOV_FORMS:
         for width in WIDTHS:
-            yield from with_memory(Spec("mov", None, form, width))
+            yield from with_memory(target, Spec("mov", None, form, width))
     for width in LEA_WIDTHS:
-        for shape in EA_SHAPES:
-            yield Spec("lea", None, "rm", width, shape)
+        yield from with_memory(target, Spec("lea", None, "rm", width))
     for form in ("r", "i", "m"):
-        yield from with_memory(Spec("push", None, form, 64))
-    yield from with_memory(Spec("pop", None, "r", 64))
+        yield from stack_specs(target, "push", form)
+    yield from stack_specs(target, "pop", "r")
     for op in EXTEND_OPS:
         for form in ("rr", "rm"):
             for width in op.widths:
-                yield from with_memory(Spec("extend", op, form, width))
+                yield from with_memory(target, Spec("extend", op, form, width))
     for op in UNARY_OPS:
         for form in ("r", "m"):
             for width in WIDTHS:
-                yield from with_memory(Spec("unary", op, form, width))
+                yield from with_memory(target, Spec("unary", op, form, width))
     for width in BSWAP_WIDTHS:
-        yield Spec("unary", BSWAP_OP, "r", width)
+        yield from with_memory(target, Spec("unary", BSWAP_OP, "r", width))
     for op in SHIFT_OPS:
         for form in ("ri", "mi"):
             for width in WIDTHS:
-                yield from with_memory(Spec("shift", op, form, width))
+                yield from with_memory(target, Spec("shift", op, form, width))
     for op in SHIFT_OPS:
         for form in ("rr", "mr"):
             for width in WIDTHS:
-                yield from with_memory(Spec("shift", op, form, width))
+                yield from with_memory(target, Spec("shift", op, form, width))
     for width in WIDTHS:
-        yield Spec("shift", ROTATE_OP, "ri", width)
+        yield from with_memory(target, Spec("shift", ROTATE_OP, "ri", width))
     for op in MUL_OPS:
         for form in ("r", "m"):
             for width in WIDTHS:
-                yield from with_memory(Spec("mul", op, form, width))
+                yield from with_memory(target, Spec("mul", op, form, width))
     for form in IMUL3_FORMS:
         for width in IMUL3_WIDTHS:
-            yield from with_memory(Spec("imul3", IMUL3_OP, form, width))
+            yield from with_memory(target, Spec("imul3", IMUL3_OP, form, width))
     for op in DIV_OPS:
         for width in DIV_WIDTHS:
-            yield Spec("div", op, "r", width)
+            yield from with_memory(target, Spec("div", op, "r", width))
     for op in BMI_SHIFT_OPS:
         for width in BMI_SHIFT_WIDTHS:
-            yield Spec("bmishift", op, "rr", width)
+            yield from with_memory(target, Spec("bmishift", op, "rr", width))
     for op in BIT_COUNT_OPS:
         for width in BIT_COUNT_WIDTHS:
-            yield Spec("bitcount", op, "rr", width)
+            yield from with_memory(target, Spec("bitcount", op, "rr", width))
     for op in BT_OPS:
         for form in BT_FORMS:
             for width in BT_WIDTHS:
-                yield from with_memory(Spec("bt", op, form, width))
+                yield from with_memory(target, Spec("bt", op, form, width))
     for width in CBW_WIDTHS:
-        yield Spec("cbw", None, "r", width)
-        yield Spec("cwd", None, "rr", width)
+        yield from with_memory(target, Spec("cbw", None, "r", width))
+        yield from with_memory(target, Spec("cwd", None, "rr", width))
     for width in XCHG_WIDTHS:
-        yield Spec("xchg", None, "rr", width)
-    yield from with_memory(Spec("leave", None, "r", 64))
+        yield from with_memory(target, Spec("xchg", None, "rr", width))
+    yield from stack_specs(target, "leave", "r")
     for form in ("i", "r", "m"):
-        yield from with_memory(Spec("call", None, form, 64))
+        yield from stack_specs(target, "call", form)
     for form in ("r", "m"):
-        yield from with_memory(Spec("jmp", None, form, 64))
-    yield from with_memory(Spec("ret", None, "i", 64))
+        yield from stack_specs(target, "jmp", form)
+    yield from stack_specs(target, "ret", "i")
     for op in VMOV_OPS:
         for form in op.forms:
-            yield from with_memory(Spec("vmov", op, form, op.width))
-        yield from ymm_specs("vmov", op)
+            yield from with_memory(target, Spec("vmov", op, form, op.width))
+        yield from ymm_specs(target, "vmov", op)
     for op in VFP_OPS:
         for form in ("xx", "xm"):
-            yield from with_memory(Spec("vfp", op, form, op.width))
-        yield from ymm_specs("vfp", op)
+            yield from with_memory(target, Spec("vfp", op, form, op.width))
+        yield from ymm_specs(target, "vfp", op)
     for op in VFMA_OPS:
-        yield Spec("vfma", op, "xx", op.width)
+        yield from with_memory(target, Spec("vfma", op, "xx", op.width))
     for op in VCMP_OPS:
-        yield Spec("vcmp", op, "xx", op.width)
+        yield from with_memory(target, Spec("vcmp", op, "xx", op.width))
     for op in VLANE_OPS:
         for form in ("xx", "xm"):
-            yield from with_memory(Spec("vlane", op, form, op.width))
+            yield from with_memory(target, Spec("vlane", op, form, op.width))
     for op in VLOGIC_OPS:
         for form in ("xx", "xm"):
-            yield from with_memory(Spec("vlogic", op, form, op.width))
+            yield from with_memory(target, Spec("vlogic", op, form, op.width))
     for op in VMOVD_OPS:
         for form in op.forms:
             for width in op.widths(form):
-                yield Spec("vmovd", op, form, width)
+                yield from with_memory(target, Spec("vmovd", op, form, width))
     for op in VTBL_OPS:
         for form in ("xx", "xm"):
             for width in op.widths(form):
-                yield from with_memory(Spec("vtbl", op, form, width))
-        yield from ymm_specs("vtbl", op)
+                yield from with_memory(target, Spec("vtbl", op, form, width))
+        yield from ymm_specs(target, "vtbl", op)
     for op in VCOMI_OPS:
         for form in ("xx", "xm"):
-            yield from with_memory(Spec("vcomi", op, form, op.lane))
+            yield from with_memory(target, Spec("vcomi", op, form, op.lane))
 
 
-def ymm_specs(kind, op):
+def ymm_specs(target, kind, op):
     """ op's VEX.256 gadgets, of kind: those of each form in op.ymm_forms,
     with each memory shape and order (with_memory()). """
     for form in op.ymm_forms:
-        yield from with_memory(Spec(kind, op, form, 256))
+        yield from with_memory(target, Spec(kind, op, form, 256))
 
 
-def with_memory(spec):
-    """ spec with each memory operand shape, if it has one, and each
-    memory-order twin, if it accesses memory. """
-    shapes = [None]
-    if "m" in spec.form:
-        shapes = [(shape, seg) for shape in EA_SHAPES for seg in EA_SEGS]
-    for shape in shapes:
-        for ordered in (False, True):
-            s = Spec(spec.kind, spec.op, spec.form, spec.width,
-                     *(shape or (None, False)), ordered)
-            if ordered and not s.accesses_memory:
-                continue
-            yield s
+def stack_specs(target, kind, form):
+    """ The gadgets of an instruction whose operands are the size of the
+    stack's: 64 bits in 64-bit code and 32 in other code. """
+    yield from with_memory(target, Spec(kind, None, form, 64), (False,))
+    yield from with_memory(target, Spec(kind, None, form, 32), (True,))
+
+
+def with_memory(target, spec, modes=(False, True)):
+    """ spec with each memory operand shape, if it has one, each
+    memory-order twin, if it accesses memory, and for 64-bit code and for
+    other code, by modes, if that makes a difference. Which there are is
+    target's. """
+    for code32 in modes:
+        shapes = [(None, False)]
+        if "m" in spec.form:
+            # LEA leaves the segment base out.
+            shapes = [(shape, seg) for shape in EA_SHAPES for seg in EA_SEGS
+                      if not (seg and spec.kind == "lea")]
+        elif code32 and spec.accesses_memory:
+            shapes = [(None, seg) for seg in EA_SEGS]
+        for shape, seg in shapes:
+            for ordered in (False, True):
+                s = Spec(spec.kind, spec.op, spec.form, spec.width, shape,
+                         seg, ordered, code32)
+                if ordered and not s.accesses_memory:
+                    continue
+                # Without an access, only the size of a register matters: the
+                # gadget for one of the modes does for both.
+                if not s.accesses_memory and len(modes) > 1 and \
+                        code32 != (target.slot == 32):
+                    continue
+                if target.has(s):
+                    yield s
 
 
 #
@@ -1238,6 +1277,19 @@ class Body(rcg.Body):
     """ An x86 gadget body as it is written. """
 
     helper_prefix = "target_i386_"
+
+    # The bits of a general register, and of the others that have the size of
+    # target_ulong, in CPUX86State.
+    slot = 64
+
+    def r(self, reg):
+        """ reg as it is loaded from and stored to such a register. In a
+        32-bit one, whatever is computed above that is lost. """
+        return reg if self.slot == 64 else w(reg)
+
+    def a(self, reg):
+        """ reg as addresses are computed in, which wrap at their size. """
+        return w(reg) if self.spec.code32 else reg
 
     def load256(self, addr, aligned):
         """ q0 and q1 = the 32 bytes of guest memory at addr. Like TCG's
@@ -1295,30 +1347,41 @@ class Body(rcg.Body):
 
     def ea(self, dest, with_seg=True):
         """ dest = the memory operand's effective address, as TCG's
-        gen_lea_modrm_1() and gen_lea_v_seg() form it for 64-bit code: the
-        base, plus the index shifted by the scale, plus the displacement,
-        plus the segment base if there is one. """
-        shape, env = self.spec.shape, self.env
+        gen_lea_modrm_1() and gen_lea_v_seg() form it: the base, plus the
+        index shifted by the scale, plus the displacement, plus the segment
+        base if there is one. Outside 64-bit code that is modulo 2^32. """
+        shape, env, a = self.spec.shape, self.env, self.a
         terms = []
         if shape.startswith("b"):
-            self.emit(f"ldr {dest}, [{env}, {self.word('base')}]")
+            self.emit(f"ldr {a(dest)}, [{env}, {self.word('base')}]")
             terms.append(dest)
         if "i" in shape:
             scale = int(shape[-1])
-            self.emit(f"ldr {T}, [{env}, {self.word('index')}]")
+            self.emit(f"ldr {a(T)}, [{env}, {self.word('index')}]")
             if terms:
-                self.emit(f"add {dest}, {dest}, {T}, lsl #{scale}")
+                self.emit(f"add {a(dest)}, {a(dest)}, {a(T)}, lsl #{scale}")
             else:
-                self.emit(f"lsl {dest}, {T}, #{scale}")
+                self.emit(f"lsl {a(dest)}, {a(T)}, #{scale}")
             terms.append(dest)
         if terms:
-            self.emit(f"add {dest}, {dest}, {self.word('disp')}")
+            self.emit(f"add {a(dest)}, {a(dest)}, {a(self.word('disp'))}")
         else:
-            self.emit(f"mov {dest}, {self.word('disp')}")
+            self.emit(f"mov {a(dest)}, {a(self.word('disp'))}")
         if self.spec.seg and with_seg:
-            self.emit(f"ldr {T}, [{env}, {self.word('seg')}]",
-                      f"add {dest}, {dest}, {T}")
+            self.emit(f"ldr {a(T)}, [{env}, {self.word('seg')}]",
+                      f"add {a(dest)}, {a(dest)}, {a(T)}")
         self.define(dest)
+
+    def stack(self, reg):
+        """ The register that has the address of the stack slot whose offset
+        in the stack segment is in reg: reg, or ADDR if the segment has a
+        base, for an instruction without a memory operand. """
+        if not self.spec.seg or self.spec.has_mem:
+            return reg
+        self.emit(f"ldr {w(T)}, [{self.env}, {self.word('seg')}]",
+                  f"add {w(ADDR)}, {w(reg)}, {w(T)}")
+        self.define(ADDR)
+        return ADDR
 
     def read_reg(self, dest, word):
         """ dest = the whole register whose env offset is in word, as TCG's
@@ -1328,24 +1391,19 @@ class Body(rcg.Body):
         reaches into the next one. The translator gives AH to BH to every
         gadget, so a body must use no more of an 8-bit register than its
         low byte. """
-        self.emit(f"ldr {dest}, [{self.env}, {self.word(word)}]")
-        self.define(dest)
-        self.reads.add(word)
+        self.read_env(dest, word, self.slot)
 
     def write_reg(self, value, word, width):
         """ The width bits of value to the register whose env offset is in
         word, as TCG's gen_op_mov_reg_v() writes them: 8 and 16 bits into
         the low part, keeping the rest; 32 bits zero-extended. """
-        ofs = self.word(word)
-        if width == 8:
-            self.emit(f"strb {w(value)}, [{self.env}, {ofs}]")
-        elif width == 16:
-            self.emit(f"strh {w(value)}, [{self.env}, {ofs}]")
-        elif width == 32 and value != "xzr":
-            self.emit(f"mov {w(T)}, {w(value)}",
-                      f"str {T}, [{self.env}, {ofs}]")
+        if width < 32:
+            self.write_env(value, word, width)
+        elif width == 32 and self.slot == 64 and value != "xzr":
+            self.emit(f"mov {w(T)}, {w(value)}")
+            self.write_env(T, word)
         else:
-            self.emit(f"str {value}, [{self.env}, {ofs}]")
+            self.write_env(value, word, self.slot)
 
     def extend(self, reg, width, signed):
         """ reg = its low width bits, zero- or sign-extended to 64. """
@@ -1379,16 +1437,17 @@ class Body(rcg.Body):
             if cls == "adcx" and jcc_op in (1, 3):
                 # As below, except that CF is cc_dst, 0 or 1.
                 if jcc_op == 1:
-                    self.emit(f"ldr {A}, [{env}, %[cc_dst]]")
+                    self.emit(f"ldr {self.r(A)}, [{env}, %[cc_dst]]")
                 else:
                     # CF or ZF.
-                    self.emit(f"ldp {A}, {B}, [{env}, %[cc_dst]]",
+                    self.emit(f"ldp {self.r(A)}, {self.r(B)}, "
+                              f"[{env}, %[cc_dst]]",
                               f"and {T}, {B}, %[eflags_2]",
                               f"orr {A}, {A}, {T}")
                 self.emit(f"cmp {A}, #0")
             else:
                 # The flags themselves, in cc_src.
-                self.emit(f"ldr {A}, [{env}, %[cc_src]]",
+                self.emit(f"ldr {self.r(A)}, [{env}, %[cc_src]]",
                           *eflags_tests(A, jcc_op))
             arm = "ne"
         elif cls == "logic" and jcc_op in (0, 1):
@@ -1398,7 +1457,7 @@ class Body(rcg.Body):
             # As compute_aco_sar() reads it: CF is cc_src's bit 0, OF is the
             # top bit at the width of cc_src ^ cc_dst, and ZF and SF come
             # from cc_dst, so that SF ^ OF is cc_src's top bit.
-            self.emit(f"ldp {A}, {B}, [{env}, %[cc_dst]]")
+            self.emit(f"ldp {self.r(A)}, {self.r(B)}, [{env}, %[cc_dst]]")
             if jcc_op == 0:
                 self.emit(f"eor {T}, {A}, {B}")
                 top(T)
@@ -1440,7 +1499,7 @@ class Body(rcg.Body):
                 arm = "ne"
         else:
             if not fused:
-                self.emit(f"ldp {A}, {B}, [{env}, %[cc_dst]]")
+                self.emit(f"ldp {self.r(A)}, {self.r(B)}, [{env}, %[cc_dst]]")
             elif cls == "logic":
                 self.emit(f"mov {A}, {R}")
             else:
@@ -1517,7 +1576,7 @@ class Body(rcg.Body):
         in_class = f"cmp {w(T)}, #3"
         to_shift = [f"mov {R}, #-8", f"lsl {T}, {R}, {T}"]
         self.emit(f"ldr {op}, [{env}, %[cc_op]]",
-                  f"ldp {A}, {B}, [{env}, %[cc_dst]]")
+                  f"ldp {self.r(A)}, {self.r(B)}, [{env}, %[cc_dst]]")
         if jcc_op == 5:
             self.emit(f"b {other}f")
         else:
@@ -1552,7 +1611,7 @@ class Body(rcg.Body):
                       f"mov w3, {op}",
                       f"mov x0, {A}",
                       f"mov x1, {B}",
-                      f"ldr x2, [{env}, %[cc_src2]]",
+                      f"ldr {self.r('x2')}, [{env}, %[cc_src2]]",
                       f"bl {self.c_symbol('helper_cc_compute_all')}",
                       *restore,
                       f"mov {B}, x0",
@@ -1565,14 +1624,14 @@ class Body(rcg.Body):
     def write_cc(self, dst=None, src=None):
         """ The lazy-flags state: cc_dst and cc_src, whichever are given, from
         registers. """
-        env = self.env
+        env, r = self.env, self.r
         if dst and src:
             # cc_src follows cc_dst in CPUX86State: one STP stores both.
-            self.emit(f"stp {dst}, {src}, [{env}, %[cc_dst]]")
+            self.emit(f"stp {r(dst)}, {r(src)}, [{env}, %[cc_dst]]")
         elif dst:
-            self.emit(f"str {dst}, [{env}, %[cc_dst]]")
+            self.emit(f"str {r(dst)}, [{env}, %[cc_dst]]")
         elif src:
-            self.emit(f"str {src}, [{env}, %[cc_src]]")
+            self.emit(f"str {r(src)}, [{env}, %[cc_src]]")
 
 
 def eflags_tests(reg, jcc_op):
@@ -2169,7 +2228,7 @@ def vcomi_body(g, spec):
     g.emit(f"cset {w(R)}, mi",
            f"cset {w(T)}, eq",
            f"orr {w(R)}, {w(R)}, {w(T)}, lsl #6",
-           f"str {R}, [{env}, %[cc_src]]",
+           f"str {g.r(R)}, [{env}, %[cc_src]]",
            f"mov {w(T)}, %[{spec.env_cc_op.lower()}]",
            f"str {w(T)}, [{env}, %[cc_op]]",
            f"{join}:")
@@ -2391,43 +2450,45 @@ def lea_body(g, spec):
 
 
 def push_body(g, spec):
-    # gen_push_v for 64-bit code: the value is read first (so PUSH RSP
-    # pushes the old RSP), stored below RSP, and RSP is moved down only
-    # once the store has been made.
-    env = g.env
+    # gen_push_v: the value is read first (so PUSH RSP pushes the old RSP),
+    # stored below RSP, and RSP is moved down only once the store has been
+    # made.
+    env, a, width = g.env, g.a, spec.width
     if spec.form == "m":
         g.ea(ADDR)
-        g.load(A, ADDR, 64)
+        g.load(A, ADDR, width)
     elif spec.form == "r":
         g.read_reg(A, "s")
     else:
         g.emit(f"mov {A}, {g.word('imm')}")
         g.define(A)
-    g.emit(f"ldr {B}, [{env}, %[rsp]]", f"sub {B}, {B}, #8")
+    g.emit(f"ldr {a(B)}, [{env}, %[rsp]]",
+           f"sub {a(B)}, {a(B)}, #{width // 8}")
     g.define(B)
-    g.store(A, B, 64)
-    g.emit(f"str {B}, [{env}, %[rsp]]")
+    g.store(A, g.stack(B), width)
+    g.emit(f"str {g.r(B)}, [{env}, %[rsp]]")
 
 
 def pop_body(g, spec):
-    # gen_POP for a register in 64-bit code: load from RSP, move RSP up,
-    # then write the register, so that POP RSP leaves the value loaded.
-    env = g.env
-    g.emit(f"ldr {B}, [{env}, %[rsp]]")
+    # gen_POP for a register: load from RSP, move RSP up, then write the
+    # register, so that POP RSP leaves the value loaded.
+    env, a, width = g.env, g.a, spec.width
+    g.emit(f"ldr {a(B)}, [{env}, %[rsp]]")
     g.define(B)
-    g.load(A, B, 64)
-    g.emit(f"add {B}, {B}, #8", f"str {B}, [{env}, %[rsp]]")
-    g.write_reg(A, "d", 64)
+    g.load(A, g.stack(B), width)
+    g.emit(f"add {a(B)}, {a(B)}, #{width // 8}",
+           f"str {g.r(B)}, [{env}, %[rsp]]")
+    g.write_reg(A, "d", width)
 
 
 def call_body(g, spec):
     # gen_CALL's and gen_CALL_m's push of the return address, as push_body()
     # pushes; CALL_m's target is read first, and written to eip last. The
     # translator must end the TB after it, and for CALL rel jump itself.
-    env = g.env
+    env, a, width = g.env, g.a, spec.width
     if spec.form == "m":
         g.ea(ADDR)
-        g.load(R, ADDR, 64)
+        g.load(R, ADDR, width)
         if not spec.ordered:
             # TCG's barrier before the plain twin orders only earlier
             # accesses. The push's store does not depend on the load, so
@@ -2436,34 +2497,38 @@ def call_body(g, spec):
             g.emit("dmb ishld")
     elif spec.form == "r":
         g.read_reg(R, "s")
-    g.emit(f"ldr {A}, [{env}, %[eip]]", f"add {A}, {A}, {g.word('imm')}",
-           f"ldr {B}, [{env}, %[rsp]]", f"sub {B}, {B}, #8")
+        g.extend(R, width, False)
+    g.emit(f"ldr {g.r(A)}, [{env}, %[eip]]", f"add {A}, {A}, {g.word('imm')}",
+           f"ldr {a(B)}, [{env}, %[rsp]]",
+           f"sub {a(B)}, {a(B)}, #{width // 8}")
     g.define(A, B)
-    g.store(A, B, 64)
-    g.emit(f"str {B}, [{env}, %[rsp]]")
+    g.store(A, g.stack(B), width)
+    g.emit(f"str {g.r(B)}, [{env}, %[rsp]]")
     if spec.form != "i":
-        g.emit(f"str {R}, [{env}, %[eip]]")
+        g.emit(f"str {g.r(R)}, [{env}, %[eip]]")
 
 
 def jmp_body(g, spec):
     # gen_JMP_m: the target to eip.
     if spec.form == "m":
         g.ea(ADDR)
-        g.load(A, ADDR, 64)
+        g.load(A, ADDR, spec.width)
     else:
         g.read_reg(A, "s")
-    g.emit(f"str {A}, [{g.env}, %[eip]]")
+        g.extend(A, spec.width, False)
+    g.emit(f"str {g.r(A)}, [{g.env}, %[eip]]")
 
 
 def ret_body(g, spec):
     # gen_RET: the return address from the top of the stack, then RSP moved
     # up past it and RET's immediate, and the address to eip.
-    env = g.env
-    g.emit(f"ldr {B}, [{env}, %[rsp]]")
+    env, a = g.env, g.a
+    g.emit(f"ldr {a(B)}, [{env}, %[rsp]]")
     g.define(B)
-    g.load(A, B, 64)
-    g.emit(f"add {B}, {B}, {g.word('imm')}", f"str {B}, [{env}, %[rsp]]",
-           f"str {A}, [{env}, %[eip]]")
+    g.load(A, g.stack(B), spec.width)
+    g.emit(f"add {a(B)}, {a(B)}, {a(g.word('imm'))}",
+           f"str {g.r(B)}, [{env}, %[rsp]]",
+           f"str {g.r(A)}, [{env}, %[eip]]")
 
 
 def extend_body(g, spec):
@@ -2580,7 +2645,7 @@ def mul_body(g, spec):
         g.load(B, ADDR, width)
     else:
         g.read_reg(B, "s")
-    g.emit(f"ldr {A}, [{env}, %[rax]]")
+    g.emit(f"ldr {g.r(A)}, [{env}, %[rax]]")
     g.define(A)
     g.extend(A, width, op.signed)
     g.extend(B, width, op.signed)
@@ -2590,8 +2655,8 @@ def mul_body(g, spec):
         # RDX the high half, and for IMUL cc_src the low half's sign less
         # the high half.
         g.emit(f"{'smulh' if op.signed else 'umulh'} {T}, {A}, {B}",
-               f"str {R}, [{env}, %[rax]]",
-               f"str {T}, [{env}, %[rdx]]")
+               f"str {g.r(R)}, [{env}, %[rax]]",
+               f"str {g.r(T)}, [{env}, %[rdx]]")
         if op.signed:
             g.emit(f"asr {B}, {R}, #63",
                    f"sub {B}, {B}, {T}")
@@ -2603,14 +2668,20 @@ def mul_body(g, spec):
     if width == 32:
         g.emit(f"mov {w(A)}, {w(R)}",
                f"lsr {T}, {R}, #32",
-               f"str {A}, [{env}, %[rax]]",
-               f"str {T}, [{env}, %[rdx]]")
+               f"str {g.r(A)}, [{env}, %[rax]]",
+               f"str {g.r(T)}, [{env}, %[rdx]]")
     else:
         g.emit(f"strh {w(R)}, [{env}, %[rax]]")
         if width == 16:
             g.emit(f"lsr {T}, {R}, #16",
                    f"strh {w(T)}, [{env}, %[rdx]]")
-    if op.signed:
+    if op.signed and width == g.slot:
+        # The 32-bit cc_src of the i386 target takes the low half's sign less
+        # the high half, as gen_IMUL has it there.
+        g.emit(f"asr {w(B)}, {w(R)}, #31",
+               f"sub {w(B)}, {w(B)}, {w(T)}")
+        g.write_cc(dst=R, src=B)
+    elif op.signed:
         # cc_src: the product truncated and sign-extended, less the product.
         g.emit(f"sxt{ {8: 'b', 16: 'h', 32: 'w'}[width] } {B}, {w(R)}",
                f"sub {B}, {B}, {R}")
@@ -2633,8 +2704,8 @@ def div_body(g, spec):
     op, width, env = spec.op, spec.width, g.env
     slow, join = g._labels()
     g.read_reg(B, "s")
-    g.emit(f"ldr {A}, [{env}, %[rax]]",
-           f"ldr {T}, [{env}, %[rdx]]")
+    g.emit(f"ldr {g.r(A)}, [{env}, %[rax]]",
+           f"ldr {g.r(T)}, [{env}, %[rdx]]")
     if width == 32:
         # EDX:EAX as one 64-bit dividend.
         g.extend(B, 32, op.signed)
@@ -2669,8 +2740,8 @@ def div_body(g, spec):
             g.emit(f"cbnz {T}, {slow}f",
                    f"udiv {R}, {A}, {B}")
         g.emit(f"msub {T}, {R}, {B}, {A}")
-    g.emit(f"str {R}, [{env}, %[rax]]",
-           f"str {T}, [{env}, %[rdx]]",
+    g.emit(f"str {g.r(R)}, [{env}, %[rax]]",
+           f"str {g.r(T)}, [{env}, %[rdx]]",
            f"{join}:")
     helper = f"helper_{op.name}{'l' if width == 32 else 'q'}_EAX"
     g.call_helper(slow, join, helper, [f"mov x1, {B}"], raises=spec.raises)
@@ -2737,6 +2808,10 @@ def imul3_body(g, spec):
         g.emit(f"smulh {T}, {A}, {B}",
                f"asr {B}, {R}, #63",
                f"sub {B}, {B}, {T}")
+    elif width == g.slot:
+        # The same for the i386 target.
+        g.emit(f"asr {w(B)}, {w(R)}, #31",
+               f"sub {B}, {B}, {R}, lsr #32")
     else:
         g.emit(f"sxt{ {16: 'h', 32: 'w'}[width] } {B}, {w(R)}",
                f"sub {B}, {B}, {R}")
@@ -2801,15 +2876,15 @@ def xchg_body(g, spec):
 
 
 def leave_body(g, spec):
-    # gen_leave() for 64-bit code: RBP from the stack at RBP, and RSP just
-    # above it. The load comes first, as it may fault.
-    env = g.env
-    g.emit(f"ldr {B}, [{env}, %[rbp]]")
+    # gen_leave(): RBP from the stack at RBP, and RSP just above it. The load
+    # comes first, as it may fault.
+    env, a, width = g.env, g.a, spec.width
+    g.emit(f"ldr {a(B)}, [{env}, %[rbp]]")
     g.define(B)
-    g.load(A, B, 64)
-    g.emit(f"add {B}, {B}, #8",
-           f"str {A}, [{env}, %[rbp]]",
-           f"str {B}, [{env}, %[rsp]]")
+    g.load(A, g.stack(B), width)
+    g.emit(f"add {a(B)}, {a(B)}, #{width // 8}",
+           f"str {g.r(A)}, [{env}, %[rbp]]",
+           f"str {g.r(B)}, [{env}, %[rsp]]")
 
 
 def jcc_cond(g, spec):
@@ -2848,8 +2923,7 @@ def cmov_body(g, spec):
     # gen_CMOVcc register to register: the result is written either way,
     # so a 32-bit CMOVcc zero-extends even when it does not move.
     g.read_reg(ADDR, "d")
-    g.emit(f"ldr {R}, [{g.env}, {g.word('s')}]")
-    g.define(R)
+    g.read_reg(R, "s")
     arm = g.cond(spec.cls, spec.cc_width, spec.cond)
     g.emit(f"csel {R}, {R}, {ADDR}, {arm}")
     g.write_reg(R, "d", spec.cmov_width)
@@ -2919,6 +2993,7 @@ OPERANDS = {
     "eflags_3": "CC_Z | CC_C",
     "eflags_4": "CC_S",
     "eflags_5": "CC_P",
+    "eflags_not_co": "CC_P | CC_A | CC_Z | CC_S",
     "mxcsr": "offsetof(CPUX86State, mxcsr)",
     "sse_flags": "offsetof(CPUX86State, sse_status)",
     "sse_inexact": "__builtin_ctz(float_flag_inexact)",
@@ -2934,7 +3009,8 @@ OPERANDS = {
 # QEMU_BUILD_BUG_ON.
 ASSUMPTIONS = (
     # write_cc(), cond() and cond_dynamic() access both with one STP or LDP.
-    "offsetof(CPUX86State, cc_src) != offsetof(CPUX86State, cc_dst) + 8",
+    "offsetof(CPUX86State, cc_src) != "
+    "offsetof(CPUX86State, cc_dst) + sizeof(target_ulong)",
     # eflags_tests() tests L and LE by shifting OF and ZF onto SF.
     "CC_O != CC_S << 4",
     "CC_S != CC_Z << 1",
@@ -2945,6 +3021,7 @@ ASSUMPTIONS = (
     "offsetof(CPUX86State, xmm_t0) > 4095",
     # vcomi_body() builds cc_src from CF in bit 0 and ZF in bit 6.
     "CC_C != 1 || CC_Z != 1 << 6",
+    "CC_P != 1 << 2 || CC_A != 1 << 4 || CC_S != 1 << 7 || CC_O != 1 << 11",
     # clear_upper() clears bits 128 to 255 of an XMM register 16 bytes in.
     "offsetof(ZMMReg, ZMM_X(1)) != 16",
 )
@@ -3010,10 +3087,13 @@ def gadget_file(spec):
 
 def table_index(spec, nb_shapes):
     """ Where spec is in its op and form's gadgets, which are indexed by
-    width (MemOp), shape, segment base and memory order. """
+    width (MemOp), shape, whether an access is made by code that is not
+    64-bit code, segment base and memory order. """
     width = list(MO).index(spec.width)
     shape = EA_SHAPES.index(spec.shape) if spec.has_mem else 0
-    return ((width * nb_shapes + shape) * 2 + spec.seg) * 2 + spec.ordered
+    code32 = spec.code32 and spec.accesses_memory
+    return (((width * nb_shapes + shape) * 2 + code32) * 2 + spec.seg) * 2 + \
+        spec.ordered
 
 
 def write_cond_table(target, conds, out):
@@ -3044,7 +3124,7 @@ def write_fused_table(target, fused, out):
     """ The fused gadgets, by setter (rcg_fused_setter, in fused_setters()'s
     order) and the Jcc's condition. """
     p = lambda *a: print(*a, file=out)
-    setters = list(fused_setters())
+    setters = list(fused_setters(target))
     index = {spec.name: i for i, spec in enumerate(setters)}
     p("\n/* The gadgets a Jcc right after them can join: fused_setters(). */")
     p(f"#define RCG_NB_FUSED {len(setters)}\n")
@@ -3078,8 +3158,10 @@ def write_table(target, all_specs, out):
         p(f"    RCG_EA_{name.upper()},")
     p("    RCG_NB_SHAPES,\n} RCGShape;\n")
     p("/*")
-    p(" * An op and form's gadgets, indexed [width][shape][seg][ordered], the")
-    p(" * width as a MemOp; one shape where there is no memory operand.")
+    p(" * An op and form's gadgets, indexed")
+    p(" * [width][shape][code32][seg][ordered], the width as a MemOp; one")
+    p(" * shape where there is no memory operand, and code32 only for an")
+    p(" * access to memory, see rcg-gen.py's table_index().")
     p(" * nb_widths: one more than the widest gadget's MemOp.")
     p(" * access: RCG_LOAD, RCG_STORE or both; 0 if none. reads_d: they read")
     p(" * the destination register as well as writing it.")
@@ -3150,8 +3232,9 @@ def write_table(target, all_specs, out):
         nb_shapes = len(EA_SHAPES) if group[0].has_mem else 1
         nb_widths = max(list(MO).index(spec.width) for spec in group) + 1
         sizes[op, form] = nb_widths, nb_shapes
-        entries = [None] * (nb_widths * nb_shapes * 4)
+        entries = [None] * (nb_widths * nb_shapes * 8)
         for spec in group:
+            assert not entries[table_index(spec, nb_shapes)]
             entries[table_index(spec, nb_shapes)] = spec
         # The translator reads these per op and form.
         kinds = {(spec.loads, spec.stores) for spec in group}
@@ -3177,9 +3260,11 @@ def write_table(target, all_specs, out):
           f"{access[op, form]}, {reads_d[op, form]} }},")
     p("};\n")
 
+    every = list(specs(X86_64()))
     p("static const RCGFacts rcg_facts[RCG_NB_OPS] = {")
     for name in OP_NAMES:
-        spec = next(s for s in all_specs if op_name(s) == name)
+        # What the op is does not depend on whether this target has it.
+        spec = next(s for s in every if op_name(s) == name)
         if spec.kind == "alu":
             flags = [f"CC_OP_{spec.op.cc}B", True,
                      "RCG_SRCT_SUM" if spec.op.cc == "SUB" else "RCG_SRCT_NONE"]
@@ -3220,9 +3305,11 @@ def write_table(target, all_specs, out):
     p("};")
 
 
-class X86(rcg.Target):
-    """ The gadgets of an x86 target. """
+class X86_64(rcg.Target):
+    """ The gadgets of the x86_64 target: for 64-bit code, and for the
+    other code that it runs. """
 
+    slot = 64
     files = GADGET_FILES
     includes = ("cpu.h", "fpu/softfloat.h")
     operands = OPERANDS
@@ -3232,9 +3319,18 @@ class X86(rcg.Target):
     narrow = NARROW_WORDS
 
     def gadgets(self):
-        yield from specs()
-        yield from cond_specs()
-        yield from fused_specs()
+        yield from specs(self)
+        yield from cond_specs(self)
+        yield from fused_specs(self)
+
+    def has(self, spec):
+        """ Whether the target has the gadget for spec, a Spec: outside 64-bit
+        code neither operands of 64 bits in general registers nor VEX. """
+        vex = getattr(spec.op, "vex", False) or spec.kind == "vfma"
+        scalar = not spec.kind.startswith("v") or \
+            (spec.kind == "vmovd" and spec.form != "xx")
+        return not (spec.code32 and (vex or spec.width == 256 or
+                                     scalar and spec.width == 64))
 
     def write(self, g):
         BODIES[g.spec.kind](g, g.spec)
@@ -3250,26 +3346,52 @@ class X86(rcg.Target):
                 spec.name
 
     def write_table(self, out):
-        write_table(self, list(specs()), out)
-        write_cond_table(self, list(cond_specs()), out)
-        write_fused_table(self, list(fused_specs()), out)
+        write_table(self, list(specs(self)), out)
+        write_cond_table(self, list(cond_specs(self)), out)
+        write_fused_table(self, list(fused_specs(self)), out)
 
     def check_picked(self, picked):
         """ Checks that a Jcc right after a setter it can join took a fused
         gadget, which the tests' hashes cannot show. """
-        # What a setter's Jcc would be called. A Jcc of another state ran
-        # after a TCG instruction, which the trace does not show, set the
-        # flags again.
+        # What a setter's Jcc would be called.
         setters = {spec.name: ("jcc_" +
                                ("sub" if spec.op.cc == "SUB" else "logic") +
                                f"{spec.width}_")
-                   for spec in fused_setters()}
+                   for spec in fused_setters(self)}
         unjoined = {(a, b) for a, b in zip(picked, picked[1:])
-                    if a in setters and b.startswith(setters[a])}
+                    if b and a in setters and b.startswith(setters[a])}
         for setter, jcc in sorted(unjoined):
             print(f"not joined: rcg_gadget_{setter}, then rcg_gadget_{jcc}",
                   file=sys.stderr)
         return not unjoined
+
+
+class Body32(Body):
+    """ A gadget body for the i386 target. """
+
+    slot = 32
+
+
+class I386(X86_64):
+    """ The gadgets of the i386 target, whose registers have 32 bits in
+    CPUX86State. It has no 64-bit code, nor gadgets for VEX, which 32-bit code
+    hardly uses. """
+
+    slot = 32
+    files = tuple(f"i386_{name}" for name in GADGET_FILES)
+    table = "rcg-table-i386.c.inc"
+    body_class = Body32
+    narrow = (*NARROW_WORDS, "disp", "imm")
+
+    def __init__(self):
+        super().__init__()
+        self.harness = rcg.TctiHarness("addi32_env_goto_tb")
+
+    def file(self, spec):
+        return "i386_" + gadget_file(spec)
+
+    def has(self, spec):
+        return spec.code32 and spec.kind != "bmishift" and super().has(spec)
 
 
 #
@@ -5534,7 +5656,6 @@ def write_cases(cases, out, prefix, faults=False):
         if faults:
             yield "RCG_ADC_CASE" + args
             yield "RCG_STC_CASE" + args
-
     def entry(c, name):
         if faults:
             fn_more = (f"{name}_adc, {name}_adc_insn, {name}_adc_end, "
@@ -5565,7 +5686,7 @@ def jcc_fault_cases():
             if re.search(r"(^|; )j[a-z]+ 1f; mov ecx, 1; 1:$", c.insn))
 
 
-X86.tests = {
+X86_64.tests = {
     "insns": lambda out: write_cases(insn_cases(), out, "rcg_insn_"),
     "jcc": lambda out: write_cases(jcc_cases(), out, "rcg_insn_"),
     "faults": lambda out: write_cases(fault_cases(), out, "rcg_fault_",
@@ -5575,4 +5696,4 @@ X86.tests = {
 }
 
 if __name__ == "__main__":
-    rcg.main(X86(), __doc__)
+    rcg.main({"x86_64": X86_64, "i386": I386}, __doc__)

@@ -3616,6 +3616,7 @@ void tcg_x86_init(void)
 #ifdef CONFIG_TCG_THREADED_INTERPRETER
     x86_register_inline_fp();
 #endif
+    rcg_init();
 
     /*
      * x86_get_tb_cpu_state() for a back end's lookup: in 64-bit code, or in
