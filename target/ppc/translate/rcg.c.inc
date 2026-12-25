@@ -50,6 +50,8 @@ static TCGTemp *rcg_state(int i)
     case RCG_STATE_CFAR:
         return tcgv_tl_temp(cpu_cfar);
 #endif
+    case RCG_STATE_FPSCR:
+        return tcgv_tl_temp(cpu_fpscr);
     case RCG_STATE_ACCESS_TYPE:
         return tcgv_i32_temp(cpu_access_type);
     case RCG_STATE_CRF0 ... RCG_STATE_CRF7:
@@ -376,6 +378,98 @@ static bool rcg_load_store(DisasContext *ctx, bool store, int rt, int ra,
     return true;
 }
 
+/* The FPR's own half of its VSR. */
+static int rcg_fpr(int reg)
+{
+    return fpr_offset(reg);
+}
+
+/* All of it, the other half of which writing an FPR clears. */
+static int rcg_vsr(int reg)
+{
+    return vsr64_offset(reg, false);
+}
+
+/* frt = the gadget @g of fra, frb and frc, but those that are -1 */
+static bool rcg_fp_move(DisasContext *ctx, int g, int frt, int fra, int frb,
+                        int frc)
+{
+    RCGInsn r = { .raises = rcg_info[g].raises };
+
+    if (!rcg_ok(ctx)) {
+        return false;
+    }
+    rcg_word(&r, RCG_W_FD, rcg_vsr(frt));
+    rcg_word(&r, RCG_W_S1, rcg_fpr(fra));
+    if (frb >= 0) {
+        rcg_word(&r, RCG_W_S2, rcg_fpr(frb));
+    }
+    if (frc >= 0) {
+        rcg_word(&r, RCG_W_S3, rcg_fpr(frc));
+    }
+    rcg_put(ctx, g, &r);
+    return true;
+}
+
+/* The same for an instruction that sets FPSCR. */
+static bool rcg_fp(DisasContext *ctx, PPCDeferredFpOp op, int frt, int fra,
+                   int frb, int frc)
+{
+    int g = op < ARRAY_SIZE(rcg_fp_ops) ? rcg_fp_ops[op] : 0;
+
+    return g && rcg_fp_move(ctx, g, frt, fra, frb, frc);
+}
+
+static bool rcg_fp_compare(DisasContext *ctx, int g, int bf, int fra, int frb)
+{
+    RCGInsn r = { .raises = true };
+
+    if (!rcg_ok(ctx)) {
+        return false;
+    }
+    rcg_dest(&r, g, RCG_W_CRD, tcgv_i32_temp(cpu_crf[bf]));
+    rcg_word(&r, RCG_W_S1, rcg_fpr(fra));
+    rcg_word(&r, RCG_W_S2, rcg_fpr(frb));
+    rcg_put(ctx, g, &r);
+    return true;
+}
+
+/* As rcg_load_store() for an FPR, in the CPU's byte order. */
+static bool rcg_fp_load_store(DisasContext *ctx, bool store, bool single,
+                              int frt, int ra, int rb, target_long disp,
+                              bool update)
+{
+    MemOp memop = (single ? MO_32 : MO_64) | ctx->default_tcg_memop_mask;
+    int g = rcg_ldst_fp[rb >= 0][update][store][!!(memop & MO_BSWAP)][!single];
+    RCGInsn r = { };
+
+    if (!g || !rcg_access_ok(ctx, memop, disp)) {
+        return false;
+    }
+    if (store) {
+        rcg_word(&r, RCG_W_S3, rcg_fpr(frt));
+    } else {
+        rcg_word(&r, RCG_W_FD, rcg_vsr(frt));
+    }
+    rcg_put_access(ctx, g, &r, ra, rb, disp, update, memop, ACCESS_FLOAT);
+    return true;
+}
+
+/* The low word of the FPR as it is */
+static bool rcg_stfiwx(DisasContext *ctx, int frs, int ra, int rb)
+{
+    MemOp memop = MO_32 | ctx->default_tcg_memop_mask;
+    int g = memop & MO_BSWAP ? RCG(STFIW_BE_X) : RCG64(STFIW_LE_X);
+    RCGInsn r = { };
+
+    if (!g || !rcg_access_ok(ctx, memop, 0)) {
+        return false;
+    }
+    rcg_word(&r, RCG_W_S3, rcg_fpr(frs));
+    rcg_put_access(ctx, g, &r, ra, rb, 0, false, memop, ACCESS_FLOAT);
+    return true;
+}
+
 /* LR = nip */
 static bool rcg_set_lr(DisasContext *ctx, target_ulong nip)
 {
@@ -485,6 +579,11 @@ static void rcg_init_lookup(void)
 #define rcg_one_reg(...) false
 #define rcg_isel(...) false
 #define rcg_load_store(...) false
+#define rcg_fp_move(...) false
+#define rcg_fp(...) false
+#define rcg_fp_compare(...) false
+#define rcg_fp_load_store(...) false
+#define rcg_stfiwx(...) false
 #define rcg_set_lr(...) false
 #define rcg_jump_to(...) false
 #define rcg_branch(...) false
