@@ -909,6 +909,11 @@ void ati_r100_reset(ATIVGAState *s)
     r100->pll[RADEON_SCLK_CNTL] = 1;
     r100->pll[RADEON_MCLK_CNTL] = 1;
     s->regs.dp_write_mask = 0xffffffff;
+    /*
+     * The driver of Mac OS draws bitmaps with the 3D engine and has it use this
+     * mask, but never sets it
+     */
+    r100->regs[RB3D_PLANEMASK / 4] = 0xffffffff;
 }
 
 bool ati_r100_realize(ATIVGAState *s, Error **errp)

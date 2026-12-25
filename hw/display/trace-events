@@ -160,6 +160,11 @@ ati_cp_packet3(uint8_t op, unsigned int dwords) "op 0x%02x, %u dwords"
 # ati_r100_2d.c
 ati_r100_2d(uint8_t rop, int source, int x, int y, int w, int h, uint32_t offset, uint32_t pitch, int bpp) "rop 0x%02x source %d: %d,%d %dx%d at 0x%x pitch %u bpp %d"
 
+# ati_r100_3d.c
+ati_r100_draw(uint32_t primitive, unsigned int vertices, uint32_t addr, int format, uint32_t rb3d_cntl, uint32_t pp_cntl) "primitive %u, %u vertices, buffer 0x%x format %d, rb3d_cntl 0x%x pp_cntl 0x%x"
+ati_r100_texture(uint32_t offset, uint32_t format, unsigned int width, unsigned int height, int swap) "offset 0x%x format 0x%x: %ux%u swap %d"
+ati_r100_read(uint32_t addr, unsigned int first, unsigned int last) "buffer 0x%x rows %u to %u"
+
 # artist.c
 artist_reg_read(unsigned int size, uint64_t addr, const char *name, uint64_t val) "%u 0x%"PRIx64 "%s -> 0x%08"PRIx64
 artist_reg_write(unsigned int size, uint64_t addr, const char *name, uint64_t val) "%u 0x%"PRIx64 "%s <- 0x%08"PRIx64
