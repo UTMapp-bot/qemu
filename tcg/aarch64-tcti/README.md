@@ -12,17 +12,18 @@ Since TCG-TCI is optimized for sets of 16 GP registers and aarch64 has 30, we co
 
 | Regs    | Use                   |
 | :------ | :-------------------- |
-| x0-x13  | Guest Registers       |
-| x14     | env (TCG_AREG0)       |
-| x15     | TCG stack             |
-| x23     | TCTI temporary        |
+| x0-x7   | TCG R0-R7 (call args) |
+| x13     | TCG R13               |
+| x14     | TCG R14 (env)         |
+| x15     | TCG R15 (call stack)  |
+| x19-x23 | TCG R8-R12, preserved across calls |
 | x24     | TCTI temporary        |
 | x25     | saved IP during call  |
 | x26     | TCTI temporary        |
 | x27     | TCTI temporary        |
 | x28     | Thread-stream pointer |
 | x30     | Link register         |
-| v16-v31 | Guest Vector Registers |
+| v16-v23 | Guest Vector Registers |
 | NZCV    | carry, comparisons    |
 | SP      | Stack Pointer, host   |
 | PC      | Program Counter, host |
@@ -51,7 +52,7 @@ br x27
 ## Calling into QEMU's C codebase
 
 When calling into C, we lose control over which registers are used. TCG knows that a call clobbers
-x0-x13 and v16-v31, so we only have to save the registers with a fixed purpose:
+x0-x7, x13 and v16-v23 (R8-R12 are in x19-x23, which a callee preserves), so we only have to save the registers with a fixed purpose:
 
 ```asm
 stp x14, x15, [sp, #-16]!
@@ -82,18 +83,16 @@ A gadget only changes NZCV if that is its output, so flags survive from one gadg
 
 ## Guest memory accesses
 
-`qemu_ld` and `qemu_st` each have these gadgets per `Rd`, `Rn`; for 32-bit and 64-bit guest addresses:
-
-- _slowpath_ calls the C helper.
-- _aligned_ and _unaligned_ look up the address in the TLB, and jump to _slowpath_ on a miss.
-  _aligned_ also takes a misaligned address as a miss.
-
-All of them are followed by the MemOpIdx in the bytecode stream.
+`qemu_ld` and `qemu_st` have a gadget for each `Rd` and `Rn`, for 32-bit and 64-bit guest addresses.
+It looks the address up in the TLB, and calls the C helper on a miss. The _aligned_ variant also takes
+a misaligned address as a miss. The gadget is followed by the MemOpIdx in the bytecode stream.
 
 The fast paths have the offset of the TLB from env built in, so there is one set for each of the
-lowest eight MMU indexes. They also assume 4K pages. Everything else uses _slowpath_, as do accesses
-that need an alignment larger than their size. The generator has its own idea of the offset, which
-depends on whether QEMU is built with plugins; `tcg-target.c.inc` checks it at compile time.
+lowest eight MMU indexes. Everything else has only the call to the helper, as do accesses that need an
+alignment larger than their size. The offset and the layout of the TLB are operands of the gadget's
+`asm`, so the compiler fills them in.
+
+The templates for all of these are in `tcti_memory.py`.
 
 There are no byte-swapping accesses, as `tcg_target_has_memory_bswap()` tells TCG to swap in a
 register instead.
@@ -102,17 +101,20 @@ register instead.
 
 Each operation needs an implementation for every platform; and probably a set of gadgets for each possible set of operands.
 
-At 14 GP registers, that means that
+At 16 registers, that means that
 
-1 operand =\> 16 gadgets
-2 operands =\> 256 gadgets
-3 operands =\> 4096 gadgets
+1 operand =\> 16 gadgets\
+2 operands =\> 256 gadgets\
+3 operands =\> 2744 gadgets
+
+as those with three operands, and guest memory accesses, leave out R14 and R15, which TCG does not
+allocate.
 
 ### call
 
 Calls a helper function by address.
 
-**IR Format**: `br <ptr address>`  
+**IR Format**: `br <ptr address>`\
 **Gadget type:** single
 
 ```asm
@@ -143,7 +145,7 @@ Calls a helper function by address.
 
 Branches to a given immediate address. Branches are
 
-**IR Format**: `br <ptr address>`  
+**IR Format**: `br <ptr address>`\
 **Gadget type:** single
 
 ```asm
@@ -155,7 +157,7 @@ ldr x28, [x28]
 
 Performs a comparison between two 32-bit operands.
 
-**IR Format**: `setcond32 <cond>, Rd, Rn, Rm`  
+**IR Format**: `setcond32 <cond>, Rd, Rn, Rm`\
 **Gadget type:** treated as 10 operations with variants for every `Rd`/`Rn`/`Rm` (40,960)
 
 ```asm
@@ -180,7 +182,7 @@ cset Wd, <cond>
 
 Performs a comparison between two 32-bit operands.
 
-**IR Format**: `setcond64 <cond>, Rd, Rn, Rm`  
+**IR Format**: `setcond64 <cond>, Rd, Rn, Rm`\
 **Gadget type:** treated as 10 operations with variants for every `Rd`/`Rn`/`Rm` (40,960)
 
 ```asm
@@ -194,7 +196,7 @@ Comparison chart is the same as the `_i32` variant.
 
 Compares two 32-bit numbers, and branches if the comparison is true.
 
-**IR Format**: `brcond Rn, Rm, <cond>`  
+**IR Format**: `brcond Rn, Rm, <cond>`\
 **Gadget type:** treated as 10 operations with variants for every `Rn`/`Rm` (2560)
 
 ```asm
@@ -220,7 +222,7 @@ Comparison chart is the same as in `setcond_i32` .
 
 Compares two 64-bit numbers, and branches if the comparison is true.
 
-**IR Format**: `brcond Rn, Rm, <cond>`  
+**IR Format**: `brcond Rn, Rm, <cond>`\
 **Gadget type:** treated as 10 operations with variants for every `Rn`/`Rm` (2560)
 
 ```asm
@@ -246,7 +248,7 @@ Comparison chart is the same as in `setcond_i32` .
 
 Moves a value from a register to another register.
 
-**IR Format**: `mov Rd, Rn`  
+**IR Format**: `mov Rd, Rn`\
 **Gadget type:** gadget per `Rd` + `Rn` combo (256)
 
 ```asm
@@ -257,7 +259,7 @@ mov Rd, Rn
 
 Moves a value from a register to another register.
 
-**IR Format**: `mov Rd, Rn`  
+**IR Format**: `mov Rd, Rn`\
 **Gadget type:** gadget per `Rd` + `Rn` combo (256)
 
 ```asm
@@ -268,7 +270,7 @@ mov Xd, Xn
 
 Moves an 32b immediate into a register.
 
-**IR Format**: `mov Rd, #imm32`  
+**IR Format**: `mov Rd, #imm32`\
 **Gadget type:** gadget per `Rd` (16)
 
 ```asm
@@ -280,7 +282,7 @@ mov Wd, w27
 
 Moves an 64b immediate into a register.
 
-**IR Format**: `mov Rd, #imm64`  
+**IR Format**: `mov Rd, #imm64`\
 **Gadget type:** gadget per `Rd` (16)
 
 ```asm
@@ -292,7 +294,7 @@ mov Xd, x27
 
 Load byte from host memory to register.
 
-**IR Format**: `ldr Rd, Rn, <signed offset>`  
+**IR Format**: `ldr Rd, Rn, <signed offset>`\
 **Gadget type:** gadget per `Rd` & `Rn` (256)
 
 ```asm
@@ -304,7 +306,7 @@ ldrb Xd, [Xn, x27]
 
 Load byte from host memory to register; sign extending.
 
-**IR Format**: `ldr Rd, Rn, <signed offset>`  
+**IR Format**: `ldr Rd, Rn, <signed offset>`\
 **Gadget type:** gadget per `Rd` & `Rn` (256)
 
 ```asm
@@ -316,7 +318,7 @@ ldrsb Xd, [Xn, x27]
 
 Load 16b from host memory to register.
 
-**IR Format**: `ldr Rd, Rn, <signed offset>`  
+**IR Format**: `ldr Rd, Rn, <signed offset>`\
 **Gadget type:** gadget per `Rd` & `Rn` (256)
 
 ```asm
@@ -328,7 +330,7 @@ ldrh Wd, [Xn, x27]
 
 Load 16b from host memory to register; sign extending.
 
-**IR Format**: `ldr Rd, Rn, <signed offset>`  
+**IR Format**: `ldr Rd, Rn, <signed offset>`\
 **Gadget type:** gadget per `Rd` & `Rn` (256)
 
 ```asm
@@ -340,7 +342,7 @@ ldrsh Xd, [Xn, x27]
 
 Load 32b from host memory to register.
 
-**IR Format**: `ldr Rd, Rn, <signed offset>`  
+**IR Format**: `ldr Rd, Rn, <signed offset>`\
 **Gadget type:** gadget per `Rd` & `Rn` (256)
 
 ```asm
@@ -352,7 +354,7 @@ ldr Wd, [Xn, x27]
 
 Load 32b from host memory to register; sign extending.
 
-**IR Format**: `ldr Rd, Rn, <signed offset>`  
+**IR Format**: `ldr Rd, Rn, <signed offset>`\
 **Gadget type:** gadget per `Rd` & `Rn` (256)
 
 ```asm
@@ -364,7 +366,7 @@ ldrsw Xd, [Xn, x27]
 
 Load 64b from host memory to register.
 
-**IR Format**: `ldr Rd, Rn, <signed offset>`  
+**IR Format**: `ldr Rd, Rn, <signed offset>`\
 **Gadget type:** gadget per `Rd` & `Rn` (256)
 
 ```asm
@@ -376,7 +378,7 @@ ldr Xd, [Xn, x27]
 
 Stores byte from register to host memory.
 
-**IR Format**: `str Rd, Rn, <signed offset>`  
+**IR Format**: `str Rd, Rn, <signed offset>`\
 **Gadget type:** gadget per `Rd` & `Rn` (256)
 
 ```asm
@@ -388,7 +390,7 @@ strb Wd, [Xn, x27]
 
 Stores 16b from register to host memory.
 
-**IR Format**: `str Rd, Rn, <signed offset>`  
+**IR Format**: `str Rd, Rn, <signed offset>`\
 **Gadget type:** gadget per `Rd` & `Rn` (256)
 
 ```asm
@@ -400,7 +402,7 @@ strh Wd, [Xn, x27]
 
 Stores 32b from register to host memory.
 
-**IR Format**: `str Rd, Rn, <signed offset>`  
+**IR Format**: `str Rd, Rn, <signed offset>`\
 **Gadget type:** gadget per `Rd` & `Rn` (256)
 
 ```asm
@@ -412,7 +414,7 @@ str Wd, [Xn, x27]
 
 Stores 64b from register to host memory.
 
-**IR Format**: `str Rd, Rn, <signed offset>`  
+**IR Format**: `str Rd, Rn, <signed offset>`\
 **Gadget type:** gadget per `Rd` & `Rn` (256)
 
 ```asm
@@ -438,8 +440,8 @@ Stores from a register to _guest_ memory. See above.
 
 Adds two 32-bit numbers.
 
-**IR Format**: `add Rd, Rn, Rm`  
-**Gadget type:** gadget per `Rd`, `Rn`, `Rm` (4096)
+**IR Format**: `add Rd, Rn, Rm`\
+**Gadget type:** gadget per `Rd`, `Rn`, `Rm` (2744)
 
 ```asm
 add Wd, Wn, Wm
@@ -449,8 +451,8 @@ add Wd, Wn, Wm
 
 Adds two 64-bit numbers.
 
-**IR Format**: `add Rd, Rn, Rm`  
-**Gadget type:** gadget per `Rd`, `Rn`, `Rm` (4096)
+**IR Format**: `add Rd, Rn, Rm`\
+**Gadget type:** gadget per `Rd`, `Rn`, `Rm` (2744)
 
 ```asm
 add Xd, Xn, Xm
@@ -460,8 +462,8 @@ add Xd, Xn, Xm
 
 Subtracts two 32-bit numbers.
 
-**IR Format**: `add Rd, Rn, Rm`  
-**Gadget type:** gadget per `Rd`, `Rn`, `Rm` (4096)
+**IR Format**: `add Rd, Rn, Rm`\
+**Gadget type:** gadget per `Rd`, `Rn`, `Rm` (2744)
 
 ```asm
 Sub Wd, Wn, Wm
@@ -471,8 +473,8 @@ Sub Wd, Wn, Wm
 
 Subtracts two 64-bit numbers.
 
-**IR Format**: `sub Rd, Rn, Rm`  
-**Gadget type:** gadget per `Rd`, `Rn`, `Rm` (4096)
+**IR Format**: `sub Rd, Rn, Rm`\
+**Gadget type:** gadget per `Rd`, `Rn`, `Rm` (2744)
 
 ```asm
 sub Xd, Xn, Xm
@@ -482,8 +484,8 @@ sub Xd, Xn, Xm
 
 Multiplies two 32-bit numbers.
 
-**IR Format**: `mul Rd, Rn, Rm`  
-**Gadget type:** gadget per `Rd`, `Rn`, `Rm` (4096)
+**IR Format**: `mul Rd, Rn, Rm`\
+**Gadget type:** gadget per `Rd`, `Rn`, `Rm` (2744)
 
 ```asm
 mul Wd, Wn, Wm
@@ -493,8 +495,8 @@ mul Wd, Wn, Wm
 
 Multiplies two 64-bit numbers.
 
-**IR Format**: `mul Rd, Rn, Rm`  
-**Gadget type:** gadget per `Rd`, `Rn`, `Rm` (4096)
+**IR Format**: `mul Rd, Rn, Rm`\
+**Gadget type:** gadget per `Rd`, `Rn`, `Rm` (2744)
 
 ```asm
 mul Xd, Xn, Xm
@@ -504,8 +506,8 @@ mul Xd, Xn, Xm
 
 Divides two 32-bit numbers; considering them signed.
 
-**IR Format**: `div Rd, Rn, Rm`  
-**Gadget type:** gadget per `Rd`, `Rn`, `Rm` (4096)
+**IR Format**: `div Rd, Rn, Rm`\
+**Gadget type:** gadget per `Rd`, `Rn`, `Rm` (2744)
 
 ```asm
 sdiv Wd, Wn, Wm
@@ -515,8 +517,8 @@ sdiv Wd, Wn, Wm
 
 Divides two 64-bit numbers; considering them signed.
 
-**IR Format**: `div Rd, Rn, Rm`  
-**Gadget type:** gadget per `Rd`, `Rn`, `Rm` (4096)
+**IR Format**: `div Rd, Rn, Rm`\
+**Gadget type:** gadget per `Rd`, `Rn`, `Rm` (2744)
 
 ```asm
 sdiv Xd, Xn, Xm
@@ -526,8 +528,8 @@ sdiv Xd, Xn, Xm
 
 Divides two 32-bit numbers; considering them unsigned.
 
-**IR Format**: `div Rd, Rn, Rm`  
-**Gadget type:** gadget per `Rd`, `Rn`, `Rm` (4096)
+**IR Format**: `div Rd, Rn, Rm`\
+**Gadget type:** gadget per `Rd`, `Rn`, `Rm` (2744)
 
 ```asm
 udiv Wd, Wn, Wm
@@ -537,8 +539,8 @@ udiv Wd, Wn, Wm
 
 Divides two 32-bit numbers; considering them unsigned.
 
-**IR Format**: `div Rd, Rn, Rm`  
-**Gadget type:** gadget per `Rd`, `Rn`, `Rm` (4096)
+**IR Format**: `div Rd, Rn, Rm`\
+**Gadget type:** gadget per `Rd`, `Rn`, `Rm` (2744)
 
 ```asm
 udiv Xd, Xn, Xm
@@ -548,8 +550,8 @@ udiv Xd, Xn, Xm
 
 Computes the division remainder (modulus) of two 32-bit numbers; considering them signed.
 
-**IR Format**: `rem Rd, Rn, Rm`  
-**Gadget type:** gadget per `Rd`, `Rn`, `Rm` (4096)
+**IR Format**: `rem Rd, Rn, Rm`\
+**Gadget type:** gadget per `Rd`, `Rn`, `Rm` (2744)
 
 ```asm
 sdiv    w27, Wn, Wm
@@ -560,8 +562,8 @@ msub    Wd, w27, Wm, Wn
 
 Computes the division remainder (modulus) of two 64-bit numbers; considering them signed.
 
-**IR Format**: `rem Rd, Rn, Rm`  
-**Gadget type:** gadget per `Rd`, `Rn`, `Rm` (4096)
+**IR Format**: `rem Rd, Rn, Rm`\
+**Gadget type:** gadget per `Rd`, `Rn`, `Rm` (2744)
 
 ```asm
 sdiv    x27, Xn, Xm
@@ -572,8 +574,8 @@ msub    Xd, x27, Xm, Xn
 
 Computes the division remainder (modulus) of two 32-bit numbers; considering them unsigned.
 
-**IR Format**: `rem Rd, Rn, Rm`  
-**Gadget type:** gadget per `Rd`, `Rn`, `Rm` (4096)
+**IR Format**: `rem Rd, Rn, Rm`\
+**Gadget type:** gadget per `Rd`, `Rn`, `Rm` (2744)
 
 ```asm
 udiv    w27, Wn, Wm
@@ -584,8 +586,8 @@ msub    Wd, w27, Wm, Wn
 
 Computes the division remainder (modulus) of two 32-bit numbers; considering them unsigned.
 
-**IR Format**: `rem Rd, Rn, Rm`  
-**Gadget type:** gadget per `Rd`, `Rn`, `Rm` (4096)
+**IR Format**: `rem Rd, Rn, Rm`\
+**Gadget type:** gadget per `Rd`, `Rn`, `Rm` (2744)
 
 ```asm
 udiv    x27, Xn, Xm
@@ -596,7 +598,7 @@ msub    Xd, x27, Xm, Xn
 
 Logically inverts a 32-bit number.
 
-**IR Format**: `not Rd, Rn`  
+**IR Format**: `not Rd, Rn`\
 **Gadget type:** gadget per `Rd`, `Rn` (256)
 
 ```asm
@@ -607,7 +609,7 @@ mvn Wd, Wn
 
 Logically inverts a 64-bit number.
 
-**IR Format**: `not Rd, Rn`  
+**IR Format**: `not Rd, Rn`\
 **Gadget type:** gadget per `Rd`, `Rn` (256)
 
 ```asm
@@ -618,7 +620,7 @@ mvn Xd, Xn
 
 Arithmetically inverts (two's compliment) a 32-bit number.
 
-**IR Format**: `not Rd, Rn`  
+**IR Format**: `not Rd, Rn`\
 **Gadget type:** gadget per `Rd`, `Rn` (256)
 
 ```asm
@@ -629,7 +631,7 @@ neg Wd, Wn
 
 Arithmetically inverts (two's compliment) a 64-bit number.
 
-**IR Format**: `not Rd, Rn`  
+**IR Format**: `not Rd, Rn`\
 **Gadget type:** gadget per `Rd`, `Rn` (256)
 
 ```asm
@@ -640,8 +642,8 @@ neg Xd, Xn
 
 Logically ANDs two 32-bit numbers.
 
-**IR Format**: `and Rd, Rn, Rm`  
-**Gadget type:** gadget per `Rd`, `Rn`, `Rm` (4096)
+**IR Format**: `and Rd, Rn, Rm`\
+**Gadget type:** gadget per `Rd`, `Rn`, `Rm` (2744)
 
 ```asm
 and Wd, Wn, Wm
@@ -651,8 +653,8 @@ and Wd, Wn, Wm
 
 Logically ANDs two 64-bit numbers.
 
-**IR Format**: `and Rd, Rn, Rm`  
-**Gadget type:** gadget per `Rd`, `Rn`, `Rm` (4096)
+**IR Format**: `and Rd, Rn, Rm`\
+**Gadget type:** gadget per `Rd`, `Rn`, `Rm` (2744)
 
 ```asm
 and Xd, Xn, Xm
@@ -662,8 +664,8 @@ and Xd, Xn, Xm
 
 Logically ORs two 32-bit numbers.
 
-**IR Format**: `or Rd, Rn, Rm`  
-**Gadget type:** gadget per `Rd`, `Rn`, `Rm` (4096)
+**IR Format**: `or Rd, Rn, Rm`\
+**Gadget type:** gadget per `Rd`, `Rn`, `Rm` (2744)
 
 ```asm
 or Wd, Wn, Wm
@@ -673,8 +675,8 @@ or Wd, Wn, Wm
 
 Logically ORs two 64-bit numbers.
 
-**IR Format**: `or Rd, Rn, Rm`  
-**Gadget type:** gadget per `Rd`, `Rn`, `Rm` (4096)
+**IR Format**: `or Rd, Rn, Rm`\
+**Gadget type:** gadget per `Rd`, `Rn`, `Rm` (2744)
 
 ```asm
 or Xd, Xn, Xm
@@ -684,8 +686,8 @@ or Xd, Xn, Xm
 
 Logically XORs two 32-bit numbers.
 
-**IR Format**: `xor Rd, Rn, Rm`  
-**Gadget type:** gadget per `Rd`, `Rn`, `Rm` (4096)
+**IR Format**: `xor Rd, Rn, Rm`\
+**Gadget type:** gadget per `Rd`, `Rn`, `Rm` (2744)
 
 ```asm
 eor Wd, Wn, Wm
@@ -695,8 +697,8 @@ eor Wd, Wn, Wm
 
 Logically XORs two 64-bit numbers.
 
-**IR Format**: `xor Rd, Rn, Rm`  
-**Gadget type:** gadget per `Rd`, `Rn`, `Rm` (4096)
+**IR Format**: `xor Rd, Rn, Rm`\
+**Gadget type:** gadget per `Rd`, `Rn`, `Rm` (2744)
 
 ```asm
 eor Xd, Xn, Xm
@@ -706,8 +708,8 @@ eor Xd, Xn, Xm
 
 Logically shifts a 32-bit number left.
 
-**IR Format**: `shl Rd, Rn, Rm`  
-**Gadget type:** gadget per `Rd`, `Rn`, `Rm` (4096)
+**IR Format**: `shl Rd, Rn, Rm`\
+**Gadget type:** gadget per `Rd`, `Rn`, `Rm` (2744)
 
 ```asm
 lsl Wd, Wn, Wm
@@ -717,8 +719,8 @@ lsl Wd, Wn, Wm
 
 Logically shifts a 64-bit number left.
 
-**IR Format**: `shl Rd, Rn, Rm`  
-**Gadget type:** gadget per `Rd`, `Rn`, `Rm` (4096)
+**IR Format**: `shl Rd, Rn, Rm`\
+**Gadget type:** gadget per `Rd`, `Rn`, `Rm` (2744)
 
 ```asm
 lsl Xd, Xn, Xm
@@ -728,8 +730,8 @@ lsl Xd, Xn, Xm
 
 Logically shifts a 32-bit number right.
 
-**IR Format**: `shr Rd, Rn, Rm`  
-**Gadget type:** gadget per `Rd`, `Rn`, `Rm` (4096)
+**IR Format**: `shr Rd, Rn, Rm`\
+**Gadget type:** gadget per `Rd`, `Rn`, `Rm` (2744)
 
 ```asm
 lsr Wd, Wn, Wm
@@ -739,8 +741,8 @@ lsr Wd, Wn, Wm
 
 Logically shifts a 64-bit number right.
 
-**IR Format**: `shr Rd, Rn, Rm`  
-**Gadget type:** gadget per `Rd`, `Rn`, `Rm` (4096)
+**IR Format**: `shr Rd, Rn, Rm`\
+**Gadget type:** gadget per `Rd`, `Rn`, `Rm` (2744)
 
 ```asm
 lsr Xd, Xn, Xm
@@ -750,8 +752,8 @@ lsr Xd, Xn, Xm
 
 Arithmetically shifts a 32-bit number right.
 
-**IR Format**: `sar Rd, Rn, Rm`  
-**Gadget type:** gadget per `Rd`, `Rn`, `Rm` (4096)
+**IR Format**: `sar Rd, Rn, Rm`\
+**Gadget type:** gadget per `Rd`, `Rn`, `Rm` (2744)
 
 ```asm
 asr Wd, Wn, Wm
@@ -761,8 +763,8 @@ asr Wd, Wn, Wm
 
 Arithmetically shifts a 64-bit number right.
 
-**IR Format**: `sar Rd, Rn, Rm`  
-**Gadget type:** gadget per `Rd`, `Rn`, `Rm` (4096)
+**IR Format**: `sar Rd, Rn, Rm`\
+**Gadget type:** gadget per `Rd`, `Rn`, `Rm` (2744)
 
 ```asm
 asr Xd, Xn, Xm
@@ -772,8 +774,8 @@ asr Xd, Xn, Xm
 
 Rotates a 32-bit number left.
 
-**IR Format**: `rotl Rd, Rn, Rm`  
-**Gadget type:** gadget per `Rd`, `Rn`, `Rm` (4096)
+**IR Format**: `rotl Rd, Rn, Rm`\
+**Gadget type:** gadget per `Rd`, `Rn`, `Rm` (2744)
 
 ```asm
 rol Wd, Wn, Wm
@@ -783,8 +785,8 @@ rol Wd, Wn, Wm
 
 Rotates a 64-bit number left.
 
-**IR Format**: `rotl Rd, Rn, Rm`  
-**Gadget type:** gadget per `Rd`, `Rn`, `Rm` (4096)
+**IR Format**: `rotl Rd, Rn, Rm`\
+**Gadget type:** gadget per `Rd`, `Rn`, `Rm` (2744)
 
 ```asm
 rol Xd, Xn, Xm
@@ -794,8 +796,8 @@ rol Xd, Xn, Xm
 
 Rotates a 32-bit number right.
 
-**IR Format**: `rotr Rd, Rn, Rm`  
-**Gadget type:** gadget per `Rd`, `Rn`, `Rm` (4096)
+**IR Format**: `rotr Rd, Rn, Rm`\
+**Gadget type:** gadget per `Rd`, `Rn`, `Rm` (2744)
 
 ```asm
 ror Wd, Wn, Wm
@@ -805,8 +807,8 @@ ror Wd, Wn, Wm
 
 Rotates a 64-bit number right.
 
-**IR Format**: `rotr Rd, Rn, Rm`  
-**Gadget type:** gadget per `Rd`, `Rn`, `Rm` (4096)
+**IR Format**: `rotr Rd, Rn, Rm`\
+**Gadget type:** gadget per `Rd`, `Rn`, `Rm` (2744)
 
 ```asm
 ror Xd, Xn, Xm
@@ -844,7 +846,7 @@ lsr     Xd, Xd, x27
 
 Sign extends the lower 8b of a register into a 32b destination.
 
-**IR Format**: `ext8s Rd, Rn`  
+**IR Format**: `ext8s Rd, Rn`\
 **Gadget type:** gadget per `Rd`, `Rn` (256)
 
 ```asm
@@ -855,7 +857,7 @@ sxtb Wd, Wn
 
 Sign extends the lower 8b of a register into a 64b destination.
 
-**IR Format**: `ext8s Rd, Rn`  
+**IR Format**: `ext8s Rd, Rn`\
 **Gadget type:** gadget per `Rd`, `Rn` (256)
 
 ```asm
@@ -866,7 +868,7 @@ sxtb Xd, Wn
 
 Zero extends the lower 8b of a register into a 32b destination.
 
-**IR Format**: `ext8u Rd, Rn`  
+**IR Format**: `ext8u Rd, Rn`\
 **Gadget type:** gadget per `Rd`, `Rn` (256)
 
 ```asm
@@ -877,7 +879,7 @@ and Xd, Xn, #0xff
 
 Zero extends the lower 8b of a register into a 64b destination.
 
-**IR Format**: `ext8u Rd, Rn`  
+**IR Format**: `ext8u Rd, Rn`\
 **Gadget type:** gadget per `Rd`, `Rn` (256)
 
 ```asm
@@ -888,7 +890,7 @@ and Xd, Xn, #0xff
 
 Sign extends the lower 16b of a register into a 32b destination.
 
-**IR Format**: `ext16s Rd, Rn`  
+**IR Format**: `ext16s Rd, Rn`\
 **Gadget type:** gadget per `Rd`, `Rn` (256)
 
 ```asm
@@ -899,7 +901,7 @@ sxth Xd, Wn
 
 Sign extends the lower 16b of a register into a 64b destination.
 
-**IR Format**: `ext16s Rd, Rn`  
+**IR Format**: `ext16s Rd, Rn`\
 **Gadget type:** gadget per `Rd`, `Rn` (256)
 
 ```asm
@@ -910,7 +912,7 @@ sxth Xd, Wn
 
 Zero extends the lower 16b of a register into a 32b destination.
 
-**IR Format**: `ext16u Rd, Rn`  
+**IR Format**: `ext16u Rd, Rn`\
 **Gadget type:** gadget per `Rd`, `Rn` (256)
 
 ```asm
@@ -921,7 +923,7 @@ and Wd, Wn, #0xffff
 
 Zero extends the lower 16b of a register into a 32b destination.
 
-**IR Format**: `ext16u Rd, Rn`  
+**IR Format**: `ext16u Rd, Rn`\
 **Gadget type:** gadget per `Rd`, `Rn` (256)
 
 ```asm
@@ -932,7 +934,7 @@ and Wd, Wn, #0xffff
 
 Sign extends the lower 32b of a register into a 64b destination.
 
-**IR Format**: `ext32s Rd, Rn`  
+**IR Format**: `ext32s Rd, Rn`\
 **Gadget type:** gadget per `Rd`, `Rn` (256)
 
 ```asm
@@ -943,7 +945,7 @@ sxtw Xd, Wn
 
 Zero extends the lower 32b of a register into a 64b destination.
 
-**IR Format**: `ext32s Rd, Rn`  
+**IR Format**: `ext32s Rd, Rn`\
 **Gadget type:** gadget per `Rd`, `Rn` (256)
 
 ```asm
@@ -954,7 +956,7 @@ sxtw Xd, Wn
 
 Sign extends the lower 32b of a register into a 64b destination.
 
-**IR Format**: `ext32s Rd, Rn`  
+**IR Format**: `ext32s Rd, Rn`\
 **Gadget type:** gadget per `Rd`, `Rn` (256)
 
 ```asm
@@ -965,7 +967,7 @@ sxtw Xd, Wn
 
 Zero extends the lower 32b of a register into a 32b destination.
 
-**IR Format**: `ext32u Rd, Rn`  
+**IR Format**: `ext32u Rd, Rn`\
 **Gadget type:** gadget per `Rd`, `Rn` (256)
 
 ```asm
@@ -976,7 +978,7 @@ and Xd, Xn, #0xffffffff
 
 Byte-swaps a 16b quantity.
 
-**IR Format**: `bswap16 Rd, Rn`  
+**IR Format**: `bswap16 Rd, Rn`\
 **Gadget type:** gadget per `Rd`, `Rn` (256)
 
 ```asm
@@ -988,7 +990,7 @@ lsr     Wd, w27, #16
 
 Byte-swaps a 16b quantity.
 
-**IR Format**: `bswap16 Rd, Rn`  
+**IR Format**: `bswap16 Rd, Rn`\
 **Gadget type:** gadget per `Rd`, `Rn` (256)
 
 ```asm
@@ -1000,7 +1002,7 @@ lsr     Wd, w27, #16
 
 Byte-swaps a 32b quantity.
 
-**IR Format**: `bswap32 Rd, Rn`  
+**IR Format**: `bswap32 Rd, Rn`\
 **Gadget type:** gadget per `Rd`, `Rn` (256)
 
 ```asm
@@ -1011,7 +1013,7 @@ rev     Wd, Wn
 
 Byte-swaps a 32b quantity.
 
-**IR Format**: `bswap32 Rd, Rn`  
+**IR Format**: `bswap32 Rd, Rn`\
 **Gadget type:** gadget per `Rd`, `Rn` (256)
 
 ```asm
@@ -1022,7 +1024,7 @@ rev     Wd, Wn
 
 Byte-swaps a 64b quantity.
 
-**IR Format**: `bswap64 Rd, Rn`  
+**IR Format**: `bswap64 Rd, Rn`\
 **Gadget type:** gadget per `Rd`, `Rn` (256)
 
 ```asm
