@@ -30,6 +30,8 @@
 #define PCI_DEVICE_ID_ATI_RAGE128_PF 0x5046
 /* Radeon RV100 (VE) */
 #define PCI_DEVICE_ID_ATI_RADEON_QY 0x5159
+/* Radeon R100 (the PCI card for the Mac) */
+#define PCI_DEVICE_ID_ATI_RADEON_QD 0x5144
 
 #define ATI_RAGE128_LINEAR_APER_SIZE (64 * MiB)
 #define ATI_R100_LINEAR_APER_SIZE (128 * MiB)
@@ -105,6 +107,8 @@ typedef struct ATIHostDataState {
     uint32_t acc[4];
 } ATIHostDataState;
 
+typedef struct ATIR100State ATIR100State;
+
 struct ATIVGAState {
     PCIDevice dev;
     VGACommonState vga;
@@ -126,9 +130,17 @@ struct ATIVGAState {
     MemoryRegion mm;
     ATIVGARegs regs;
     ATIHostDataState host_data;
+    ATIR100State *r100;         /* NULL for the other models */
 };
 
 const char *ati_reg_name(int num);
+
+uint64_t ati_mm_read(void *opaque, hwaddr addr, unsigned int size);
+void ati_mm_write(void *opaque, hwaddr addr, uint64_t data, unsigned int size);
+void ati_vga_set_offset(ATIVGAState *s, uint32_t offs);
+void ati_vga_switch_mode(ATIVGAState *s);
+void ati_vga_update_irq(ATIVGAState *s);
+uint64_t ati_i2c(bitbang_i2c_interface *i2c, uint64_t data, int base);
 
 void ati_2d_blt(ATIVGAState *s);
 bool ati_host_data_flush(ATIVGAState *s);

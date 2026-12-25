@@ -18,6 +18,7 @@
 
 #include "qemu/osdep.h"
 #include "ati_int.h"
+#include "ati_r100.h"
 #include "ati_regs.h"
 #include "vga-access.h"
 #include "hw/core/qdev-properties.h"
@@ -44,12 +45,14 @@ static const struct {
 } ati_model_aliases[] = {
     { "rage128p", PCI_DEVICE_ID_ATI_RAGE128_PF },
     { "rv100", PCI_DEVICE_ID_ATI_RADEON_QY },
+    { "r100", PCI_DEVICE_ID_ATI_RADEON_QD },
 };
 
 enum { VGA_MODE, EXT_MODE };
 
-static void ati_vga_set_offset(VGACommonState *vga, uint32_t offs)
+void ati_vga_set_offset(ATIVGAState *s, uint32_t offs)
 {
+    VGACommonState *vga = &s->vga;
     int bypp = DIV_ROUND_UP(vga->vbe_regs[VBE_DISPI_INDEX_BPP], BITS_PER_BYTE);
 
     if (!bypp ||
@@ -61,7 +64,7 @@ static void ati_vga_set_offset(VGACommonState *vga, uint32_t offs)
     vga->vbe_start_addr = offs / 4;
 }
 
-static void ati_vga_switch_mode(ATIVGAState *s)
+void ati_vga_switch_mode(ATIVGAState *s)
 {
     DPRINTF("%d -> %d\n",
             s->mode, !!(s->regs.crtc_gen_cntl & CRTC2_EXT_DISP_EN));
@@ -113,6 +116,9 @@ static void ati_vga_switch_mode(ATIVGAState *s)
             s->vga.big_endian_fb = (s->regs.config_cntl & APER_0_ENDIAN ||
                                     s->regs.config_cntl & APER_1_ENDIAN ?
                                     true : false);
+            if (s->r100) {
+                s->vga.big_endian_fb = ati_r100_cpu_swap(s, offs) != 0;
+            }
             /* reset VBE regs then set up mode */
             s->vga.vbe_regs[VBE_DISPI_INDEX_XRES] = h;
             s->vga.vbe_regs[VBE_DISPI_INDEX_YRES] = v;
@@ -127,7 +133,7 @@ static void ati_vga_switch_mode(ATIVGAState *s)
                 vbe_ioport_write_index(&s->vga, 0, VBE_DISPI_INDEX_VIRT_WIDTH);
                 vbe_ioport_write_data(&s->vga, 0, stride);
             }
-            ati_vga_set_offset(&s->vga, offs);
+            ati_vga_set_offset(s, offs);
         }
     } else {
         /* VGA mode enabled */
@@ -143,6 +149,10 @@ static void ati_cursor_define(ATIVGAState *s)
     uint64_t data[128];
     uint32_t srcoff;
 
+    if (s->r100) {
+        ati_r100_cursor_define(s);
+        return;
+    }
     if ((s->regs.cur_offset & BIT(31)) || s->cursor_guest_mode) {
         return; /* Do not update cursor if locked or rendered by guest */
     }
@@ -252,7 +262,7 @@ static void ati_cursor_draw_line(VGACommonState *vga, uint8_t *d, int scr_y)
     }
 }
 
-static uint64_t ati_i2c(bitbang_i2c_interface *i2c, uint64_t data, int base)
+uint64_t ati_i2c(bitbang_i2c_interface *i2c, uint64_t data, int base)
 {
     bool c = (data & BIT(base + 17) ? !!(data & BIT(base + 1)) : 1);
     bool d = (data & BIT(base + 16) ? !!(data & BIT(base)) : 1);
@@ -270,7 +280,7 @@ static uint64_t ati_i2c(bitbang_i2c_interface *i2c, uint64_t data, int base)
     return data;
 }
 
-static void ati_vga_update_irq(ATIVGAState *s)
+void ati_vga_update_irq(ATIVGAState *s)
 {
     pci_set_irq(&s->dev, !!(s->regs.gen_int_status & s->regs.gen_int_cntl));
 }
@@ -284,6 +294,9 @@ static void ati_vga_vblank_irq(void *opaque)
     if (next <= now || s->next_vblank > now) {
         /* Too late, or the interrupt was off and there is no last one */
         next = now + NANOSECONDS_PER_SECOND / 60;
+    }
+    if (s->r100) {
+        ati_r100_vblank(s);
     }
     /* Don't let it drift if the timer runs late, and don't try to catch up */
     s->next_vblank = next;
@@ -302,7 +315,7 @@ static inline uint32_t ati_reg_read_offs(uint32_t reg, int offs,
     }
 }
 
-static uint64_t ati_mm_read(void *opaque, hwaddr addr, unsigned int size)
+uint64_t ati_mm_read(void *opaque, hwaddr addr, unsigned int size)
 {
     ATIVGAState *s = opaque;
     uint32_t val = 0;
@@ -587,8 +600,7 @@ static inline void ati_reg_write_offs(uint32_t *reg, int offs,
     }
 }
 
-static void ati_mm_write(void *opaque, hwaddr addr,
-                           uint64_t data, unsigned int size)
+void ati_mm_write(void *opaque, hwaddr addr, uint64_t data, unsigned int size)
 {
     ATIVGAState *s = opaque;
 
@@ -765,7 +777,7 @@ static void ati_mm_write(void *opaque, hwaddr addr,
         break;
     case CRTC_OFFSET:
         s->regs.crtc_offset = data & 0x87fffff8;
-        ati_vga_set_offset(&s->vga, s->regs.crtc_offset & 0x07ffffff);
+        ati_vga_set_offset(s, s->regs.crtc_offset & 0x07ffffff);
         break;
     case CRTC_OFFSET_CNTL:
         s->regs.crtc_offset_cntl = data; /* FIXME */
@@ -1101,14 +1113,15 @@ static void ati_vga_realize(PCIDevice *dev, Error **errp)
         }
     }
     if (s->dev_id != PCI_DEVICE_ID_ATI_RAGE128_PF &&
-        s->dev_id != PCI_DEVICE_ID_ATI_RADEON_QY) {
+        s->dev_id != PCI_DEVICE_ID_ATI_RADEON_QY &&
+        s->dev_id != PCI_DEVICE_ID_ATI_RADEON_QD) {
         error_setg(errp, "Unknown ATI VGA device id, "
-                   "only 0x5046 and 0x5159 are supported");
+                   "only 0x5046, 0x5144 and 0x5159 are supported");
         return;
     }
     pci_set_word(dev->config + PCI_DEVICE_ID, s->dev_id);
 
-    if (s->dev_id == PCI_DEVICE_ID_ATI_RADEON_QY &&
+    if (s->dev_id != PCI_DEVICE_ID_ATI_RAGE128_PF &&
         s->vga.vram_size_mb < 16) {
         warn_report("Too small video memory for device id");
         s->vga.vram_size_mb = 16;
@@ -1133,8 +1146,14 @@ static void ati_vga_realize(PCIDevice *dev, Error **errp)
     qdev_realize(DEVICE(&s->i2cddc), BUS(i2cbus), &error_abort);
 
     /* mmio register space */
-    memory_region_init_io(&s->mm, OBJECT(s), &ati_mm_ops, s,
-                          "ati.mmregs", 0x4000);
+    if (s->dev_id == PCI_DEVICE_ID_ATI_RADEON_QD) {
+        if (!ati_r100_realize(s, errp)) {
+            return;
+        }
+    } else {
+        memory_region_init_io(&s->mm, OBJECT(s), &ati_mm_ops, s,
+                              "ati.mmregs", 0x4000);
+    }
     /* io space is alias to beginning of mmregs */
     memory_region_init_alias(&s->io, OBJECT(s), "ati.io", &s->mm, 0, 0x100);
 
@@ -1161,6 +1180,10 @@ static void ati_vga_realize(PCIDevice *dev, Error **errp)
     memory_region_init(&s->linear_aper, OBJECT(dev), "ati-linear-aperture0",
                        s->linear_aper_sz);
     memory_region_add_subregion(&s->linear_aper, 0, &vga->vram);
+    if (s->r100) {
+        memory_region_add_subregion(&s->linear_aper, s->linear_aper_sz / 2,
+                                    &s->r100->aper1);
+    }
 
     pci_register_bar(dev, 0, PCI_BASE_ADDRESS_MEM_PREFETCH, &s->linear_aper);
     pci_register_bar(dev, 1, PCI_BASE_ADDRESS_SPACE_IO, &s->io);
@@ -1186,6 +1209,9 @@ static void ati_vga_reset(DeviceState *dev)
     s->host_data.next = 0;
     s->host_data.row = 0;
     s->host_data.col = 0;
+    if (s->r100) {
+        ati_r100_reset(s);
+    }
 }
 
 static void ati_vga_exit(PCIDevice *dev)
@@ -1193,6 +1219,9 @@ static void ati_vga_exit(PCIDevice *dev)
     ATIVGAState *s = ATI_VGA(dev);
 
     timer_del(&s->vblank_timer);
+    if (s->r100) {
+        ati_r100_exit(s);
+    }
     qemu_graphic_console_close(s->vga.con);
 }
 
@@ -1231,6 +1260,9 @@ static void ati_vga_init(Object *o)
     ATIVGAState *s = ATI_VGA(o);
 
     object_initialize_child(o, "edid", &s->i2cddc, TYPE_I2CDDC);
+    /* That has put in a default size, but the R100 has one of its own */
+    s->i2cddc.edid_info.prefx = 0;
+    s->i2cddc.edid_info.prefy = 0;
     object_property_set_description(o, "x-pixman", "Use pixman for: "
                                     "1: fill, 2: blit");
 }
