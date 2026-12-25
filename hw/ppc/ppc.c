@@ -53,10 +53,12 @@ void ppc_set_irq(PowerPCCPU *cpu, int irq, int level)
     old_pending = env->pending_interrupts;
 
     if (level) {
-        env->pending_interrupts |= irq;
+        qatomic_set(&env->pending_interrupts, env->pending_interrupts | irq);
     } else {
-        env->pending_interrupts &= ~irq;
+        qatomic_set(&env->pending_interrupts, env->pending_interrupts & ~irq);
     }
+    /* Before MSR is read, see ppc_maybe_interrupt(). */
+    smp_mb();
 
     if (old_pending != env->pending_interrupts) {
         ppc_maybe_interrupt(env);

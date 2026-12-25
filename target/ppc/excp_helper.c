@@ -2302,6 +2302,18 @@ static int ppc_next_unmasked_interrupt(CPUPPCState *env)
 void ppc_maybe_interrupt(CPUPPCState *env)
 {
     CPUState *cs = env_cpu(env);
+
+    /*
+     * The guest changes MSR all the time, and there is rarely anything to do.
+     * ppc_set_irq() has the other barrier: either this sees the interrupt, or
+     * ppc_set_irq() sees the new MSR when it gets here.
+     */
+    smp_mb();
+    if (!qatomic_read(&env->pending_interrupts) &&
+        !(qatomic_read(&cs->interrupt_request) & CPU_INTERRUPT_HARD)) {
+        return;
+    }
+
     BQL_LOCK_GUARD();
 
     if (ppc_next_unmasked_interrupt(env)) {
