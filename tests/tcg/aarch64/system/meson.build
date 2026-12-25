@@ -46,6 +46,7 @@ tests += {
     'qemu_args': ['-M', 'virt', '-cpu', 'cortex-a57', qemu_base_args],
   },
   'asid2.c': {'cflags': cflags, 'qemu_args': qemu_def_args},
+  'asid-switch.c': {'cflags': cflags, 'qemu_args': qemu_def_args},
   'cross-modifying-smp.c': {
     'cflags': cflags,
     # one vCPU patches code while three others run it
