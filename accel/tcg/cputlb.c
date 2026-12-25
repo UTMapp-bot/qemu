@@ -295,20 +295,20 @@ static inline void tlb_n_used_entries_inc(CPUState *cpu, uintptr_t mmu_idx)
 
 /*
  * The TLB entries and the jump cache of one address space, put aside by
- * tlb_switch_asid(). There are as many as a few processes use that take turns,
- * and Arm Linux uses three for each of them, if it unmaps the kernel while
- * user code runs.
+ * tlb_switch_context(). There are as many as a few processes use that take
+ * turns, and Arm Linux uses three for each of them, if it unmaps the kernel
+ * while user code runs.
  */
 #define TLB_NB_CONTEXTS 7
-/* The most MMU indexes that a target gives to tlb_switch_asid(). */
+/* The most MMU indexes that a target gives to tlb_switch_context(). */
 #define TLB_CONTEXT_MODES 5
+
+typedef uint64_t CPUTLBContextKey[TLB_CONTEXT_KEY_SIZE / sizeof(uint64_t)];
 
 typedef struct CPUTLBContext {
     /* Which, and when it was put aside; 0 if nothing here can be used. */
-    uint32_t asid;
+    CPUTLBContextKey key;
     uint64_t time;
-    /* How many of CPUTLBContexts.flushes were made in it. */
-    uint64_t flushed;
     /*
      * The host addresses, if any, for a tlb_reset_dirty() that has yet to be
      * made in it. This may be of more than was asked for: that only costs a
@@ -328,27 +328,36 @@ typedef struct {
     vaddr len;
     MMUIdxMap idxmap;
     unsigned bits;
+    /* Whether no TB can be from there: the jump cache stays. */
+    bool data_only;
 } TLBFlushRangeData;
 
 /*
  * How many flushes of pages can wait to be made in the contexts. Most of these
  * are not used again for a while, if at all, so each flush is made when they
- * are; and those that have more than this to make are dropped.
+ * are; and those that would need one that was given up for another are dropped.
  */
 #define TLB_NB_FLUSHES 32
 
 typedef struct CPUTLBContexts {
     MMUIdxMap idxmap;
+    size_t key_size;
     /* What the entries in use belong to, if that is known. */
-    uint32_t asid;
-    bool asid_known;
+    CPUTLBContextKey key;
+    bool key_known;
+    /* Counts what is put aside and what is flushed. */
     uint64_t time;
+    /* When the last context was put aside. */
+    uint64_t switched;
     /*
-     * The last of the flushes to make in contexts, how many there were, and how
-     * many of these before the last context was put aside.
+     * The flushes to make in contexts that were put aside before, in any order,
+     * and when the last one was that is no longer here.
      */
-    TLBFlushRangeData flushes[TLB_NB_FLUSHES];
-    uint64_t nb_flushes, nb_flushes_seen;
+    struct {
+        TLBFlushRangeData d;
+        uint64_t time;
+    } flushes[TLB_NB_FLUSHES];
+    uint64_t lost;
     CPUTLBContext ctx[TLB_NB_CONTEXTS];
 } CPUTLBContexts;
 
@@ -356,22 +365,37 @@ typedef struct CPUTLBContexts {
 static void tlb_flush_contexts_locked(CPUState *cpu, TLBFlushRangeData d)
 {
     CPUTLBContexts *c = cpu->neg.tlb.c.contexts;
+    int oldest = 0;
 
     if (!c) {
         return;
     }
-    if (c->nb_flushes > c->nb_flushes_seen) {
-        /* No context has made the last one yet, so it can be extended. */
-        TLBFlushRangeData *last =
-            &c->flushes[(c->nb_flushes - 1) % TLB_NB_FLUSHES];
+    c->time++;
+    for (int i = 0; i < TLB_NB_FLUSHES; i++) {
+        TLBFlushRangeData *f = &c->flushes[i].d;
 
-        if (last->idxmap == d.idxmap && last->bits == d.bits &&
-            d.addr - last->addr <= last->len) {
-            last->len = MAX(last->len, d.addr - last->addr + d.len);
-            return;
+        if (c->flushes[i].time && f->idxmap == d.idxmap &&
+            f->bits == d.bits && f->data_only == d.data_only) {
+            vaddr ofs = d.addr - f->addr;
+
+            /*
+             * Guests repeat some. And one that no context can have made yet
+             * can be extended.
+             */
+            if ((ofs == 0 && f->len == d.len) ||
+                (c->flushes[i].time > c->switched && ofs <= f->len)) {
+                f->len = MAX(f->len, ofs + d.len);
+                c->flushes[i].time = c->time;
+                return;
+            }
+        }
+        if (c->flushes[i].time < c->flushes[oldest].time) {
+            oldest = i;
         }
     }
-    c->flushes[c->nb_flushes++ % TLB_NB_FLUSHES] = d;
+    c->lost = MAX(c->lost, c->flushes[oldest].time);
+    c->flushes[oldest].d = d;
+    c->flushes[oldest].time = c->time;
 }
 
 /* The same for tlb_reset_dirty(). */
@@ -508,7 +532,7 @@ static void tlb_flush_current(CPUState *cpu, MMUIdxMap asked,
         /* Of any MMU index, as the jump caches are for all. */
         tlb_drop_contexts_locked(cpu);
         if (cpu->neg.tlb.c.contexts) {
-            cpu->neg.tlb.c.contexts->asid_known = false;
+            cpu->neg.tlb.c.contexts->key_known = false;
         }
     }
 
@@ -911,9 +935,11 @@ static void tlb_flush_range_by_mmuidx_async_0(CPUState *cpu,
     }
     qemu_spin_unlock(&cpu->neg.tlb.c.lock);
 
-    tb_jmp_cache_flush_pages(cpu->tb_jmp_cache, d.addr,
-                             d.len / TARGET_PAGE_SIZE,
-                             MAKE_64BIT_MASK(0, d.bits), flush_all);
+    if (flush_all || !d.data_only) {
+        tb_jmp_cache_flush_pages(cpu->tb_jmp_cache, d.addr,
+                                 d.len / TARGET_PAGE_SIZE,
+                                 MAKE_64BIT_MASK(0, d.bits), flush_all);
+    }
 }
 
 static void tlb_flush_range_by_mmuidx_async_1(CPUState *cpu,
@@ -951,8 +977,19 @@ void tlb_flush_range_by_mmuidx(CPUState *cpu, vaddr addr,
     d.len = len;
     d.idxmap = idxmap;
     d.bits = bits;
+    d.data_only = false;
 
     tlb_flush_range_by_mmuidx_async_0(cpu, d);
+}
+
+void tlb_flush_data_range_by_mmuidx(CPUState *cpu, vaddr addr, vaddr len,
+                                    MMUIdxMap idxmap, unsigned bits)
+{
+    assert(bits >= TARGET_PAGE_BITS);
+    tlb_flush_range_by_mmuidx_async_0(cpu, (TLBFlushRangeData){
+        .addr = addr & TARGET_PAGE_MASK, .len = len, .idxmap = idxmap,
+        .bits = bits, .data_only = true,
+    });
 }
 
 void tlb_flush_page_bits_by_mmuidx(CPUState *cpu, vaddr addr,
@@ -989,6 +1026,7 @@ void tlb_flush_range_by_mmuidx_all_cpus_synced(CPUState *src_cpu,
     d.len = len;
     d.idxmap = idxmap;
     d.bits = bits;
+    d.data_only = false;
 
     /* Allocate a separate data block for each destination cpu.  */
     CPU_FOREACH(dst_cpu) {
@@ -1149,15 +1187,17 @@ static void tlb_set_dirty(CPUState *cpu, vaddr addr, ram_addr_t ram_addr)
  */
 static bool tlb_context_catch_up_locked(CPUTLBContexts *c, CPUTLBContext *ctx)
 {
-    if (c->nb_flushes - ctx->flushed > TLB_NB_FLUSHES) {
+    if (ctx->time < c->lost) {
         return false;
     }
-    for (; ctx->flushed < c->nb_flushes; ctx->flushed++) {
-        const TLBFlushRangeData *flush =
-            &c->flushes[ctx->flushed % TLB_NB_FLUSHES];
+    for (int k = 0; k < TLB_NB_FLUSHES; k++) {
+        const TLBFlushRangeData *flush = &c->flushes[k].d;
         bool all = false;
         int i = 0;
 
+        if (c->flushes[k].time < ctx->time) {
+            continue;
+        }
         for (MMUIdxMap work = c->idxmap; work; work &= work - 1, i++) {
             if ((ctx->dirty & (1u << i)) &&
                 ((flush->idxmap >> ctz32(work)) & 1)) {
@@ -1166,9 +1206,11 @@ static bool tlb_context_catch_up_locked(CPUTLBContexts *c, CPUTLBContext *ctx)
                                               flush->bits);
             }
         }
-        tb_jmp_cache_flush_pages(ctx->jc, flush->addr,
-                                 flush->len / TARGET_PAGE_SIZE,
-                                 MAKE_64BIT_MASK(0, flush->bits), all);
+        if (all || !flush->data_only) {
+            tb_jmp_cache_flush_pages(ctx->jc, flush->addr,
+                                     flush->len / TARGET_PAGE_SIZE,
+                                     MAKE_64BIT_MASK(0, flush->bits), all);
+        }
     }
     if (ctx->clean_start != ctx->clean_end) {
         for (MMUIdxMap work = ctx->dirty; work; work &= work - 1) {
@@ -1181,8 +1223,8 @@ static bool tlb_context_catch_up_locked(CPUTLBContexts *c, CPUTLBContext *ctx)
     return true;
 }
 
-void tlb_switch_asid(CPUState *cpu, MMUIdxMap idxmap, uint32_t old,
-                     uint32_t new)
+void tlb_switch_context(CPUState *cpu, MMUIdxMap idxmap, const void *old,
+                        const void *new, size_t size)
 {
     CPUTLBCommon *common = &cpu->neg.tlb.c;
     CPUTLBContexts *c = common->contexts;
@@ -1194,21 +1236,22 @@ void tlb_switch_asid(CPUState *cpu, MMUIdxMap idxmap, uint32_t old,
     int i;
 
     assert_cpu_is_self_or_stopped(cpu);
-    if (old == new) {
+    if (old && !memcmp(old, new, size)) {
         return;
     }
     if (!c) {
         assert(ctpop32(idxmap) <= TLB_CONTEXT_MODES);
+        assert(size <= TLB_CONTEXT_KEY_SIZE);
         c = g_new0(CPUTLBContexts, 1);
         c->idxmap = idxmap;
-        c->time = 1;
+        c->key_size = size;
     }
-    assert(c->idxmap == idxmap);
+    assert(c->idxmap == idxmap && c->key_size == size);
 
     /* The one for @new, or else what was put aside the longest ago. */
     ctx = &c->ctx[0];
     for (i = 0; i < TLB_NB_CONTEXTS; i++) {
-        if (c->ctx[i].time && c->ctx[i].asid == new) {
+        if (c->ctx[i].time && !memcmp(c->ctx[i].key, new, size)) {
             ctx = &c->ctx[i];
             found = true;
             break;
@@ -1261,13 +1304,14 @@ void tlb_switch_asid(CPUState *cpu, MMUIdxMap idxmap, uint32_t old,
         }
     }
     ctx->dirty = dirty;
-    ctx->asid = old;
-    ctx->time = ++c->time;
-    ctx->flushed = c->nb_flushes;
-    c->nb_flushes_seen = c->nb_flushes;
+    ctx->time = 0;
+    if (old) {
+        memcpy(ctx->key, old, size);
+        ctx->time = c->switched = ++c->time;
+    }
     ctx->clean_start = ctx->clean_end = 0;
-    c->asid = new;
-    c->asid_known = true;
+    memcpy(c->key, new, size);
+    c->key_known = true;
     qemu_spin_unlock(&common->lock);
 
     if (!ctx->jc) {
@@ -1281,8 +1325,18 @@ void tlb_switch_asid(CPUState *cpu, MMUIdxMap idxmap, uint32_t old,
     ctx->jc = jc;
 }
 
-static bool tlb_has_asid(uint32_t asids, uint16_t asid)
+void tlb_switch_asid(CPUState *cpu, MMUIdxMap idxmap, uint32_t old,
+                     uint32_t new)
 {
+    tlb_switch_context(cpu, idxmap, &old, &new, sizeof(new));
+}
+
+/* Whether a key of tlb_switch_asid() has an identifier. */
+static bool tlb_has_asid(const CPUTLBContextKey key, uint16_t asid)
+{
+    uint32_t asids;
+
+    memcpy(&asids, key, sizeof(asids));
     return (asids & 0xffff) == asid || asids >> 16 == asid;
 }
 
@@ -1293,16 +1347,16 @@ static void tlb_flush_asid_async_work(CPUState *cpu, run_on_cpu_data data)
     uint16_t asid = data.target_ptr;
 
     /* Without contexts, it never changed the ASID, which can be any. */
-    if (!c || !c->asid_known) {
+    if (!c || !c->key_known) {
         tlb_flush_by_mmuidx(cpu, idxmap);
         return;
     }
-    if (tlb_has_asid(c->asid, asid)) {
+    if (tlb_has_asid(c->key, asid)) {
         tlb_flush_current(cpu, idxmap, false);
     }
     qemu_spin_lock(&cpu->neg.tlb.c.lock);
     for (int i = 0; i < TLB_NB_CONTEXTS; i++) {
-        if (tlb_has_asid(c->ctx[i].asid, asid)) {
+        if (tlb_has_asid(c->ctx[i].key, asid)) {
             c->ctx[i].time = 0;
         }
     }
