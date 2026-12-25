@@ -137,10 +137,9 @@ class Gadget:
         gadget that accesses guest memory has its narrow words, those that
         always fit in 32 bits with their sign, two to a stream word, the
         first in the low half, then an odd one out alone, then each of the
-        others alone. Any other gadget has each word alone. A memory gadget
-        splits the pairs while it waits for the TLB entry; packing the others
-        only made them slower. One that joins two instructions has the words
-        of the first as that has them, then its own, each alone. """
+        others alone, and then "oi", which only its slow path loads. Any other
+        gadget has each word alone. One that joins two instructions has the
+        words of the first as that has them, then its own, each alone. """
         if self.first:
             assert self.words[:len(self.first.words)] == self.first.words
             return [*self.first.stream(narrow),
@@ -148,9 +147,10 @@ class Gadget:
         assert ("tlb" in self.words) == self.accesses_memory, self.name
         if not self.accesses_memory:
             return [(word,) for word in self.words]
-        few = [word for word in self.words if word in narrow]
+        few = [word for word in self.words if word in narrow and word != "oi"]
         return ([tuple(few[i:i + 2]) for i in range(0, len(few), 2)] +
-                [(word,) for word in self.words if word not in narrow])
+                [(word,) for word in self.words if word not in narrow] +
+                [("oi",)])
 
 
 class Harness:
@@ -176,11 +176,17 @@ class Harness:
     def enter(self, stream):
         """ The lines that load the gadget's operand words into their
         registers: stream holds, for each of the gadget's stream words, the
-        registers of its words. """
+        registers of its words, or None for one that only a slow path
+        needs: see load_cold(). """
         raise NotImplementedError
 
     def leave(self):
         """ The lines that end the gadget, going on to what follows it. """
+        raise NotImplementedError
+
+    def load_cold(self, reg, index, nb):
+        """ The line in a slow path that loads the gadget's stream word
+        index, of nb, into reg. """
         raise NotImplementedError
 
     def load_table(self, qreg):
@@ -214,10 +220,14 @@ class CheckHarness(Harness):
     Target.check() can render every body without building it. """
 
     def enter(self, stream):
-        return [f"// enter: {', '.join(r for regs in stream for r in regs)}"]
+        return ["// enter: " + ", ".join(r for regs in stream if regs
+                                         for r in regs)]
 
     def leave(self):
         return ["// leave"]
+
+    def load_cold(self, reg, index, nb):
+        return f"// {reg} = word {index} of {nb}"
 
     def load_table(self, qreg):
         return [f"ldr {qreg}, [x28]"]
@@ -254,22 +264,39 @@ class TctiHarness(Harness):
         self.jumps_start = jumps_start
 
     def enter(self, stream):
-        # Each stream word loads into its last word's register. A pair is
-        # then split: SXTW puts the low half in the first word's register,
-        # and ASR #32 leaves the high half in the second's.
-        regs = [words[-1] for words in stream]
-        lines = [f"ldp {a}, {b}, [x28], #16"
-                 for a, b in zip(regs[::2], regs[1::2])]
-        if len(regs) % 2:
-            lines.append(f"ldr {regs[-1]}, [x28], #8")
-        for words in stream:
-            if len(words) == 2:
-                lo, hi = words
-                lines += [f"sxtw {lo}, w{hi[1:]}", f"asr {hi}, {hi}, #32"]
+        # The first load moves x28 past all the words, and the others count
+        # back from there. A stream word with two words takes a LDPSW, and
+        # those with one each, which are next to each other, share a LDP.
+        loads = []
+        i = 0
+        while i < len(stream):
+            if stream[i] is None:
+                i += 1
+            elif len(stream[i]) == 2:
+                loads.append((i, "ldpsw", stream[i]))
+                i += 1
+            elif i + 1 < len(stream) and stream[i + 1] and \
+                    len(stream[i + 1]) == 1:
+                loads.append((i, "ldp", stream[i] + stream[i + 1]))
+                i += 2
+            else:
+                loads.append((i, "ldr", stream[i]))
+                i += 1
+        lines = []
+        for at, insn, regs in loads:
+            if lines:
+                where = f"[x28, #{(at - len(stream)) * 8}]"
+            else:
+                assert at == 0
+                where = f"[x28], #{len(stream) * 8}"
+            lines.append(f"{insn} {', '.join(regs)}, {where}")
         return lines
 
     def leave(self):
         return ["ldr x27, [x28], #8", "br x27"]
+
+    def load_cold(self, reg, index, nb):
+        return f"ldr {reg}, [x28, #{(index - nb) * 8}]"
 
     def load_table(self, qreg):
         # Once the words are loaded, x28 points at the table, and this load
@@ -321,14 +348,16 @@ class TctiHarness(Harness):
         # A body with no slow path that leaves x27 and x28 alone, a table
         # load aside, loads the next gadget's address before its body, as
         # tcti-gadget-gen.py's simple() does, so the dispatch target is
-        # known sooner. The table load goes first, as the table comes before
-        # that address in the stream.
+        # known sooner: like another word, or after the table, which comes
+        # before that address in the stream.
         load = hot[table] if table else []
         rest = hot[:table.start] + hot[table.stop:] if table else hot
         if cold or any(re.search(r"\b[xw]2[78]\b", line) for line in rest):
             return super().assemble(stream, hot, cold, table)
-        return [*self.enter(stream), *load, "ldr x27, [x28], #8", *rest,
-                "br x27"]
+        if table:
+            return [*self.enter(stream), *load, "ldr x27, [x28], #8", *rest,
+                    "br x27"]
+        return [*self.enter([*stream, ("x27",)]), *rest, "br x27"]
 
 
 def _registers(line):
@@ -376,6 +405,8 @@ class Body:
         self.env = harness.env
         assert len(spec.words) <= len(WORD_REGS), spec.name
         self.word_regs = dict(zip(spec.words, WORD_REGS))
+        # Whether the body has "oi" in its register: see _memop().
+        self.wants_oi = False
         self.hot = []
         self.cold = []
         self.label = 0
@@ -387,6 +418,7 @@ class Body:
         self.joins = []
 
     def word(self, name):
+        self.wants_oi |= name == "oi"
         return self.word_regs[name]
 
     def load_table(self, qreg):
@@ -411,7 +443,9 @@ class Body:
         layout = self.spec.stream(self.narrow)
         assert sorted(sum(layout, ())) == sorted(self.spec.words), \
             self.spec.name
-        stream = [tuple(map(self.word, words)) for words in layout]
+        stream = [None if words == ("oi",) and not self.wants_oi else
+                  tuple(self.word_regs[word] for word in words)
+                  for words in layout]
         return self.h.assemble(stream, self.hot, self.cold, self.table)
 
     def _labels(self):
@@ -469,8 +503,10 @@ class Body:
         return ["dmb ishst"] if self.spec.ordered else []
 
     def _memop(self):
-        """ The line that puts the MemOpIdx in a helper's argument. """
-        return "mov   {}, " + self.word("oi")
+        """ The line that puts the MemOpIdx in a helper's argument, from the
+        stream, so that the way through need not load it. """
+        layout = self.spec.stream(self.narrow)
+        return self.h.load_cold("{}", layout.index(("oi",)), len(layout))
 
     def c_symbol(self, helper):
         """ The assembler's name of a C helper. """
