@@ -207,6 +207,11 @@ static void test_rate(const void *opaque)
         g_assert_cmpint(frames, <=, rates[i] + 256);
     }
 
+    /* Mac OS X counts from 0 each time it starts to play */
+    g_assert_cmpint(io_read(FRAME_CNT), >, 0);
+    io_write(FRAME_CNT, 0);
+    g_assert_cmpint(io_read(FRAME_CNT), ==, 0);
+
     qtest_end();
 }
 
