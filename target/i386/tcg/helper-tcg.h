@@ -25,6 +25,10 @@
 /* Maximum instruction code size */
 #define TARGET_MAX_INSN_SIZE 16
 
+/* The eflags bits in a TB's flags. */
+#define X86_TB_EFLAGS_MASK \
+    (IOPL_MASK | TF_MASK | RF_MASK | VM_MASK | AC_MASK)
+
 #if defined(TARGET_X86_64)
 # define TCG_PHYS_ADDR_BITS 40
 #else

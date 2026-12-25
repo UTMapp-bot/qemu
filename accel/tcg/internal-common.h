@@ -80,6 +80,9 @@ void tlb_notdirty_redo(CPUState *cpu);
 bool tcg_exec_realizefn(CPUState *cpu, Error **errp);
 void tcg_exec_unrealizefn(CPUState *cpu);
 
+/* The log bits that make helper_lookup_tb_ptr() more than a lookup. */
+#define TB_LOOKUP_LOG_MASK (CPU_LOG_TB_CPU | CPU_LOG_EXEC)
+
 /*
  * Current cflags for hashing/comparison.  Everything that feeds into the
  * value is folded into CPUState::tcg_cflags when it changes, by
