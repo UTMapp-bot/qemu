@@ -505,6 +505,17 @@ static const SSEFunc_0_epp fns_3dnow[] = {
     [0xbf] = gen_helper_pavgusb,
 };
 
+/* MMX instructions reset the top of the stack and mark all registers valid */
+static void gen_enter_mmx(void)
+{
+    QEMU_BUILD_BUG_ON(sizeof_field(CPUX86State, fptags) != 8);
+
+    tcg_gen_st_i32(tcg_constant_i32(0), tcg_env,
+                   offsetof(CPUX86State, fpstt));
+    tcg_gen_st_i64(tcg_constant_i64(0), tcg_env,
+                   offsetof(CPUX86State, fptags));
+}
+
 static void gen_3dnow(DisasContext *s, X86DecodedInsn *decode)
 {
     uint8_t b = decode->immediate;
@@ -523,7 +534,7 @@ static void gen_3dnow(DisasContext *s, X86DecodedInsn *decode)
         return;
     }
 
-    gen_helper_enter_mmx(tcg_env);
+    gen_enter_mmx();
     if (fn == FN_3DNOW_MOVE) {
         TCGv_i64 t = tcg_temp_new_i64();
 
@@ -2092,7 +2103,7 @@ static void gen_CRC32(DisasContext *s, X86DecodedInsn *decode)
 
 static void gen_CVTPI2Px(DisasContext *s, X86DecodedInsn *decode)
 {
-    gen_helper_enter_mmx(tcg_env);
+    gen_enter_mmx();
     if (s->prefix & PREFIX_DATA) {
         gen_helper_cvtpi2pd(tcg_env, OP_PTR0, OP_PTR2);
     } else {
@@ -2102,7 +2113,7 @@ static void gen_CVTPI2Px(DisasContext *s, X86DecodedInsn *decode)
 
 static void gen_CVTPx2PI(DisasContext *s, X86DecodedInsn *decode)
 {
-    gen_helper_enter_mmx(tcg_env);
+    gen_enter_mmx();
     if (s->prefix & PREFIX_DATA) {
         gen_helper_cvtpd2pi(tcg_env, OP_PTR0, OP_PTR2);
     } else {
@@ -2112,7 +2123,7 @@ static void gen_CVTPx2PI(DisasContext *s, X86DecodedInsn *decode)
 
 static void gen_CVTTPx2PI(DisasContext *s, X86DecodedInsn *decode)
 {
-    gen_helper_enter_mmx(tcg_env);
+    gen_enter_mmx();
     if (s->prefix & PREFIX_DATA) {
         gen_helper_cvttpd2pi(tcg_env, OP_PTR0, OP_PTR2);
     } else {
@@ -2796,7 +2807,7 @@ static void gen_MOVQ(DisasContext *s, X86DecodedInsn *decode)
 
 static void gen_MOVq_dq(DisasContext *s, X86DecodedInsn *decode)
 {
-    gen_helper_enter_mmx(tcg_env);
+    gen_enter_mmx();
     /* Otherwise the same as any other movq.  */
     return gen_MOVQ(s, decode);
 }

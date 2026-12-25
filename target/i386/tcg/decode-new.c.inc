@@ -3698,7 +3698,7 @@ static void disas_insn(DisasContext *s, CPUState *cpu)
     }
 
     if (is_mmx(s, &decode.e)) {
-        gen_helper_enter_mmx(tcg_env);
+        gen_enter_mmx();
     }
 
     if (decode.e.special != X86_SPECIAL_NoLoadEA &&
