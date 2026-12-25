@@ -232,6 +232,9 @@ Function call
          a whole guest instruction, then the 'nb_words' operand words at
          'words'.
        |
+       | With TCG_RICH_PURE in 'flags', the op is removed if nothing reads any
+         of *<outs>*.
+       |
        | The gadget reads *<ins>* from memory, writes all of each of *<outs>*
          there (a global it writes in part is in *<ins>* too), and clobbers
          the registers a helper call does. It touches no other global.

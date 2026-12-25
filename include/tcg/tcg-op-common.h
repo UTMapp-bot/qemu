@@ -64,6 +64,11 @@ void tcg_gen_mb(TCGBar);
 #ifdef TCG_HAVE_RCG
 /* The gadget may raise an exception: every global must be in memory. */
 #define TCG_RICH_MAY_FAULT  1
+/*
+ * All that the gadget does is write its outputs, so that it can go if nothing
+ * reads them: for flags that are often overwritten before they are read.
+ */
+#define TCG_RICH_PURE       2
 
 /**
  * tcg_gen_rich() - output an RCG gadget

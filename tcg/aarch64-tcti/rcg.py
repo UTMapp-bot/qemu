@@ -98,6 +98,8 @@ class Gadget:
              tcg_gen_rich_br().
     has_table  whether 16 bytes follow its words in the stream, for
              Body.load_table()
+    pure     whether all it does is write the globals that the translator
+             names, so that TCG can drop it if nothing reads them
     first    for a gadget that joins two instructions, the Gadget of the
              first, whose words it starts with: see rcg_gen_join() in
              tcg/rcg-insn.h
@@ -107,6 +109,7 @@ class Gadget:
     loads = stores = False
     branches = False
     has_table = False
+    pure = False
     first = None
 
     # Whether it is what Target makes of a gadget that branches.
@@ -783,6 +786,8 @@ class Target:
             assert set(spec.words) <= {*self.word_names, *MEMORY_WORDS}, name
             assert not spec.branches or not spec.accesses_memory or \
                 spec.first, name
+            assert not spec.pure or not (spec.accesses_memory or
+                                         spec.branches or spec.first), name
             if spec.ordered and not spec.first:
                 assert spec.accesses_memory, name
                 assert name == f"{last.name}_ord", name
@@ -900,6 +905,7 @@ class Target:
         access = ([] if spec.first else
                   (["RCG_LOAD"] if spec.loads else []) +
                   (["RCG_STORE"] if spec.stores else []) +
+                  (["RCG_PURE"] if spec.pure else []) +
                   (["RCG_HAS_ORDERED"] if f"{spec.name}_ord" in self._names
                    else []))
         jumps = f"rcg_gadget_{spec.name}_jumps" if spec.branches else "NULL"

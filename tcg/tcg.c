@@ -4179,6 +4179,18 @@ liveness_pass_1(TCGContext *s)
             nb_oargs = TCGOP_RICHO(op);
             nb_iargs = TCGOP_RICHI(op);
 
+            if (opc == INDEX_op_rich && (op->args[3] & TCG_RICH_PURE)) {
+                bool needed = false;
+
+                for (int i = 0; i < nb_oargs; i++) {
+                    ts = arg_temp(op->args[TCGOP_RICH_FIRST(op) + i]);
+                    needed |= ts->state != TS_DEAD;
+                }
+                if (!needed) {
+                    goto do_remove;
+                }
+            }
+
             /*
              * The gadget reads its inputs from memory and writes its
              * outputs there whole, so an output's value before it is dead,
