@@ -66,8 +66,8 @@ def _reads(line):
 
 
 def create_tlb_fastpath(is_write, miss_label="0", size=None, align=None,
-                        addr="Xn", env="x14", tmp=TMP, tlb=None,
-                        cmp_operand="tlb_cmp"):
+                        ordered=False, addr="Xn", env="x14", tmp=TMP,
+                        tlb=None, cmp_operand="tlb_cmp"):
     """ The lines of a softmmu TLB lookup of addr, for a gadget's fast path,
     which skips the call into the C runtime when the guest page is in the
     TLB.
@@ -81,7 +81,8 @@ def create_tlb_fastpath(is_write, miss_label="0", size=None, align=None,
     access no larger than align cannot cross a page, so size must then be no
     more than align. Without align, a hit needs all size bytes from addr to
     be on the page; size defaults to 8, which covers every access up to 8
-    bytes.
+    bytes. With ordered, they must also not cross a 16-byte boundary, where
+    an LDAPR or STLR faults even with LSE2.
 
     QEMU's constants, the TLB's layout among them, are the gadget's asm
     operands, which tlb_operands() gives for the same is_write and align.
@@ -119,10 +120,10 @@ def create_tlb_fastpath(is_write, miss_label="0", size=None, align=None,
 
     ]
 
-    if align:
+    if align or size == 1:
         fast_path.extend([
-            # Keep the page part of the address, and the bits below the
-            # alignment, which must be clear for a hit.
+            # Keep the page part of the address, and with align the bits below
+            # the alignment, which must be clear for a hit.
             f"and {page}, {addr}, %[tlb_page_mask]",
 
             # Compare the masked address with the TLB value.
@@ -130,6 +131,16 @@ def create_tlb_fastpath(is_write, miss_label="0", size=None, align=None,
 
             # If they differ, this is a miss: go to the slow path.
             f"b.ne {miss_label}f",
+        ])
+    elif ordered:
+        fast_path.extend([
+            # Also a miss if (addr & 15) > 16 - size. That covers an access
+            # that crosses into the next page.
+            f"and {page}, {addr}, %[tlb_page_mask]",
+            f"cmp {t}, {page}",
+            f"and {t}, {addr}, #15",
+            f"ccmp {t}, #{16 - size}, #2, eq",
+            f"b.hi {miss_label}f",
         ])
     else:
         fast_path.extend([
@@ -165,20 +176,6 @@ def tlb_operands(mmu_idx, is_write, align=None, cmp_operand="tlb_cmp"):
     ])
 
 
-def granule_check(size, align=None, addr="Xn", tmp="x26", miss_label="0"):
-    """ For an ordered access of size bytes, with the alignment align
-    already checked if given: branches to the slow path if it crosses a
-    16-byte boundary, where an LDAPR or STLR faults even with LSE2. That is,
-    if (addr & 15) > 16 - size. """
-    if size == 1 or (align or 1) >= size:
-        return []
-    return [
-        f"and {tmp}, {addr}, #15",
-        f"cmp {tmp}, #{16 - size}",
-        f"b.hi {miss_label}f",
-    ]
-
-
 def load_fast_path(access, addr="Xn", align=None, ordered=None,
                    miss_label="0", env="x14", tmp=TMP, tlb=None,
                    cmp_operand="tlb_cmp", size=None):
@@ -190,20 +187,20 @@ def load_fast_path(access, addr="Xn", align=None, ordered=None,
     ordered, if given, is the access size in bytes, for the twin that keeps
     the guest's memory order: access then loads from [out] (the host address)
     with LDAPR, after a check that the access does not cross a 16-byte
-    boundary unless align says it cannot. tlb, cmp_operand and size are as
-    for create_tlb_fastpath(). Clobbers tmp.
+    boundary. tlb, cmp_operand and size are as for create_tlb_fastpath().
+    Clobbers tmp.
     """
 
-    t, out, _ = tmp
+    _, out, _ = tmp
     return [
         # Look the address up: a miss goes to miss_label, and a hit leaves
         # the TLB addend in out.
-        *create_tlb_fastpath(is_write=False, size=size, align=align, addr=addr,
-                             miss_label=miss_label, env=env, tmp=tmp,
-                             tlb=tlb, cmp_operand=cmp_operand),
+        *create_tlb_fastpath(is_write=False, size=ordered or size, align=align,
+                             ordered=ordered, addr=addr, miss_label=miss_label,
+                             env=env, tmp=tmp, tlb=tlb,
+                             cmp_operand=cmp_operand),
         # LDAPR is FEAT_LRCPC (ARMv8.3), past what we may be built for.
-        *(granule_check(ordered, align, addr=addr, tmp=t, miss_label=miss_label)
-          + [f"add {out}, {out}, {addr}", ".arch_extension rcpc"]
+        *([f"add {out}, {out}, {addr}", ".arch_extension rcpc"]
           if ordered else []),
 
         # On a hit, the load itself.
@@ -297,16 +294,16 @@ def store_fast_path(access, addr="Xn", align=None, ordered=None,
     """ The fast path of a guest store: as load_fast_path(), with STLR when
     ordered. """
 
-    t, out, _ = tmp
+    _, out, _ = tmp
     return [
 
         # Look the address up: a miss goes to miss_label, and a hit leaves
         # the TLB addend in out.
-        *create_tlb_fastpath(is_write=True, size=size, align=align, addr=addr,
-                             miss_label=miss_label, env=env, tmp=tmp,
-                             tlb=tlb, cmp_operand=cmp_operand),
-        *(granule_check(ordered, align, addr=addr, tmp=t, miss_label=miss_label)
-          + [f"add {out}, {out}, {addr}"] if ordered else []),
+        *create_tlb_fastpath(is_write=True, size=ordered or size, align=align,
+                             ordered=ordered, addr=addr, miss_label=miss_label,
+                             env=env, tmp=tmp, tlb=tlb,
+                             cmp_operand=cmp_operand),
+        *([f"add {out}, {out}, {addr}"] if ordered else []),
 
         # On a hit, the store itself.
         *access,
