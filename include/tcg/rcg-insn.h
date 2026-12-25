@@ -181,7 +181,7 @@ static inline const RCGGadget *rcg_order(const RCGGadget *g)
  * Puts the words of @g in @out as they go in the stream, which must match
  * Gadget.stream() in rcg.py, and returns how many stream words there are. If
  * @g accesses guest memory, the narrow words come first, two to a stream word
- * with the first in the low half, then each of the others.
+ * with the first in the low half, then each of the others, then the MemOpIdx.
  */
 static inline unsigned rcg_pack_words(const RCGGadget *g, const RCGInsn *r,
                                       uint64_t *out)
@@ -194,7 +194,7 @@ static inline unsigned rcg_pack_words(const RCGGadget *g, const RCGInsn *r,
         bool narrow = g->words[i] & RCG_W_NARROW;
 
         g_assert(r->set & (1u << name));
-        if (pack && !narrow) {
+        if (pack && (!narrow || g->words[i] == RCG_W_OI)) {
             continue;
         }
         tcg_debug_assert(!narrow ||
@@ -211,6 +211,9 @@ static inline unsigned rcg_pack_words(const RCGGadget *g, const RCGInsn *r,
         if (!(g->words[i] & RCG_W_NARROW)) {
             out[nb++] = r->value[g->words[i]];
         }
+    }
+    if (pack) {
+        out[nb++] = r->value[RCG_W_OI & ~RCG_W_NARROW];
     }
     if (r->has_table) {
         memcpy(&out[nb], r->table, sizeof(r->table));
