@@ -40,6 +40,11 @@ tests += {
 }
 
 tests += {
+  'align-fault.c': {
+    'cflags': cflags,
+    # a CPU without FEAT_LSE2
+    'qemu_args': ['-M', 'virt', '-cpu', 'cortex-a57', qemu_base_args],
+  },
   'asid2.c': {'cflags': cflags, 'qemu_args': qemu_def_args},
   'feat-xs.c': {'cflags': cflags, 'qemu_args': qemu_def_args},
   'gpc-test.c': {
