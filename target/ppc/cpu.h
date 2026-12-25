@@ -1659,6 +1659,7 @@ extern const VMStateDescription vmstate_ppc_cpu;
 #endif
 
 /*****************************************************************************/
+extern bool ppc_translate_spe;
 void ppc_translate_init(void);
 void ppc_translate_code(CPUState *cs, TranslationBlock *tb,
                         int *max_insns, vaddr pc, void *host_pc);
