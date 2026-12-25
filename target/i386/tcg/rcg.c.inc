@@ -19,11 +19,15 @@
 #include "tcg/rcg-table-i386.c.inc"
 #endif
 
+/* rcg_pairs[], for rcg_gen_pair(). */
+static GHashTable *rcg_pair_table;
+
 /* The index of each gadget in rcg_fused_setter. */
 static GHashTable *rcg_setter_table;
 
 static void rcg_init(void)
 {
+    rcg_pair_table = rcg_pairs_init(rcg_pairs, ARRAY_SIZE(rcg_pairs));
     rcg_setter_table = g_hash_table_new(NULL, NULL);
     for (int i = 0; i < RCG_NB_FUSED; i++) {
         g_hash_table_insert(rcg_setter_table, (gpointer)rcg_fused_setter[i],
@@ -1397,6 +1401,11 @@ static bool rcg_emit(DisasContext *s, X86DecodedInsn *decode)
         if (ADDSEG(s)) {
             seg = R_SS;
         }
+        /* The gadgets for two in a row take the two registers for others. */
+        if ((op == RCG_OP_PUSH && form == RCG_FORM_R && second->n == R_ESP) ||
+            (op == RCG_OP_POP && first->n == R_ESP)) {
+            return false;
+        }
     }
     g = &slot->gadgets[(((ot * slot->nb_shapes + shape) * 2 +
                          (slot->access && !CODE64(s))) * 2 +
@@ -1642,7 +1651,8 @@ static bool rcg_emit(DisasContext *s, X86DecodedInsn *decode)
         insn.has_table = true;
     }
     insn.raises = facts->raises;
-    rcg_gen_ordered(g, &insn, s->base.pc_next);
+    rcg_gen_pair(rcg_pair_table, s->base.insn_start, g, &insn,
+                 s->base.pc_next);
     if (facts->cf == RCG_CF_SRC) {
         tcg_gen_mov_tl(cpu_cc_src, cf);
     }
