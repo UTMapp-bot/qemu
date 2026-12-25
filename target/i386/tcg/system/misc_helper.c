@@ -529,15 +529,22 @@ void HELPER(monitor)(CPUX86State *env, target_ulong ptr)
 G_NORETURN void HELPER(mwait)(CPUX86State *env, int next_eip_addend)
 {
     CPUState *cs = env_cpu(env);
+    uint32_t ecx = env->regs[R_ECX];
+    bool masked_irq_wakes = (ecx & 1) && !(env->eflags & IF_MASK);
 
-    if ((uint32_t)env->regs[R_ECX] != 0) {
+    /* CPUID leaf 5 tells that bit 0 of ECX is supported, and no other */
+    if (ecx & ~1) {
         raise_exception_ra(env, EXCP0D_GPF, GETPC());
     }
     cpu_svm_check_intercept_param(env, SVM_EXIT_MWAIT, 0, GETPC());
     env->eip += next_eip_addend;
 
-    /* XXX: not complete but not completely erroneous */
-    if (cs->cpu_index != 0 || CPU_NEXT(cs) != NULL) {
+    /*
+     * XXX: not complete but not completely erroneous. MWAIT may end for no
+     * reason, so do not wait if a store to the monitored line, or an interrupt
+     * which HLT does not see, would have to end it.
+     */
+    if (cs->cpu_index != 0 || CPU_NEXT(cs) != NULL || masked_irq_wakes) {
         HELPER(pause)(env);
     } else {
         HELPER(hlt)(env);
