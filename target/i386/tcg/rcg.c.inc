@@ -11,9 +11,8 @@
 
 #if defined(TARGET_X86_64) && defined(TCG_HAVE_RCG)
 
-#include "target/i386/trace.h"
 #include "host/cpuinfo.h"
-#include "tcti-gadget-defs.h"
+#include "tcg/rcg-insn.h"
 #include "tcg/rcg-table.c.inc"
 
 /* The gadgets' fast paths are built for TCTI's page size. */
@@ -357,26 +356,18 @@ static uint64_t rcg_reg(int n)
     return offsetof(CPUX86State, regs[n]);
 }
 
-/*
- * Adds g to list unless it is already there. Each list has room for
- * RCG_MAX_WORDS.
- */
-static void rcg_note_temp(TCGTemp **list, unsigned *n, TCGTemp *g)
-{
-    for (unsigned i = 0; i < *n; i++) {
-        if (list[i] == g) {
-            return;
-        }
-    }
-    tcg_debug_assert(*n < RCG_MAX_WORDS);
-    list[(*n)++] = g;
-}
-
-/* The same for v's temp. An XMM register has no global: v is NULL. */
-static void rcg_note(TCGTemp **list, unsigned *n, TCGv v)
+/* The gadget reads, or writes, v. An XMM register has no global: v is NULL. */
+static void rcg_in_tl(RCGInsn *r, TCGv v)
 {
     if (v) {
-        rcg_note_temp(list, n, tcgv_tl_temp(v));
+        rcg_in(r, tcgv_tl_temp(v));
+    }
+}
+
+static void rcg_out_tl(RCGInsn *r, TCGv v)
+{
+    if (v) {
+        rcg_out(r, tcgv_tl_temp(v));
     }
 }
 
@@ -490,32 +481,27 @@ static TCGOp *rcg_fused_setter_op(DisasContext *s, int *setter)
 /*
  * Jcc, SETcc and CMOVcc, when an earlier instruction in this TB left a
  * lazy-flags state the gadgets read, or, for Jcc, when the translator does
- * not know the state (CC_OP_DYNAMIC). Returns the gadget emitted, or NULL.
+ * not know the state (CC_OP_DYNAMIC). Returns whether it emitted a gadget.
  */
-static const void *rcg_translate_cond(DisasContext *s,
-                                      X86DecodedInsn *decode)
+static bool rcg_translate_cond(DisasContext *s, X86DecodedInsn *decode)
 {
     X86GenFunc gen = decode->e.gen;
     int cc = rcg_cc_index(s->cc_op), cond = decode->b & 0xf;
-    TCGTemp *flags_in[2] = {
-        tcgv_tl_temp(cpu_cc_dst), tcgv_tl_temp(cpu_cc_src)
-    };
+    vaddr pc = s->base.pc_next;
+    RCGInsn insn = { };
+    const RCGGadget *g;
 
     if (cc < 0) {
-        return NULL;
+        return false;
     }
     if (gen == gen_Jcc) {
-        const void *gadget = rcg_jcc[cc][cond];
-        TCGTemp *out = tcgv_i32_temp(cpu_cc_op);
-        uint64_t word = s->cc_op;
-        RCGBranch br = {
-            .jumps = rcg_jccgoto[cc][cond], .start = RCG_JUMPS_ADDI_GOTO_TB,
-        };
+        TCGLabel *taken;
         TCGOp *setter_op;
         int setter;
 
-        if (!gadget) {
-            return NULL;
+        g = &rcg_jcc[cc][cond];
+        if (!g->gadget) {
+            return false;
         }
         /*
          * As gen_Jcc, but the gadget stores CC_OP even where it is already
@@ -525,72 +511,67 @@ static const void *rcg_translate_cond(DisasContext *s,
          * After CC_OP_DYNAMIC, the gadget stores nothing: it reads the
          * state from env, cc_op and cc_src2 included, and leaves it there.
          */
-        br.label = gen_new_label();
+        taken = gen_new_label();
         gen_bnd_jmp(s);
         /* A fused setter leaves a SUB or LOGIC state, never DYNAMIC. */
         setter_op = cc == RCG_CC_DYNAMIC ? NULL
                                          : rcg_fused_setter_op(s, &setter);
+        rcg_word(&insn, RCG_W_CCOP, s->cc_op);
         if (cc == RCG_CC_DYNAMIC) {
-            TCGTemp *ins[4] = {
-                flags_in[0], flags_in[1], tcgv_tl_temp(cpu_cc_src2),
-                tcgv_i32_temp(cpu_cc_op)
-            };
-
-            tcg_gen_rich_br(gadget, &word, 0, &br, NULL, 0, ins, 4);
-        } else if (setter_op) {
-            gadget = rcg_fjcc[setter][cond];
-            br.jumps = rcg_fjccgoto[setter][cond];
-            tcg_gen_rich_br_join(setter_op, gadget, &word, 1, &br, &out, 1,
-                                 NULL, 0);
+            rcg_in_tl(&insn, cpu_cc_src2);
+            rcg_in(&insn, tcgv_i32_temp(cpu_cc_op));
         } else {
-            tcg_gen_rich_br(gadget, &word, 1, &br, &out, 1, flags_in, 2);
+            rcg_out(&insn, tcgv_i32_temp(cpu_cc_op));
+        }
+        if (setter_op) {
+            rcg_gen_br_join(setter_op, &rcg_fjcc[setter][cond], &insn, taken,
+                            RCG_JUMPS_START, pc);
+        } else {
+            rcg_in_tl(&insn, cpu_cc_dst);
+            rcg_in_tl(&insn, cpu_cc_src);
+            rcg_gen_br(g, &insn, taken, RCG_JUMPS_START, pc);
         }
         s->cc_op_dirty = false;
-        gen_conditional_jump_labels(s, decode->immediate, NULL, br.label);
-        return gadget;
+        gen_conditional_jump_labels(s, decode->immediate, NULL, taken);
+        return true;
     }
+
+    rcg_in_tl(&insn, cpu_cc_dst);
+    rcg_in_tl(&insn, cpu_cc_src);
     if (gen == gen_SETcc) {
         X86DecodedOp *d = &decode->op[0];
-        const void *gadget = rcg_setcc[cc][cond];
-        uint64_t word;
-        TCGTemp *out, *ins[3] = { flags_in[0], flags_in[1] };
         TCGv reg;
 
-        if (!gadget || rcg_kind(s, d) != 'r') {
-            return NULL;
+        g = &rcg_setcc[cc][cond];
+        if (!g->gadget || rcg_kind(s, d) != 'r') {
+            return false;
         }
-        word = rcg_reg_op(s, d, &reg);
+        rcg_word(&insn, RCG_W_D, rcg_reg_op(s, d, &reg));
         /* It writes the low byte, so it reads the rest of the register. */
-        out = ins[2] = tcgv_tl_temp(reg);
-        tcg_gen_rich(gadget, &word, 1, 0, &out, 1, ins, 3);
-        return gadget;
+        rcg_out_tl(&insn, reg);
+        rcg_in_tl(&insn, reg);
+        rcg_gen(g, &insn, pc);
+        return true;
     }
     if (gen == gen_CMOVcc) {
         X86DecodedOp *d = &decode->op[0], *src = &decode->op[2];
-        const void *gadget;
-        uint64_t words[2];
-        TCGTemp *out, *ins[4] = { flags_in[0], flags_in[1] };
-        unsigned nb_ins = 2;
 
         if (d->ot < MO_16 || d->ot > MO_64 || rcg_kind(s, d) != 'r' ||
             rcg_kind(s, src) != 'r') {
-            return NULL;
+            return false;
         }
-        gadget = rcg_cmov[d->ot][cc][cond];
-        if (!gadget) {
-            return NULL;
+        g = &rcg_cmov[d->ot][cc][cond];
+        if (!g->gadget) {
+            return false;
         }
-        words[0] = rcg_reg(d->n);
-        words[1] = rcg_reg(src->n);
+        rcg_word_out(&insn, RCG_W_D, tcgv_tl_temp(cpu_regs[d->n]));
         /* Without the move, it keeps the destination. */
-        out = ins[nb_ins++] = tcgv_tl_temp(cpu_regs[d->n]);
-        if (src->n != d->n) {
-            ins[nb_ins++] = tcgv_tl_temp(cpu_regs[src->n]);
-        }
-        tcg_gen_rich(gadget, words, 2, 0, &out, 1, ins, nb_ins);
-        return gadget;
+        rcg_in_tl(&insn, cpu_regs[d->n]);
+        rcg_word_in(&insn, RCG_W_S, tcgv_tl_temp(cpu_regs[src->n]));
+        rcg_gen(g, &insn, pc);
+        return true;
     }
-    return NULL;
+    return false;
 }
 
 /*
@@ -1048,42 +1029,6 @@ static int rcg_operands(DisasContext *s, X86DecodedInsn *decode, RCGOp op,
 }
 
 /*
- * Packs the words of g, a gadget that accesses memory, into stream words,
- * matching rcg-gen.py's stream_words(): the narrow words two to a stream
- * word, the first in the low half, then the odd one out alone, then each
- * of the others alone. Returns how many stream words there are. Only the
- * RCG tests, which take every gadget (rcg-gen.py --coverage), check that
- * the two layouts agree.
- */
-static unsigned rcg_pack_words(const RCGGadget *g, uint64_t *words,
-                               unsigned n)
-{
-    uint64_t out[RCG_MAX_WORDS];
-    unsigned nb = 0, i;
-    bool odd = false;
-
-    for (i = 0; i < n; i++) {
-        if (!rcg_word_narrow(g->words[i])) {
-            continue;
-        }
-        tcg_debug_assert((int32_t)words[i] == (int64_t)words[i]);
-        if (odd) {
-            out[nb - 1] = deposit64(out[nb - 1], 32, 32, words[i]);
-        } else {
-            out[nb++] = words[i];
-        }
-        odd = !odd;
-    }
-    for (i = 0; i < n; i++) {
-        if (!rcg_word_narrow(g->words[i])) {
-            out[nb++] = words[i];
-        }
-    }
-    memcpy(words, out, nb * sizeof(uint64_t));
-    return nb;
-}
-
-/*
  * The op of a VEX encoding of op, in form, at width ot, or -1 if it has
  * none. The VEX op's gadgets take VEX.vvvv's register as their first input
  * where the instruction has one. Below 256 bits, they clear bits 128 to
@@ -1274,9 +1219,9 @@ static void rcg_tbl_table(DisasContext *s, X86DecodedInsn *decode,
 
 /*
  * Emits the gadget for decode's instruction, if there is one, and returns
- * it, or NULL.
+ * whether it did.
  */
-static const void *rcg_emit(DisasContext *s, X86DecodedInsn *decode)
+static bool rcg_emit(DisasContext *s, X86DecodedInsn *decode)
 {
     X86DecodedOp *first, *second;
     X86GenFunc gen = decode->e.gen;
@@ -1285,13 +1230,11 @@ static const void *rcg_emit(DisasContext *s, X86DecodedInsn *decode)
     const RCGFacts *facts;
     uint64_t imm = 0;
     int form, shape = 0, seg = -1;
-    bool ordered = false, rotate_left = false, by_cl, may_fault;
+    bool rotate_left = false, by_cl, may_fault;
     const RCGSlot *slot;
     const RCGGadget *g;
-    uint64_t words[RCG_MAX_WORDS + RCG_TABLE_WORDS];
-    TCGTemp *outs[RCG_MAX_WORDS], *ins[RCG_MAX_WORDS];
+    RCGInsn insn = { };
     TCGv cf = NULL, kept_eflags = NULL;
-    unsigned n, nb_outs = 0, nb_ins = 0;
     TCGv reg;
 
     /*
@@ -1300,7 +1243,7 @@ static const void *rcg_emit(DisasContext *s, X86DecodedInsn *decode)
      */
     if (!CODE64(s) ||
         (s->prefix & (PREFIX_LOCK | PREFIX_REX2 | PREFIX_EVEX))) {
-        return NULL;
+        return false;
     }
     /*
      * In 64-bit code the address size changes only how a memory operand's
@@ -1311,26 +1254,26 @@ static const void *rcg_emit(DisasContext *s, X86DecodedInsn *decode)
      */
     if (s->aflag != MO_64 && (decode->op[0].has_ea || decode->op[1].has_ea ||
                               decode->op[2].has_ea)) {
-        return NULL;
+        return false;
     }
     if (gen == gen_Jcc || gen == gen_SETcc || gen == gen_CMOVcc) {
         return rcg_translate_cond(s, decode);
     }
     if (!rcg_select(s, decode, &op, &first, &second)) {
-        return NULL;
+        return false;
     }
     facts = &rcg_facts[op];
 
     form = rcg_operands(s, decode, op, first, second, &ot, &imm,
                         &rotate_left);
     if (form < 0) {
-        return NULL;
+        return false;
     }
     if (s->prefix & PREFIX_VEX) {
         int vex_op = rcg_vex_op(op, form, ot);
 
         if (vex_op < 0) {
-            return NULL;
+            return false;
         }
         op = vex_op;
         facts = &rcg_facts[op];
@@ -1339,7 +1282,7 @@ static const void *rcg_emit(DisasContext *s, X86DecodedInsn *decode)
     by_cl = facts->kind == RCG_KIND_SHIFT && second->unit == X86_OP_INT;
     slot = &rcg_slots[op][form];
     if (!slot->gadgets) {
-        return NULL;
+        return false;
     }
     if (ot >= slot->nb_widths) {
         /*
@@ -1350,7 +1293,7 @@ static const void *rcg_emit(DisasContext *s, X86DecodedInsn *decode)
 #ifdef CONFIG_DEBUG_TCG
         g_assert_not_reached();
 #endif
-        return NULL;
+        return false;
     }
     may_fault = slot->access || facts->raises;
 
@@ -1372,7 +1315,7 @@ static const void *rcg_emit(DisasContext *s, X86DecodedInsn *decode)
      * checking this one is enough.
      */
     if (!g->gadget) {
-        return NULL;
+        return false;
     }
     if (facts->cf == RCG_CF_SRC2) {
         /*
@@ -1389,7 +1332,7 @@ static const void *rcg_emit(DisasContext *s, X86DecodedInsn *decode)
             (op == RCG_OP_SBB && form == RCG_FORM_RR &&
              first->n == second->n) ||
             (may_fault && (cc_op_live(s->cc_op) & USES_CC_SRC2))) {
-            return NULL;
+            return false;
         }
     }
     if (slot->access) {
@@ -1399,11 +1342,7 @@ static const void *rcg_emit(DisasContext *s, X86DecodedInsn *decode)
          * gadget, which stores the return address after loading the
          * target, orders the two itself.
          */
-        TCGBar bar = 0;
-
-        bar |= slot->access & RCG_LOAD ? TCG_MO_LD_LD | TCG_MO_ST_LD : 0;
-        bar |= slot->access & RCG_STORE ? TCG_MO_LD_ST | TCG_MO_ST_ST : 0;
-        ordered = tcg_gen_rich_mo(bar);
+        g = rcg_order(g);
         memop = (facts->src_ot >= 0 ? facts->src_ot : ot) | MO_LE;
         if (ot == MO_128) {
             /*
@@ -1430,33 +1369,31 @@ static const void *rcg_emit(DisasContext *s, X86DecodedInsn *decode)
                     (sse_needs_alignment(s, decode, MO_256) ? MO_ALIGN_32 : 0);
         }
     }
-    g += ordered;
-    tcg_debug_assert(g->gadget);
 
     /*
      * The globals it writes, and those it reads besides its words' (below).
      * A register it writes at 8 or 16 bits keeps the rest, so it reads it.
      */
     if (facts->stack) {
-        rcg_note(outs, &nb_outs, cpu_regs[R_ESP]);
-        rcg_note(ins, &nb_ins, cpu_regs[R_ESP]);
+        rcg_out_tl(&insn, cpu_regs[R_ESP]);
+        rcg_in_tl(&insn, cpu_regs[R_ESP]);
     }
     if (op == RCG_OP_CALL) {
         /* For the return address. CALL rel's jump is gen_JMP's, after. */
-        rcg_note(ins, &nb_ins, cpu_eip);
+        rcg_in_tl(&insn, cpu_eip);
     }
     if (facts->kind == RCG_KIND_MUL) {
         /*
          * It reads RAX, and writes it and, above 8 bits, RDX. DX at 16 bits
          * keeps the rest of RDX.
          */
-        rcg_note(outs, &nb_outs, cpu_regs[R_EAX]);
-        rcg_note(ins, &nb_ins, cpu_regs[R_EAX]);
+        rcg_out_tl(&insn, cpu_regs[R_EAX]);
+        rcg_in_tl(&insn, cpu_regs[R_EAX]);
         if (ot > MO_8) {
-            rcg_note(outs, &nb_outs, cpu_regs[R_EDX]);
+            rcg_out_tl(&insn, cpu_regs[R_EDX]);
         }
         if (ot == MO_16) {
-            rcg_note(ins, &nb_ins, cpu_regs[R_EDX]);
+            rcg_in_tl(&insn, cpu_regs[R_EDX]);
         }
     }
     if (facts->kind == RCG_KIND_DIV) {
@@ -1464,124 +1401,126 @@ static const void *rcg_emit(DisasContext *s, X86DecodedInsn *decode)
          * It reads RAX and RDX and writes them (at 32 bits, EAX and EDX
          * zero-extended); the helper writes them too on the slow path.
          */
-        rcg_note(outs, &nb_outs, cpu_regs[R_EAX]);
-        rcg_note(ins, &nb_ins, cpu_regs[R_EAX]);
-        rcg_note(outs, &nb_outs, cpu_regs[R_EDX]);
-        rcg_note(ins, &nb_ins, cpu_regs[R_EDX]);
+        rcg_out_tl(&insn, cpu_regs[R_EAX]);
+        rcg_in_tl(&insn, cpu_regs[R_EAX]);
+        rcg_out_tl(&insn, cpu_regs[R_EDX]);
+        rcg_in_tl(&insn, cpu_regs[R_EDX]);
     }
     if (facts->branch && !(op == RCG_OP_CALL && form == RCG_FORM_I)) {
-        rcg_note(outs, &nb_outs, cpu_eip);
+        rcg_out_tl(&insn, cpu_eip);
     }
-    for (n = 0; n < RCG_MAX_WORDS && g->words[n] != RCG_W_END; n++) {
+    for (int n = 0; n < RCG_MAX_WORDS && g->words[n] != RCG_W_END; n++) {
         if (g->words[n] == RCG_W_D) {
             rcg_reg_op(s, first, &reg);
-            rcg_note(outs, &nb_outs, reg);
+            rcg_out_tl(&insn, reg);
             if (slot->reads_d || ot < MO_32) {
-                rcg_note(ins, &nb_ins, reg);
+                rcg_in_tl(&insn, reg);
             }
         }
     }
     if (op == RCG_OP_XCHG) {
         /* It writes its source too. */
         rcg_reg_op(s, second, &reg);
-        rcg_note(outs, &nb_outs, reg);
+        rcg_out_tl(&insn, reg);
     }
     if (op == RCG_OP_LEAVE) {
-        rcg_note(outs, &nb_outs, cpu_regs[R_EBP]);
-        rcg_note(ins, &nb_ins, cpu_regs[R_EBP]);
+        rcg_out_tl(&insn, cpu_regs[R_EBP]);
+        rcg_in_tl(&insn, cpu_regs[R_EBP]);
     }
     if (facts->dst) {
-        rcg_note(outs, &nb_outs, cpu_cc_dst);
+        rcg_out_tl(&insn, cpu_cc_dst);
     }
     if (facts->src) {
-        rcg_note(outs, &nb_outs, cpu_cc_src);
+        rcg_out_tl(&insn, cpu_cc_src);
     }
     if (facts->env_cc_op) {
-        rcg_note_temp(outs, &nb_outs, tcgv_i32_temp(cpu_cc_op));
+        rcg_out(&insn, tcgv_i32_temp(cpu_cc_op));
     }
     if (by_cl) {
         /* With a count of 0 it keeps the flags state, cc_op included. */
-        rcg_note_temp(outs, &nb_outs, tcgv_i32_temp(cpu_cc_op));
-        rcg_note(ins, &nb_ins, cpu_cc_dst);
-        rcg_note(ins, &nb_ins, cpu_cc_src);
-        rcg_note_temp(ins, &nb_ins, tcgv_i32_temp(cpu_cc_op));
+        rcg_out(&insn, tcgv_i32_temp(cpu_cc_op));
+        rcg_in_tl(&insn, cpu_cc_dst);
+        rcg_in_tl(&insn, cpu_cc_src);
+        rcg_in(&insn, tcgv_i32_temp(cpu_cc_op));
     }
 
     /* The words, in g->words' order, and what the gadget reads. */
-    for (n = 0; n < RCG_MAX_WORDS && g->words[n] != RCG_W_END; n++) {
+    for (int n = 0; n < RCG_MAX_WORDS && g->words[n] != RCG_W_END; n++) {
         AddressParts *a = &decode->mem;
+        uint64_t v;
 
         switch (g->words[n]) {
         case RCG_W_D:
-            words[n] = rcg_reg_op(s, first, &reg);
+            v = rcg_reg_op(s, first, &reg);
             break;
         case RCG_W_S1:
-            words[n] = rcg_reg_op(s, first, &reg);
-            rcg_note(ins, &nb_ins, reg);
+            v = rcg_reg_op(s, first, &reg);
+            rcg_in_tl(&insn, reg);
             break;
         case RCG_W_S:
-            words[n] = rcg_reg_op(s, second, &reg);
+            v = rcg_reg_op(s, second, &reg);
             if (gen == gen_VMOVHPx_st) {
                 /* MOVSD's gadget, storing the high lane. */
-                words[n] += offsetof(XMMReg, XMM_Q(1));
+                v += offsetof(XMMReg, XMM_Q(1));
             }
-            rcg_note(ins, &nb_ins, reg);
+            rcg_in_tl(&insn, reg);
             break;
         case RCG_W_V:
             /* VEX.vvvv's register, an XMM register, which is in env alone. */
-            words[n] = rcg_reg_op(s, &decode->op[1], &reg);
+            v = rcg_reg_op(s, &decode->op[1], &reg);
             break;
         case RCG_W_C:
             /* A BMI shift's count, in VEX.vvvv's register. */
-            words[n] = rcg_reg_op(s, &decode->op[2], &reg);
-            rcg_note(ins, &nb_ins, reg);
+            v = rcg_reg_op(s, &decode->op[2], &reg);
+            rcg_in_tl(&insn, reg);
             break;
         case RCG_W_BASE:
             if (a->base == -2) {
-                words[n] = offsetof(CPUX86State, eip);
-                rcg_note(ins, &nb_ins, cpu_eip);
+                v = offsetof(CPUX86State, eip);
+                rcg_in_tl(&insn, cpu_eip);
             } else {
-                words[n] = rcg_reg(a->base);
-                rcg_note(ins, &nb_ins, cpu_regs[a->base]);
+                v = rcg_reg(a->base);
+                rcg_in_tl(&insn, cpu_regs[a->base]);
             }
             break;
         case RCG_W_INDEX:
-            words[n] = rcg_reg(a->index);
-            rcg_note(ins, &nb_ins, cpu_regs[a->index]);
+            v = rcg_reg(a->index);
+            rcg_in_tl(&insn, cpu_regs[a->index]);
             break;
         case RCG_W_DISP:
             /*
              * Under CF_PCREL a RIP-relative address is cpu_eip, the eip at
              * pc_save, plus disp - pc_save, as gen_lea_modrm_1() computes.
              */
-            words[n] = a->disp;
+            v = a->disp;
             if (a->base == -2 && shape == RCG_EA_B) {
-                words[n] -= s->pc_save;
+                v -= s->pc_save;
             }
             break;
         case RCG_W_SEG:
-            words[n] = offsetof(CPUX86State, segs[seg].base);
-            rcg_note(ins, &nb_ins, cpu_seg_base[seg]);
+            v = offsetof(CPUX86State, segs[seg].base);
+            rcg_in_tl(&insn, cpu_seg_base[seg]);
             break;
         case RCG_W_IMM:
-            words[n] = imm;
+            v = imm;
             break;
         case RCG_W_OI:
-            words[n] = make_memop_idx(memop, s->mem_index);
+            v = make_memop_idx(memop, s->mem_index);
             break;
         case RCG_W_OI2:
-            words[n] = make_memop_idx(memop & ~MO_AMASK, s->mem_index);
+            v = make_memop_idx(memop & ~MO_AMASK, s->mem_index);
             break;
         case RCG_W_TLB:
-            words[n] = TCTI_TLB_FAST_OFS(s->mem_index);
+            v = TCTI_TLB_FAST_OFS(s->mem_index);
             break;
         case RCG_W_CCOP:
             /* The state before, which a shift by CL keeps for a count of 0. */
-            words[n] = s->cc_op;
+            v = s->cc_op;
             break;
         default:
             g_assert_not_reached();
         }
+        rcg_word(&insn, g->words[n], v);
     }
     /*
      * CF, from the flags state before the instruction. ADC and SBB read it
@@ -1595,7 +1534,7 @@ static const void *rcg_emit(DisasContext *s, X86DecodedInsn *decode)
     }
     if (facts->cf == RCG_CF_SRC2) {
         tcg_gen_mov_tl(cpu_cc_src2, cf);
-        rcg_note(ins, &nb_ins, cpu_cc_src2);
+        rcg_in_tl(&insn, cpu_cc_src2);
     }
     /*
      * After a state with EFLAGS in cc_src, BT keeps those EFLAGS and puts
@@ -1606,15 +1545,12 @@ static const void *rcg_emit(DisasContext *s, X86DecodedInsn *decode)
         kept_eflags = tcg_temp_new();
         tcg_gen_mov_tl(kept_eflags, cpu_cc_src);
     }
-    if (slot->access) {
-        n = rcg_pack_words(g, words, n);
-    }
     if (facts->kind == RCG_KIND_VTBL) {
-        rcg_tbl_table(s, decode, second, (uint8_t *)&words[n]);
-        n += RCG_TABLE_WORDS;
+        rcg_tbl_table(s, decode, second, (uint8_t *)insn.table);
+        insn.has_table = true;
     }
-    tcg_gen_rich(g->gadget, words, n, may_fault ? TCG_RICH_MAY_FAULT : 0,
-                 outs, nb_outs, ins, nb_ins);
+    insn.raises = facts->raises;
+    rcg_gen_ordered(g, &insn, s->base.pc_next);
     if (facts->cf == RCG_CF_SRC) {
         tcg_gen_mov_tl(cpu_cc_src, cf);
     }
@@ -1672,7 +1608,7 @@ static const void *rcg_emit(DisasContext *s, X86DecodedInsn *decode)
             s->cc_srcT = tcg_constant_tl(0);
         }
     }
-    return g->gadget;
+    return true;
 }
 
 /*
@@ -1682,22 +1618,14 @@ static const void *rcg_emit(DisasContext *s, X86DecodedInsn *decode)
  */
 static bool rcg_translate(DisasContext *s, X86DecodedInsn *decode)
 {
-    const void *gadget;
-
-    /*
-     * Plugins instrument memory accesses through qemu_ld and qemu_st ops,
-     * which a gadget bypasses.
-     */
-    if (!tcg_rcg_active() || s->base.plugin_enabled) {
+    if (!rcg_usable(s->base.plugin_enabled)) {
         return false;
     }
-    gadget = rcg_emit(s, decode);
-    if (gadget) {
-        trace_rcg_insn(s->base.pc_next, gadget);
-    } else {
+    if (!rcg_emit(s, decode)) {
         trace_rcg_insn_declined(s->base.pc_next, (void *)decode->e.gen);
+        return false;
     }
-    return gadget != NULL;
+    return true;
 }
 
 #else

@@ -12,31 +12,25 @@ the result and the flags state. The translator is not here; where these
 tables say what "the translator" does, they say what it must do.
 
 How a gadget is entered, how it gets its operand words and how it leaves
-are a harness's business, not the body's (see Harness), so that the same
+are a harness's business, not the body's (see rcg.Harness), so that the same
 bodies can run under more than one harness: a gadget is a harness around a
 body.
 
-The same tables give the x86-64 system tests that check RCG against TCG,
-which run every form over awkward values and fault in the middle of every
-memory form. This writes the cases of rcg-insns.c or rcg-faults.c (in
-tests/tcg/x86_64/system) to a file. --check renders every gadget's body and
-checks what it names, and --gadgets writes TCTI's gadgets and
-rcg-table.c.inc, the translator's table of them, to a directory.
---coverage checks that the tests took every gadget (see check_coverage()):
+The same tables give the x86-64 system tests that check RCG against TCG
+(in tests/tcg/x86_64/system), which run every form over awkward values and
+fault in the middle of every memory form. The options, which are those of
+every target's generator (see rcg.py):
 
-    rcg-gen.py --insn-tests FILE
-    rcg-gen.py --jcc-tests FILE
-    rcg-gen.py --fault-tests FILE
-    rcg-gen.py --jcc-fault-tests FILE
-    rcg-gen.py --check
-    rcg-gen.py --gadgets DIR
+    rcg-gen.py --check               render every gadget's body and check it
+    rcg-gen.py --gadgets DIR         write the gadgets and their table
+    rcg-gen.py --tests NAME FILE     write the cases of a test
     rcg-gen.py --coverage ordered|plain NM TRACE...
+                                     check that tests took every gadget
 
 Only 64-bit code without LOCK is covered, and the 32-bit address size
 only without a memory operand; anything else is left to TCG.
 """
 
-import argparse
 import os
 import re
 import sys
@@ -44,12 +38,13 @@ import sys
 # The source tree's root, three levels above this file.
 SRC = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "..")
 
-# The guest-memory templates are TCTI's, so that RCG's accesses look the
-# address up, call cputlb and keep the guest's memory order exactly as
-# TCTI's do. They are imported without leaving bytecode in the source tree.
+# What the generators of all targets share. It is imported without leaving
+# bytecode in the source tree.
 sys.dont_write_bytecode = True
 sys.path.insert(0, os.path.join(SRC, "tcg", "aarch64-tcti"))
+import rcg  # noqa: E402
 import tcti_memory  # noqa: E402
+from rcg import (A, ADDR, ARM_INVERT, B, OUT, R, T, w)  # noqa: E402
 
 
 #
@@ -66,13 +61,6 @@ PTR = {8: "byte", 16: "word", 32: "dword", 64: "qword", 128: "xmmword",
        256: "ymmword"}
 MO = {8: "MO_8", 16: "MO_16", 32: "MO_32", 64: "MO_64", 128: "MO_128",
       256: "MO_256"}
-
-
-def c_symbol(helper):
-    """ The assembler's name of a C helper: cputlb's are common code, and the
-    others the target's own, which HELPER() prefixes with its name. """
-    prefix = "" if helper.endswith("_mmu") else "target_i386_"
-    return f"_{prefix}{helper}"
 
 
 def reg_name(n, width):
@@ -116,23 +104,8 @@ def ea_words(shape, seg):
 
 # The operand words that always fit in 32 bits, signed: env offsets,
 # MemOpIdxs, the CPUTLBDescFast's offset and a CC_OP. disp and imm may not.
-NARROW_WORDS = ("d", "s", "s1", "base", "index", "seg", "oi", "oi2", "tlb",
-                "ccop", "v", "c")
-
-
-def stream_words(words):
-    """ How a Spec's words go in the stream, which rcg_pack_words() must
-    match: a list of stream words, each a tuple of the words it holds. A
-    gadget that accesses memory, which is one with a tlb word, has its
-    narrow words two to a stream word, the first in the low half, then an
-    odd one out alone, then each of the others alone. Any other gadget has
-    each word alone. A memory gadget splits the pairs while it waits for
-    the TLB entry; packing the others only made them slower. """
-    if "tlb" not in words:
-        return [(w,) for w in words]
-    narrow = [w for w in words if w in NARROW_WORDS]
-    return ([tuple(narrow[i:i + 2]) for i in range(0, len(narrow), 2)] +
-            [(w,) for w in words if w not in NARROW_WORDS])
+NARROW_WORDS = ("d", "s", "s1", "base", "index", "seg", "oi2", "ccop", "v",
+                "c")
 
 
 #
@@ -820,13 +793,12 @@ def cc_name(cls, width):
     return cls + (str(width) if width else "")
 
 
-class CondSpec:
+class CondSpec(rcg.Gadget):
     """ One gadget that reads a condition from the lazy-flags state cls at
     width, left by an instruction before it in the TB, or held in env at
-    CC_OP_DYNAMIC: kind "jcc" (stores CC_OP, but not at CC_OP_DYNAMIC,
-    then branches), "jccgoto" (the same, then the jump either way, as
-    done by TCTI's addi_env_goto_tb), "setcc" (an 8-bit register) or
-    "cmov" (register to register at width cmov_width). """
+    CC_OP_DYNAMIC: kind "jcc" (stores CC_OP, but not at CC_OP_DYNAMIC, then
+    branches), "setcc" (an 8-bit register) or "cmov" (register to register
+    at width cmov_width). """
 
     def __init__(self, kind, cls, cc_width, cond, cmov_width=None):
         self.kind = kind
@@ -834,9 +806,9 @@ class CondSpec:
         self.cc_width = cc_width
         self.cond = cond
         self.cmov_width = cmov_width
+        self.branches = kind == "jcc"
         self.has_mem = False
         self.shape = None
-        self.ordered = False
 
     @property
     def name(self):
@@ -854,7 +826,7 @@ class CondSpec:
 
     @property
     def words(self):
-        if self.kind in ("jcc", "jccgoto"):
+        if self.kind == "jcc":
             # At CC_OP_DYNAMIC, env already holds cc_op: there is nothing
             # to store.
             return [] if self.in_env else ["ccop"]
@@ -862,67 +834,50 @@ class CondSpec:
             return ["d"]
         return ["d", "s"]
 
-    @property
-    def stream(self):
-        """ The words, each alone in a stream word: rcg_translate_cond()
-        never packs them. """
-        return [(w,) for w in self.words]
-
 
 def cond_specs():
     """ Every condition gadget there is: P and NP only from PF_CLASSES, and
-    from DYNAMIC only jcc and jccgoto gadgets, for every condition. """
+    from DYNAMIC only jcc gadgets, for every condition. """
     for cls, width in CC_CLASSES:
         for cond in range(16):
             if cond >> 1 == 5 and cls not in PF_CLASSES:
                 continue
             yield CondSpec("jcc", cls, width, cond)
-            yield CondSpec("jccgoto", cls, width, cond)
             yield CondSpec("setcc", cls, width, cond)
             for cmov_width in CMOV_WIDTHS:
                 yield CondSpec("cmov", cls, width, cond, cmov_width)
     for cond in range(16):
         yield CondSpec("jcc", *DYNAMIC, cond)
-        yield CondSpec("jccgoto", *DYNAMIC, cond)
 
 
-class FusedSpec:
+class FusedSpec(rcg.Gadget):
     """ A CMP or TEST (fused_setters()) and the Jcc right after it, in one
-    gadget: kind "fjcc" (as "jcc") or "fjccgoto" (as "jccgoto"). setter is
-    the CMP's or TEST's Spec, and cond the Jcc's condition. The gadget does
-    the setter's work, then the Jcc's with the condition worked out from
-    the registers the setter compared, rather than from cc_dst and cc_src
-    reloaded from env. Its words are the setter's, then the Jcc's. A memory
-    setter's gadget may fault in its load, before it writes anything. """
+    gadget. setter is the CMP's or TEST's Spec, and cond the Jcc's condition.
+    The gadget does the setter's work, then the Jcc's with the condition
+    worked out from the registers the setter compared, rather than from
+    cc_dst and cc_src reloaded from env. A memory setter's gadget may fault
+    in its load, before it writes anything. """
 
-    def __init__(self, kind, setter, cond):
-        self.kind = kind
-        self.setter = setter
+    kind = "fjcc"
+    branches = True
+
+    def __init__(self, setter, cond):
+        self.setter = self.first = setter
         self.cond = cond
         self.cls = "sub" if setter.op.cc == "SUB" else "logic"
         self.has_mem = setter.has_mem
         self.shape = setter.shape
         self.seg = setter.seg
         self.ordered = setter.ordered
+        self.loads = setter.loads
 
     @property
     def name(self):
-        return f"{self.kind}_{self.setter.name}_{CONDS[self.cond]}"
-
-    @property
-    def accesses_memory(self):
-        return self.setter.accesses_memory
+        return f"fjcc_{self.setter.name}_{CONDS[self.cond]}"
 
     @property
     def words(self):
         return [*self.setter.words, "ccop"]
-
-    @property
-    def stream(self):
-        """ The setter's stream words, then the Jcc's word alone:
-        tcg_gen_rich_br_join() appends it to the setter's packed words. Not
-        stream_words(self.words), which would pair it with the setter's. """
-        return [*self.setter.stream, ("ccop",)]
 
 
 # The widths of the fused gadgets' memory forms: 16 bits is rare there.
@@ -955,11 +910,10 @@ def fused_specs():
     for setter in fused_setters():
         for cond in range(16):
             if cond >> 1 != 5:
-                yield FusedSpec("fjcc", setter, cond)
-                yield FusedSpec("fjccgoto", setter, cond)
+                yield FusedSpec(setter, cond)
 
 
-class Spec:
+class Spec(rcg.Gadget):
     """ One gadget: what it does and the words it takes.
 
     kind is "alu", "zero" (XOR of a register with itself), "mov", "lea",
@@ -1015,15 +969,9 @@ class Spec:
         return self.kind in ("alu", "unary", "shift", "bt", "cbw", "xchg")
 
     @property
-    def accesses_memory(self):
-        # LEA's memory operand is only an address.
-        return (self.has_mem and self.kind != "lea"
-                or self.kind in ("push", "pop", "call", "ret", "leave"))
-
-    @property
     def loads(self):
-        """ Whether the gadget loads from guest memory: MOV to memory only
-        stores. """
+        """ Whether the gadget loads from guest memory: LEA's memory operand
+        is only an address, and MOV to memory only stores. """
         if self.kind in ("pop", "ret", "leave"):
             return True
         return (self.has_mem and self.kind != "lea" and
@@ -1038,14 +986,6 @@ class Spec:
         return (self.has_mem and self.form[0] == "m" and
                 (self.kind in ("mov", "vmov", "unary", "shift") or
                  self.kind in ("alu", "bt") and self.op.writes))
-
-    @property
-    def stream(self):
-        """ The stream words, from stream_words(). """
-        # rcg_emit() packs a gadget's words when its slot accesses memory,
-        # and stream_words() when they hold a tlb word.
-        assert ("tlb" in self.words) == self.accesses_memory, self.name
-        return stream_words(self.words)
 
     @property
     def words(self):
@@ -1113,10 +1053,7 @@ class Spec:
 
     @property
     def has_table(self):
-        """ Whether the stream holds a vtbl table after the words:
-        TABLE_WORDS words holding its 16 bytes in order. The body loads it
-        with load_table() after any access to guest memory, as the access's
-        slow path need not preserve vector registers. """
+        """ The stream holds a vtbl gadget's table after the words. """
         return self.kind == "vtbl"
 
     @property
@@ -1296,304 +1233,11 @@ def with_memory(spec):
 # The host's side: the gadget bodies.
 #
 
-# A gadget's operand words arrive in these registers, in order, however the
-# spec's stream holds them. They are none of x0-x4, which a slow path sets
-# up as a helper's arguments before it is done with the words; a slow path
-# that sets x5 or x6 too does so last.
-WORD_REGS = ("x5", "x6", "x7", "x8", "x9", "x10", "x11", "x12")
 
-# What a body computes in: the address, the first and second operands, the
-# result, and scratch.
-ADDR, A, B, R, T = "x0", "x1", "x2", "x3", "x4"
+class Body(rcg.Body):
+    """ An x86 gadget body as it is written. """
 
-# The memory templates' output: the TLB addend after a fast path, and the
-# value after a load's slow path.
-OUT = tcti_memory.TMP[1]
-
-# Loads by width: the plain access, from [addr, addend]; the ordered one
-# (LDAPR), from the host address, which the template leaves in OUT; and the
-# cputlb helper for the slow path. Both accesses zero-extend, as TCG's loads
-# of x86 operands do. STORES is the same for stores, with STLR.
-LOADS = {
-    8:  ("ldrb {w}, [{addr}, {out}]", "ldaprb {w}, [{out}]", "helper_ldub_mmu"),
-    16: ("ldrh {w}, [{addr}, {out}]", "ldaprh {w}, [{out}]", "helper_lduw_mmu"),
-    32: ("ldr {w}, [{addr}, {out}]",  "ldapr {w}, [{out}]",  "helper_ldul_mmu"),
-    64: ("ldr {x}, [{addr}, {out}]",  "ldapr {x}, [{out}]",  "helper_ldq_mmu"),
-}
-STORES = {
-    8:  ("strb {w}, [{addr}, {out}]", "stlrb {w}, [{out}]", "helper_stb_mmu"),
-    16: ("strh {w}, [{addr}, {out}]", "stlrh {w}, [{out}]", "helper_stw_mmu"),
-    32: ("str {w}, [{addr}, {out}]",  "stlr {w}, [{out}]",  "helper_stl_mmu"),
-    64: ("str {x}, [{addr}, {out}]",  "stlr {x}, [{out}]",  "helper_stq_mmu"),
-}
-
-
-def w(reg):
-    """ The 32-bit view of an x register. """
-    return "w" + reg[1:]
-
-
-ARM_INVERT = {"eq": "ne", "ne": "eq", "cs": "cc", "cc": "cs", "lo": "hs",
-              "hs": "lo", "mi": "pl", "pl": "mi", "vs": "vc", "vc": "vs",
-              "hi": "ls", "ls": "hi", "ge": "lt", "lt": "ge", "gt": "le",
-              "le": "gt"}
-
-
-class Harness:
-    """ How a gadget is entered, how it gets its operand words and how it
-    leaves: the part of a gadget that differs between the ways RCG's gadgets
-    can run. Each way subclasses this.
-
-    env is the register that holds env. A gadget's body may use the
-    registers of scratch, and keeps every other register. It passes retaddr
-    to a cputlb helper as the return address the helper unwinds from, and
-    keeps what it needs across that call with save and restore. getpc holds
-    the address of tcti_call_return_address, from which a helper that may
-    raise reads GETPC(): TCTI's call gadget stores retaddr there before
-    each call. """
-
-    env = "x14"
-    retaddr = "x28"
-    getpc = "x25"
-    save = tcti_memory.C_CALL_PROLOGUE
-    restore = tcti_memory.C_CALL_EPILOGUE
-    scratch = (*(f"x{n}" for n in range(14)), *tcti_memory.TMP)
-
-    def enter(self, stream):
-        """ The lines that load the gadget's operand words into their
-        registers: stream holds, for each of the spec's stream words, the
-        registers of its words. """
-        raise NotImplementedError
-
-    def leave(self):
-        """ The lines that end the gadget, going on to what follows it. """
-        raise NotImplementedError
-
-    def load_table(self, qreg):
-        """ The lines that load a spec's table (Spec.has_table), after its
-        words in the stream, into qreg. """
-        raise NotImplementedError
-
-    def branch(self, arm, labels):
-        """ The lines that make the gadget go on at its target instead, if
-        the host's condition arm holds. labels are numeric labels reserved
-        for these lines, so they cannot clash with those of a load in the
-        same body. """
-        raise NotImplementedError
-
-    def jumps(self, arm, labels):
-        """ The lines on the way through and the slow-path lines of a branch
-        if arm holds that also makes the jump to the next TB each way, for
-        jccgoto and fjccgoto (see tcg_gen_rich_br()), with labels as for
-        branch(). """
-        raise NotImplementedError
-
-    def assemble(self, stream, hot, cold, table):
-        """ The whole gadget, from the stream words' registers, the body's
-        lines on the way through and its slow paths. table is the slice of
-        hot that loads the spec's table, or None if it has none. """
-        return [*self.enter(stream), *hot, *self.leave(), *cold]
-
-
-class Body:
-    """ A gadget body as it is written: the lines on the way through (hot),
-    and the slow paths, which go after the gadget's end and branch back
-    (cold). """
-
-    def __init__(self, spec, harness):
-        self.spec = spec
-        self.h = harness
-        self.env = harness.env
-        assert len(spec.words) <= len(WORD_REGS), spec.name
-        self.word_regs = dict(zip(spec.words, WORD_REGS))
-        self.hot = []
-        self.cold = []
-        self.label = 0
-        self.used = set()
-        self.reads = set()
-        self.table = None
-
-    def word(self, name):
-        return self.word_regs[name]
-
-    def load_table(self, qreg):
-        """ qreg = the spec's table (Spec.has_table), after any access to
-        guest memory. """
-        lines = self.h.load_table(qreg)
-        self.table = slice(len(self.hot), len(self.hot) + len(lines))
-        self.emit(*lines)
-
-    def emit(self, *lines):
-        self.hot.extend(lines)
-
-    def define(self, *regs):
-        """ Notes that regs hold values from here on, for the slow paths
-        that follow to keep. """
-        self.used.update(regs)
-
-    def lines(self):
-        """ The whole gadget. """
-        layout = self.spec.stream
-        assert sorted(sum(layout, ())) == sorted(self.spec.words), \
-            self.spec.name
-        stream = [tuple(map(self.word, words)) for words in layout]
-        return self.h.assemble(stream, self.hot, self.cold, self.table)
-
-    def _labels(self):
-        self.label += 2
-        return str(self.label - 1), str(self.label)
-
-    def _save(self, keep):
-        """ The harness's save and restore, also keeping the registers of
-        keep across the call. """
-        keep = sorted(set(keep), key=lambda r: int(r[1:]))
-        if len(keep) % 2:
-            keep.append("xzr")
-        pairs = list(zip(keep[::2], keep[1::2]))
-        save = [*self.h.save, *(f"stp {a}, {b}, [sp, #-16]!" for a, b in pairs)]
-        restore = [*(f"ldp {a}, {b}, [sp], #16" for a, b in reversed(pairs)),
-                   *self.h.restore]
-        return save, restore
-
-    def _save_live(self):
-        """ _save() of the registers defined so far and the words. """
-        return self._save(self.used | set(self.word_regs.values()))
-
-    def _store_barrier(self):
-        """ The ordered twin's DMB ISHST before a store, or nothing. """
-        return ["dmb ishst"] if self.spec.ordered else []
-
-    def _memop(self):
-        """ The line that puts the MemOpIdx in a helper's argument. """
-        return "mov   {}, " + self.word("oi")
-
-    def load(self, dest, addr, width):
-        """ dest = the width bits of guest memory at addr, zero-extended. """
-        ordered = self.spec.ordered
-        plain, ldapr, helper = LOADS[width]
-        access = (ldapr if ordered else plain).format(w=w(dest), x=dest,
-                                                      addr=addr, out=OUT)
-        miss, join = self._labels()
-        size = width // 8
-        self.emit(*tcti_memory.load_fast_path(
-            [access], addr=addr, ordered=size if ordered else None,
-            miss_label=miss, env=self.env, tlb=self.word("tlb"),
-            cmp_operand="tlb_cmp_read", size=size))
-        self.emit(f"{join}:")
-        save, restore = self._save_live()
-        self.cold += [
-            *tcti_memory.load_slow_path(
-                helper, self._memop(), addr=addr,
-                ordered=size if ordered else None, miss_label=miss,
-                env=self.env, retaddr=self.h.retaddr, save=save,
-                restore=restore),
-            f"mov {dest}, {OUT}",
-            f"b {join}b",
-        ]
-        self.define(dest)
-
-    def store(self, value, addr, width):
-        """ The width bits of value to guest memory at addr. """
-        ordered = self.spec.ordered
-        plain, stlr, helper = STORES[width]
-        access = (stlr if ordered else plain).format(w=w(value), x=value,
-                                                     addr=addr, out=OUT)
-        miss, join = self._labels()
-        size = width // 8
-        self.emit(*tcti_memory.store_fast_path(
-            [access], addr=addr, ordered=size if ordered else None,
-            miss_label=miss, env=self.env, tlb=self.word("tlb"),
-            cmp_operand="tlb_cmp_write", size=size))
-        self.emit(f"{join}:")
-        save, restore = self._save_live()
-        self.cold += [
-            *tcti_memory.store_slow_path(
-                helper, self._memop(), w(value) if width < 64 else value,
-                addr=addr, ordered=size if ordered else None,
-                miss_label=miss, env=self.env, retaddr=self.h.retaddr,
-                save=save, restore=restore),
-            f"b {join}b",
-        ]
-
-    def _pair_fast_path(self, insn, a, b, addr, size, aligned):
-        """ The fast path of a 16- or 32-byte access (size) to guest memory
-        at addr: one TLB lookup for all of it, then insn, LDP or STP, of a
-        and b. aligned says the access must be on a size-byte boundary: one
-        that is not goes to the slow path. The ordered twin puts DMB ISHLD
-        after a load, past join, so that it covers the slow path too, and
-        DMB ISHST before a store, which a store's slow path must repeat
-        before its helper call. Returns miss and join: the caller writes
-        the slow path, from miss, and branches back to join. """
-        assert insn in ("ldp", "stp")
-        out = OUT
-        miss, join = self._labels()
-        write = insn == "stp"
-        if aligned:
-            self.emit(f"tst {addr}, #{size - 1}", f"b.ne {miss}f")
-        self.emit(*tcti_memory.create_tlb_fastpath(
-            is_write=write, size=size, addr=addr, miss_label=miss,
-            env=self.env, tlb=self.word("tlb"),
-            cmp_operand="tlb_cmp_write" if write else "tlb_cmp_read"),
-                  f"add {out}, {out}, {addr}",
-                  *(self._store_barrier() if write else []),
-                  f"{insn} {a}, {b}, [{out}]",
-                  f"{join}:")
-        if not write and self.spec.ordered:
-            self.emit("dmb ishld")
-        return miss, join
-
-    def _call(self, helper, args, called=(), after=()):
-        """ The lines of a slow path's call of helper, between the
-        harness's save and restore (see _save_live()). x0 is env; args are
-        the lines that set the other arguments, and anything else that must
-        come right before the call. called are the lines right after the
-        call, and after the lines after the restore. """
-        save, restore = self._save_live()
-        return [*save, f"mov x0, {self.env}", *args, f"bl {c_symbol(helper)}",
-                *called, *restore, *after]
-
-    def load128(self, lo, hi, addr, aligned):
-        """ lo and hi = the 16 bytes of guest memory at addr, with one
-        LDP, as in TCTI's qemu_ld_i128 gadgets. The translator requires
-        LSE2, which makes an aligned LDP single-copy atomic. aligned
-        says the access must be on a 16-byte boundary: one that is not goes
-        to the helper, which raises the fault. The ordered twin orders it
-        before what follows with DMB ISHLD, as those gadgets do. """
-        t, out, page = tcti_memory.TMP
-        miss, join = self._pair_fast_path("ldp", lo, hi, addr, 16, aligned)
-        self.cold += [
-            f"{miss}:",
-            f"mov {out}, {addr}",
-            *self._call("helper_ld16_mmu",
-                        [f"mov x1, {out}", self._memop().format("x2"),
-                         f"mov x3, {self.h.retaddr}"],
-                        # Int128 comes back in x0 and x1, which the restore
-                        # may reload.
-                        called=[f"mov {t}, x0", f"mov {page}, x1"],
-                        after=[f"mov {lo}, {t}", f"mov {hi}, {page}"]),
-            f"b {join}b",
-        ]
-        self.define(lo, hi)
-
-    def store128(self, lo, hi, addr, aligned):
-        """ The 16 bytes of lo and hi to guest memory at addr, the reverse
-        of load128(), with one STP; the ordered twin puts DMB ISHST before
-        it. """
-        t, out, page = tcti_memory.TMP
-        miss, join = self._pair_fast_path("stp", lo, hi, addr, 16, aligned)
-        self.cold += [
-            f"{miss}:",
-            # Out of the way of the helper's arguments.
-            f"mov {t}, {addr}",
-            f"mov {out}, {lo}",
-            f"mov {page}, {hi}",
-            *self._call("helper_st16_mmu",
-                        [f"mov x1, {t}", f"mov x2, {out}", f"mov x3, {page}",
-                         self._memop().format("x4"),
-                         f"mov x5, {self.h.retaddr}",
-                         *self._store_barrier()]),
-            f"b {join}b",
-        ]
+    helper_prefix = "target_i386_"
 
     def load256(self, addr, aligned):
         """ q0 and q1 = the 32 bytes of guest memory at addr. Like TCG's
@@ -1621,7 +1265,8 @@ class Body:
                 # reload.
                 called=[f"mov {t}, x0", f"mov {page}, x1"],
                 after=[f"add {T}, {self.env}, %[xmm_t0]",
-                       f"stp {t}, {page}, [{T}, #{half}]"])
+                       f"stp {t}, {page}, [{T}, #{half}]"],
+                results=["q0", "q1"])
         self.cold += [f"add {T}, {self.env}, %[xmm_t0]",
                       f"ldp q0, q1, [{T}]",
                       f"b {join}b"]
@@ -1908,7 +1553,7 @@ class Body:
                       f"mov x0, {A}",
                       f"mov x1, {B}",
                       f"ldr x2, [{env}, %[cc_src2]]",
-                      f"bl {c_symbol('helper_cc_compute_all')}",
+                      f"bl {self.c_symbol('helper_cc_compute_all')}",
                       *restore,
                       f"mov {B}, x0",
                       f"{have}:",
@@ -1916,16 +1561,6 @@ class Body:
                       f"cset {T}, ne",
                       f"b {join}b"]
         return "eq" if inv else "ne"
-
-    def branch(self, arm):
-        """ The harness's branch to the gadget's target if arm holds. """
-        self.emit(*self.h.branch(arm, self._labels()))
-
-    def jumps(self, arm):
-        """ The harness's branch if arm holds, then the jump each way. """
-        hot, cold = self.h.jumps(arm, (*self._labels(), *self._labels()))
-        self.emit(*hot)
-        self.cold += cold
 
     def write_cc(self, dst=None, src=None):
         """ The lazy-flags state: cc_dst and cc_src, whichever are given, from
@@ -1955,13 +1590,6 @@ def eflags_tests(reg, jcc_op):
     return [f"eor {T}, {reg}, {reg}, lsr #4",
             *([f"orr {T}, {T}, {reg}, lsl #1"] if jcc_op == 7 else []),
             f"tst {T}, %[cc_s]"]
-
-
-def body(spec, harness):
-    """ The lines of the gadget for spec, in harness. """
-    g = Body(spec, harness)
-    BODIES[spec.kind](g, spec)
-    return g.lines()
 
 
 def alu_body(g, spec):
@@ -2180,7 +1808,7 @@ def vfp_body(g, spec):
         args = [f"add x2, {env}, {g.word('v')}", source]
     else:
         args = ["mov x2, x1", source]
-    call_helper(g, slow, join, op.helper,
+    g.call_helper(slow, join, op.helper,
                 [f"add x1, {env}, {g.word('d')}", *args], store,
                 (g.word("d"),) if op.vex else ())
 
@@ -2253,7 +1881,7 @@ def vfp256_body(g, spec):
            f"{join}:")
     inputs = ([] if op.unary else [f"add x2, {env}, {g.word('v')}"])
     source = f"add {'x2' if op.unary else 'x3'}, {env}, {g.word('s')}"
-    call_helper(g, slow, join, op.helper.replace("_xmm", "_ymm"),
+    g.call_helper(slow, join, op.helper.replace("_xmm", "_ymm"),
                 [f"add x1, {env}, {g.word('d')}", *inputs, source])
 
 
@@ -2309,14 +1937,14 @@ def vfma_body(g, spec):
     clear_upper(g, spec)
     # The helper takes (env, d, a, b, c, flags), and for ps and pd flip,
     # which toggles the flags on odd lanes: 0 here, as in FMA_SSE. a, b and
-    # c may be x5 or x6 (see WORD_REGS), so w5 and w6 are set last.
+    # c may be x5 or x6 (see rcg.WORD_REGS), so w5 and w6 are set last.
     args = [f"add x1, {env}, {g.word('d')}",
             *(f"add x{n}, {env}, {word}"
               for n, word in enumerate((a, b, c), 2)),
             f"mov w5, %[fma_{op.variant}]"]
     if op.packed:
         args.append("mov w6, #0")
-    call_helper(g, slow, join, op.helper, args, keep=(g.word("d"),))
+    g.call_helper(slow, join, op.helper, args, keep=(g.word("d"),))
 
 
 def vcmp_body(g, spec):
@@ -2355,22 +1983,8 @@ def vcmp_body(g, spec):
     clear_upper(g, spec)
     args = [f"add x1, {env}, {g.word('d')}", f"add x2, {env}, {first}",
             f"add x3, {env}, {g.word('s')}"]
-    call_helper(g, slow, join, op.helper, args,
+    g.call_helper(slow, join, op.helper, args,
                 keep=(g.word("d"),) if op.vex else ())
-
-
-def call_helper(g, slow, join, helper, args, store=(), keep=(),
-                raises=False):
-    """ Adds the slow path at slow to g.cold: with raises, a store of
-    retaddr at the address in g.h.getpc, from which a helper that may raise
-    reads GETPC(), as TCTI's call gadget does before each call; then the
-    lines of store, then a call to helper(env, ...), with args the lines
-    that set x1 onward, keeping the registers in keep across the call, then
-    a branch back to join. """
-    save, restore = g._save(keep)
-    getpc = [f"str {g.h.retaddr}, [{g.h.getpc}]"] if raises else []
-    g.cold += [f"{slow}:", *getpc, *store, *save, f"mov x0, {g.env}",
-               *args, f"bl {c_symbol(helper)}", *restore, f"b {join}b"]
 
 
 def unusual_result(g, reg, lane, slow):
@@ -2565,7 +2179,7 @@ def vcomi_body(g, spec):
     else:
         store = []
         source = f"add x2, {env}, {g.word('s')}"
-    call_helper(g, slow, join, op.helper,
+    g.call_helper(slow, join, op.helper,
                 [f"add x1, {env}, {g.word('s1')}", source], store)
 
 
@@ -3059,7 +2673,7 @@ def div_body(g, spec):
            f"str {T}, [{env}, %[rdx]]",
            f"{join}:")
     helper = f"helper_{op.name}{'l' if width == 32 else 'q'}_EAX"
-    call_helper(g, slow, join, helper, [f"mov x1, {B}"], raises=spec.raises)
+    g.call_helper(slow, join, helper, [f"mov x1, {B}"], raises=spec.raises)
 
 
 def bmishift_body(g, spec):
@@ -3199,8 +2813,8 @@ def leave_body(g, spec):
 
 
 def jcc_cond(g, spec):
-    """ Sets the host's flags for a jcc or jccgoto gadget and returns the
-    AArch64 condition to branch on. The gadget first stores CC_OP, as
+    """ Sets the host's flags for a jcc gadget and returns the AArch64
+    condition to branch on. The gadget first stores CC_OP, as
     gen_jcc() does when cc_op is dirty, so that the translator need not;
     at CC_OP_DYNAMIC, env already holds it. """
     if spec.in_env:
@@ -3215,22 +2829,12 @@ def jcc_body(g, spec):
     g.branch(jcc_cond(g, spec))
 
 
-def jccgoto_body(g, spec):
-    # jcc_body's work, then the jump to the next TB that each way starts
-    # with, in the same dispatch.
-    g.jumps(jcc_cond(g, spec))
-
-
 def fused_body(g, spec):
-    # The CMP's or TEST's body, then jcc_body's or jccgoto_body's on the
-    # values the setter left in registers.
+    # The CMP's or TEST's body, then jcc_body's on the values the setter left
+    # in registers.
     alu_body(g, spec.setter)
     g.emit(f"str {w(g.word('ccop'))}, [{g.env}, %[cc_op]]")
-    arm = g.cond(spec.cls, spec.setter.width, spec.cond, fused=True)
-    if spec.kind == "fjcc":
-        g.branch(arm)
-    else:
-        g.jumps(arm)
+    g.branch(g.cond(spec.cls, spec.setter.width, spec.cond, fused=True))
 
 
 def setcc_body(g, spec):
@@ -3253,7 +2857,6 @@ def cmov_body(g, spec):
 
 BODIES = {
     "jcc": jcc_body,
-    "jccgoto": jccgoto_body,
     "vmov": vmov_body,
     "vfp": vfp_body,
     "vlane": vlane_body,
@@ -3262,7 +2865,6 @@ BODIES = {
     "vtbl": vtbl_body,
     "vcomi": vcomi_body,
     "fjcc": fused_body,
-    "fjccgoto": fused_body,
     "setcc": setcc_body,
     "cmov": cmov_body,
     "mul": mul_body,
@@ -3291,18 +2893,9 @@ BODIES = {
     "ret": ret_body,
 }
 
-# The "i" asm operands the bodies use, which the C compiler works out from
-# QEMU's definitions. They are the TLB lookup's (see
-# tcti_memory.tlb_operands()), with two changes: the CPUTLBDescFast's offset
-# is a word instead, and the comparator is two operands, one to read and one
-# to write, as a gadget may do both. Then come those the bodies use
-# directly, and the exit request's offset for TctiHarness.jumps().
-BODY_OPERANDS = {
-    "tlb_shift": "TCTI_TLB_INDEX_SHIFT",
-    "tlb_cmp_read": "offsetof(CPUTLBEntry, addr_read)",
-    "tlb_cmp_write": "offsetof(CPUTLBEntry, addr_write)",
-    "tlb_addend": "offsetof(CPUTLBEntry, addend)",
-    "tlb_page_mask": "TCTI_TLB_PAGE_MASK",
+# The "i" asm operands the bodies use besides rcg.BODY_OPERANDS, which the C
+# compiler works out from QEMU's definitions.
+OPERANDS = {
     "cc_dst": "offsetof(CPUX86State, cc_dst)",
     "cc_src": "offsetof(CPUX86State, cc_src)",
     "cc_src2": "offsetof(CPUX86State, cc_src2)",
@@ -3326,7 +2919,6 @@ BODY_OPERANDS = {
     "eflags_3": "CC_Z | CC_C",
     "eflags_4": "CC_S",
     "eflags_5": "CC_P",
-    "exit_ofs": "TCTI_EXIT_REQUEST_OFS",
     "mxcsr": "offsetof(CPUX86State, mxcsr)",
     "sse_flags": "offsetof(CPUX86State, sse_status)",
     "sse_inexact": "__builtin_ctz(float_flag_inexact)",
@@ -3340,7 +2932,7 @@ BODY_OPERANDS = {
 # What the bodies take for granted of QEMU's definitions, beyond what their
 # operands say, for code that builds the gadgets to check with
 # QEMU_BUILD_BUG_ON.
-BODY_ASSUMPTIONS = (
+ASSUMPTIONS = (
     # write_cc(), cond() and cond_dynamic() access both with one STP or LDP.
     "offsetof(CPUX86State, cc_src) != offsetof(CPUX86State, cc_dst) + 8",
     # eflags_tests() tests L and LE by shifting OF and ZF onto SF.
@@ -3358,148 +2950,9 @@ BODY_ASSUMPTIONS = (
 )
 
 
-class CheckHarness(Harness):
-    """ A harness that only marks where a gadget is entered, branches and
-    leaves, so that check() can render every body without building it. """
-
-    def enter(self, stream):
-        return [f"// enter: {', '.join(r for regs in stream for r in regs)}"]
-
-    def leave(self):
-        return ["// leave"]
-
-    def load_table(self, qreg):
-        return [f"// table: {qreg}"]
-
-    def branch(self, arm, labels):
-        return [f"// branch if {arm}"]
-
-    def jumps(self, arm, labels):
-        return [f"// jumps if {arm}"], []
-
-
-def check():
-    """ Renders every gadget's body, the condition gadgets' included, and
-    checks that each names only the asm operands of BODY_OPERANDS and the
-    registers a body may use, none of V8 to V15, which TCTI expects
-    unchanged, that every branch it makes has a label to go to, and that it
-    reads its "d" register only if reads_d says so. Returns how many
-    gadgets were checked. """
-    h = CheckHarness()
-    allowed = {*h.scratch, h.env, h.retaddr, "x15", "sp", "lr", "xzr"}
-    names = set()
-    for spec in [*specs(), *cond_specs(), *fused_specs()]:
-        assert spec.name not in names, spec.name
-        names.add(spec.name)
-        g = Body(spec, h)
-        BODIES[spec.kind](g, spec)
-        lines = g.lines()
-        if isinstance(spec, Spec):
-            assert ("d" in g.reads) == (spec.reads_d and "d" in spec.words), \
-                spec.name
-            assert (g.table is not None) == spec.has_table, spec.name
-        labels = {line[:-1] for line in lines if re.fullmatch(r"\d+:", line)}
-        for line in lines:
-            if line.startswith("//"):
-                continue
-            for operand in re.findall(r"%\[(\w+)\]", line):
-                assert operand in BODY_OPERANDS, (spec.name, line)
-            # The getpc register may appear, but only as a base address.
-            regs = line.replace(f"[{h.getpc}]", "")
-            for reg in re.findall(r"\b([xw](?:\d+|zr)|sp|lr)\b", regs):
-                assert "x" + reg[1:] in allowed or reg in allowed, \
-                    (spec.name, line)
-            for reg in re.findall(r"(?<![.%])\b[vqdsh](\d+)\b", line):
-                assert not 8 <= int(reg) <= 15, (spec.name, line)
-            for target in re.findall(r"(?<!\.)\b(\d+)[bf]\b", line):
-                assert target in labels, (spec.name, line)
-    return len(names)
-
-
 #
-# TCTI's gadgets, and the translator's table of them.
+# The translator's table.
 #
-
-class TctiHarness(Harness):
-    """ TCTI's streams: tcg_out_rich() writes a gadget's address, then its
-    operand words, in the spec's stream words. The gadget loads the words
-    first, so x28, the return address its slow paths pass or store, points
-    past them. """
-
-    def enter(self, stream):
-        # Each stream word loads into its last word's register. A pair is
-        # then split: SXTW puts the low half in the first word's register,
-        # and ASR #32 leaves the high half in the second's.
-        regs = [words[-1] for words in stream]
-        lines = [f"ldp {a}, {b}, [x28], #16"
-                 for a, b in zip(regs[::2], regs[1::2])]
-        if len(regs) % 2:
-            lines.append(f"ldr {regs[-1]}, [x28], #8")
-        for words in stream:
-            if len(words) == 2:
-                lo, hi = words
-                lines += [f"sxtw {lo}, w{hi[1:]}", f"asr {hi}, {hi}, #32"]
-        return lines
-
-    def leave(self):
-        return ["ldr x27, [x28], #8", "br x27"]
-
-    def load_table(self, qreg):
-        # Once the words are loaded, x28 points at the table, and this load
-        # moves it past. A slow path taken before the load sees x28 still
-        # inside this instruction's stream, as in any other gadget.
-        return [f"ldr {qreg}, [x28], #{TABLE_WORDS * 8}"]
-
-    def branch(self, arm, labels):
-        # tcg_out_rich_br() writes the target after the words. Branching,
-        # rather than a CSEL into x28, lets the gadgets that follow run
-        # ahead on the predicted path instead of waiting for the condition.
-        skip = labels[0]
-        return ["ldr x27, [x28], #8", f"b.{ARM_INVERT[arm]} {skip}f",
-                "mov x28, x27", f"{skip}:"]
-
-    def jumps(self, arm, labels):
-        # tcti_join_rich_br() swaps this gadget in for the jcc or fjcc gadget
-        # when the code at the target and the code after the target word in
-        # the stream both start with an addi_env_goto_tb gadget. This one skips
-        # that gadget's address and does its work for the way it goes, and
-        # each way leaves by a separate branch.
-        taken, past, past_taken = labels[:3]
-        hot = ["ldr x27, [x28], #8", f"b.{arm} {taken}f",
-               "add x28, x28, #8", *self._goto_tb(past)]
-        cold = [f"{taken}:", "add x28, x27, #8", *self._goto_tb(past_taken),
-                *self.leave()]
-        return hot, cold
-
-    def _goto_tb(self, label):
-        """ What tcti-gadget-gen.py's addi_env_goto_tb does after its
-        address: add the immediate to the env slot, then go on at the target
-        word unless an exit is requested, in which case at the exit_tb after
-        it. """
-        env = self.env
-        return ["ldp x1, x2, [x28], #16",
-                f"ldr x3, [{env}, x1]",
-                "add x3, x3, x2",
-                f"str x3, [{env}, x1]",
-                f"ldr w4, [{env}, %[exit_ofs]]",
-                "ldr x27, [x28], #8",
-                f"tbnz w4, #31, {label}f",
-                "mov x28, x27",
-                f"{label}:"]
-
-    def assemble(self, stream, hot, cold, table):
-        # A body with no slow path that leaves x27 and x28 alone, a table
-        # load aside, loads the next gadget's address before its body, as
-        # tcti-gadget-gen.py's simple() does, so the dispatch target is
-        # known sooner. The table load goes first, as the table comes before
-        # that address in the stream.
-        load = hot[table] if table else []
-        rest = hot[:table.start] + hot[table.stop:] if table else hot
-        if cold or any(re.search(r"\b[xw]2[78]\b", line) for line in rest):
-            return super().assemble(stream, hot, cold, table)
-        return [*self.enter(stream), *load, "ldr x27, [x28], #8", *rest,
-                "br x27"]
-
 
 # The ops and forms as the translator names them, in the table's order.
 OP_NAMES = ("add", "sub", "and", "or", "xor", "cmp", "test", "adc", "sbb",
@@ -3521,11 +2974,8 @@ KIND_NAMES = ("alu", "zero", "mov", "lea", "push", "pop", "extend", "unary",
               "cbw", "cwd", "xchg", "leave", "call", "jmp", "ret", "vmov",
               "vfp", "vlane", "vlogic", "vmovd", "vtbl", "vcomi", "vfma",
               "vcmp")
-WORD_NAMES = ("d", "s", "s1", "base", "index", "disp", "seg", "imm", "oi",
-              "tlb", "ccop", "v", "c", "oi2")
-MAX_WORDS = len(WORD_REGS)
-# The stream words of a vtbl gadget's table: its 16 bytes.
-TABLE_WORDS = 2
+WORD_NAMES = ("d", "s", "s1", "base", "index", "disp", "seg", "imm", "ccop",
+              "v", "c", "oi2")
 
 # The gadget source files, split by op or kind so they compile in parallel;
 # "other" takes the ops with no file.
@@ -3543,7 +2993,7 @@ def gadget_file(spec):
     if isinstance(spec, FusedSpec):
         return "fused"
     if isinstance(spec, CondSpec):
-        return "jcc" if spec.kind == "jccgoto" else spec.kind
+        return spec.kind
     name = op_name(spec)
     if spec.kind in ("shift", "mul", "bt"):
         return spec.kind
@@ -3566,55 +3016,7 @@ def table_index(spec, nb_shapes):
     return ((width * nb_shapes + shape) * 2 + spec.seg) * 2 + spec.ordered
 
 
-def write_gadgets(outdir):
-    """ Writes the gadgets, in TCTI's harness, as naked functions, and their
-    table to outdir. """
-    harness = TctiHarness()
-    operands = ", ".join(f'[{k}] "i" ({v})' for k, v in BODY_OPERANDS.items())
-    all_specs = list(specs())
-    conds = list(cond_specs())
-    fused = list(fused_specs())
-
-    files = {}
-    for name in GADGET_FILES:
-        f = open(os.path.join(outdir, f"rcg_gadgets_{name}.c"), "w")
-        print("/* Automatically generated by rcg-gen.py. Do not edit. */\n",
-              file=f)
-        print('#include "qemu/osdep.h"', file=f)
-        print('#include "cpu.h"', file=f)
-        print('#include "fpu/softfloat.h"', file=f)
-        print('#include "tcti-gadget-defs.h"\n', file=f)
-        files[name] = f
-
-    instructions = 0
-    for spec in all_specs + conds + fused:
-        f = files[gadget_file(spec)]
-        lines = body(spec, harness)
-        instructions += sum(1 for line in lines
-                            if not line.endswith(":") and
-                            not line.startswith("."))
-        print(f"void rcg_gadget_{spec.name}(void);", file=f)
-        print(f"__attribute__((naked)) void rcg_gadget_{spec.name}(void)",
-              file=f)
-        print("{\n    asm(", file=f)
-        for line in lines:
-            print(f'        "{line}\\n"', file=f)
-        print(f"        :: {operands});\n}}\n", file=f)
-    for f in files.values():
-        f.close()
-
-    with open(os.path.join(outdir, "rcg-table.c.inc"), "w") as out:
-        write_table(all_specs, out)
-        write_cond_table(conds, out)
-        write_fused_table(fused, out)
-
-    sys.stderr.write(f"RCG: {len(all_specs) + len(conds) + len(fused)} "
-                     f"gadgets with "
-                     f"{instructions} "
-                     f"instructions (~{instructions * 4 // 1024} KiB).\n")
-
-
-def write_cond_table(conds, out):
+def write_cond_table(target, conds, out):
     """ The condition gadgets, by the lazy-flags state they read
     (RCG_CC_*), their condition (the opcode's low four bits), and for CMOVcc
     the width as a MemOp. """
@@ -3626,41 +3028,19 @@ def write_cond_table(conds, out):
     for cls, width in classes:
         p(f"    RCG_CC_{cc_name(cls, width).upper()},")
     p("    RCG_NB_CC,\n};\n")
-    for spec in conds:
-        p(f"void rcg_gadget_{spec.name}(void);")
-    p("")
     index = {c: i for i, c in enumerate(classes)}
-
-    def entry(spec):
-        return f"rcg_gadget_{spec.name}"
-
-    p("static const void *const rcg_jcc[RCG_NB_CC][16] = {")
-    for spec in conds:
-        if spec.kind == "jcc":
-            p(f"    [{index[(spec.cls, spec.cc_width)]}][{spec.cond}] = "
-              f"{entry(spec)},")
-    p("};\n")
-    p("static const void *const rcg_jccgoto[RCG_NB_CC][16] = {")
-    for spec in conds:
-        if spec.kind == "jccgoto":
-            p(f"    [{index[(spec.cls, spec.cc_width)]}][{spec.cond}] = "
-              f"{entry(spec)},")
-    p("};\n")
-    p("static const void *const rcg_setcc[RCG_NB_CC][16] = {")
-    for spec in conds:
-        if spec.kind == "setcc":
-            p(f"    [{index[(spec.cls, spec.cc_width)]}][{spec.cond}] = "
-              f"{entry(spec)},")
-    p("};\n")
-    p("static const void *const rcg_cmov[MO_64 + 1][RCG_NB_CC][16] = {")
-    for spec in conds:
-        if spec.kind == "cmov":
-            p(f"    [{MO[spec.cmov_width]}][{index[(spec.cls, spec.cc_width)]}]"
-              f"[{spec.cond}] = {entry(spec)},")
-    p("};")
+    for kind in ("jcc", "setcc", "cmov"):
+        widths = "[MO_64 + 1]" if kind == "cmov" else ""
+        p(f"static const RCGGadget rcg_{kind}{widths}[RCG_NB_CC][16] = {{")
+        for spec in conds:
+            if spec.kind == kind:
+                width = f"[{MO[spec.cmov_width]}]" if spec.cmov_width else ""
+                p(f"    {width}[{index[(spec.cls, spec.cc_width)]}]"
+                  f"[{spec.cond}] = {target.table_entry(spec)},")
+        p("};\n")
 
 
-def write_fused_table(fused, out):
+def write_fused_table(target, fused, out):
     """ The fused gadgets, by setter (rcg_fused_setter, in fused_setters()'s
     order) and the Jcc's condition. """
     p = lambda *a: print(*a, file=out)
@@ -3668,44 +3048,22 @@ def write_fused_table(fused, out):
     index = {spec.name: i for i, spec in enumerate(setters)}
     p("\n/* The gadgets a Jcc right after them can join: fused_setters(). */")
     p(f"#define RCG_NB_FUSED {len(setters)}\n")
-    for spec in fused:
-        p(f"void rcg_gadget_{spec.name}(void);")
-    p("")
     p("static const void *const rcg_fused_setter[RCG_NB_FUSED] = {")
     for spec in setters:
         p(f"    rcg_gadget_{spec.name},")
     p("};\n")
-    for kind in ("fjcc", "fjccgoto"):
-        p(f"static const void *const rcg_{kind}[RCG_NB_FUSED][16] = {{")
-        for spec in fused:
-            if spec.kind == kind:
-                p(f"    [{index[spec.setter.name]}][{spec.cond}] = "
-                  f"rcg_gadget_{spec.name},")
-        p("};\n")
+    p("static const RCGGadget rcg_fjcc[RCG_NB_FUSED][16] = {")
+    for spec in fused:
+        p(f"    [{index[spec.setter.name]}][{spec.cond}] = "
+          f"{target.table_entry(spec)},")
+    p("};\n")
 
 
-def write_table(all_specs, out):
+def write_table(target, all_specs, out):
     """ The translator's gadget table, by op, form, width, shape, segment
     base and memory order, with each gadget's words and each op's lazy-flags
     facts. """
     p = lambda *a: print(*a, file=out)
-    p("/* Automatically generated by rcg-gen.py. Do not edit. */\n")
-    p("/* What the bodies assume of QEMU's definitions. */")
-    for assumption in BODY_ASSUMPTIONS:
-        p(f"QEMU_BUILD_BUG_ON({assumption});")
-    p("")
-    p("enum {")
-    p("    RCG_W_END,")
-    for w in WORD_NAMES:
-        p(f"    RCG_W_{w.upper()},")
-    p("};")
-    p(f"#define RCG_MAX_WORDS {MAX_WORDS}")
-    p(f"#define RCG_TABLE_WORDS {TABLE_WORDS}\n")
-    p("/* Whether a word always fits in 32 bits, signed: rcg_pack_words(). */")
-    p("static inline bool rcg_word_narrow(uint8_t w)\n{\n    switch (w) {")
-    for w in NARROW_WORDS:
-        p(f"    case RCG_W_{w.upper()}:")
-    p("        return true;\n    default:\n        return false;\n    }\n}\n")
     p("typedef enum RCGOp {")
     for name in OP_NAMES:
         p(f"    RCG_OP_{name.upper()},")
@@ -3719,15 +3077,6 @@ def write_table(all_specs, out):
     for name in EA_SHAPES:
         p(f"    RCG_EA_{name.upper()},")
     p("    RCG_NB_SHAPES,\n} RCGShape;\n")
-    p("typedef struct RCGGadget {")
-    p("    const void *gadget;")
-    p("    uint8_t words[RCG_MAX_WORDS];")
-    p("} RCGGadget;\n")
-    p("/* What an op and form's gadgets do to guest memory. */")
-    p("enum {")
-    p("    RCG_LOAD = 1,")
-    p("    RCG_STORE = 2,")
-    p("};\n")
     p("/*")
     p(" * An op and form's gadgets, indexed [width][shape][seg][ordered], the")
     p(" * width as a MemOp; one shape where there is no memory operand.")
@@ -3793,10 +3142,6 @@ def write_table(all_specs, out):
     p("    bool raises;")
     p("} RCGFacts;\n")
 
-    for spec in all_specs:
-        p(f"void rcg_gadget_{spec.name}(void);")
-    p("")
-
     slots = {}
     for spec in all_specs:
         slots.setdefault((op_name(spec), spec.form), []).append(spec)
@@ -3807,7 +3152,6 @@ def write_table(all_specs, out):
         sizes[op, form] = nb_widths, nb_shapes
         entries = [None] * (nb_widths * nb_shapes * 4)
         for spec in group:
-            assert spec.accesses_memory == (spec.loads or spec.stores)
             entries[table_index(spec, nb_shapes)] = spec
         # The translator reads these per op and form.
         kinds = {(spec.loads, spec.stores) for spec in group}
@@ -3822,8 +3166,7 @@ def write_table(all_specs, out):
         p(f"static const RCGGadget rcg_{op}_{form}[{len(entries)}] = {{")
         for i, spec in enumerate(entries):
             if spec:
-                words = ", ".join(f"RCG_W_{w.upper()}" for w in spec.words)
-                p(f"    [{i}] = {{ rcg_gadget_{spec.name}, {{ {words} }} }},")
+                p(f"    [{i}] = {target.table_entry(spec)},")
         p("};\n")
 
     p("static const RCGSlot rcg_slots[RCG_NB_OPS][RCG_NB_FORMS] = {")
@@ -3875,6 +3218,58 @@ def write_table(all_specs, out):
               (str(f).lower() if isinstance(f, bool) else str(f)) + ",")
         p("    },")
     p("};")
+
+
+class X86(rcg.Target):
+    """ The gadgets of an x86 target. """
+
+    files = GADGET_FILES
+    includes = ("cpu.h", "fpu/softfloat.h")
+    operands = OPERANDS
+    assumptions = ASSUMPTIONS
+    body_class = Body
+    word_names = WORD_NAMES
+    narrow = NARROW_WORDS
+
+    def gadgets(self):
+        yield from specs()
+        yield from cond_specs()
+        yield from fused_specs()
+
+    def write(self, g):
+        BODIES[g.spec.kind](g, g.spec)
+
+    def file(self, spec):
+        return gadget_file(spec)
+
+    def check_body(self, g):
+        # A gadget reads its "d" register only if reads_d says so.
+        spec = g.spec
+        if isinstance(spec, Spec):
+            assert ("d" in g.reads) == (spec.reads_d and "d" in spec.words), \
+                spec.name
+
+    def write_table(self, out):
+        write_table(self, list(specs()), out)
+        write_cond_table(self, list(cond_specs()), out)
+        write_fused_table(self, list(fused_specs()), out)
+
+    def check_picked(self, picked):
+        """ Checks that a Jcc right after a setter it can join took a fused
+        gadget, which the tests' hashes cannot show. """
+        # What a setter's Jcc would be called. A Jcc of another state ran
+        # after a TCG instruction, which the trace does not show, set the
+        # flags again.
+        setters = {spec.name: ("jcc_" +
+                               ("sub" if spec.op.cc == "SUB" else "logic") +
+                               f"{spec.width}_")
+                   for spec in fused_setters()}
+        unjoined = {(a, b) for a, b in zip(picked, picked[1:])
+                    if a in setters and b.startswith(setters[a])}
+        for setter, jcc in sorted(unjoined):
+            print(f"not joined: rcg_gadget_{setter}, then rcg_gadget_{jcc}",
+                  file=sys.stderr)
+        return not unjoined
 
 
 #
@@ -6133,34 +5528,28 @@ def write_cases(cases, out, prefix, faults=False):
     cases. faults adds the functions of RCG_ADC_CASE() and RCG_STC_CASE(),
     which rcg-faults runs: the instruction after an ADC and after an STC.
     """
-    cases = list(cases)
-    print("/* Automatically generated by rcg-gen.py. Do not edit. */\n",
-          file=out)
-    for i, c in enumerate(cases):
-        print(f'RCG_CASE({prefix}{i}, "{assembly(c.insn)}", {int(c.xmm)}, '
-              f'{int(c.ymm)})', file=out)
+    def macros(c, name):
+        args = f'({name}, "{assembly(c.insn)}", {int(c.xmm)}, {int(c.ymm)})'
+        yield "RCG_CASE" + args
         if faults:
-            print(f'RCG_ADC_CASE({prefix}{i}, "{assembly(c.insn)}", {int(c.xmm)}, '
-                  f'{int(c.ymm)})', file=out)
-            print(f'RCG_STC_CASE({prefix}{i}, "{assembly(c.insn)}", {int(c.xmm)}, '
-                  f'{int(c.ymm)})', file=out)
-    print(f"\nstatic const struct rcg_case {prefix}cases[] = {{", file=out)
-    for i, c in enumerate(cases):
-        name = f"{prefix}{i}"
+            yield "RCG_ADC_CASE" + args
+            yield "RCG_STC_CASE" + args
+
+    def entry(c, name):
         if faults:
             fn_more = (f"{name}_adc, {name}_adc_insn, {name}_adc_end, "
-                      f"{name}_stc, {name}_stc_insn, {name}_stc_end")
+                       f"{name}_stc, {name}_stc_insn, {name}_stc_end")
         else:
             fn_more = "NULL, NULL, NULL, NULL, NULL, NULL"
-        print(f'    {{ "{c.insn}", {name}, {name}_insn, {name}_end, '
-              f'{name}_sub, {name}_sub_insn, {name}_sub_end, {fn_more}, '
-              f'{c.width}, {c.a}, {c.b}, {int(c.mem)}, {c.base}, '
-              f'{c.index}, {c.base_value:#x}, {c.index_value}, '
-              f'{int(c.stack)}, {int(c.writes)}, {c.operand:#x}, {c.rsp:#x}, '
-              f'{c.moved}, {c.target}, {int(c.xmm)}, {int(c.aligned)}, '
-              f'{c.store_offset}, {int(c.ymm)} }},',
-              file=out)
-    print("};", file=out)
+        return (f'"{c.insn}", {name}, {name}_insn, {name}_end, '
+                f'{name}_sub, {name}_sub_insn, {name}_sub_end, {fn_more}, '
+                f'{c.width}, {c.a}, {c.b}, {int(c.mem)}, {c.base}, '
+                f'{c.index}, {c.base_value:#x}, {c.index_value}, '
+                f'{int(c.stack)}, {int(c.writes)}, {c.operand:#x}, '
+                f'{c.rsp:#x}, {c.moved}, {c.target}, {int(c.xmm)}, '
+                f'{int(c.aligned)}, {c.store_offset}, {int(c.ymm)}')
+
+    rcg.write_cases(cases, out, prefix, macros, entry)
 
 
 def jcc_cases():
@@ -6176,116 +5565,14 @@ def jcc_fault_cases():
             if re.search(r"(^|; )j[a-z]+ 1f; mov ecx, 1; 1:$", c.insn))
 
 
-def check_coverage(order, nm, traces):
-    """ Checks that the rcg_insn and rcg_jumps trace events in traces, from
-    runs of QEMU's x86_64 system emulator, took every gadget that the
-    translator or TCTI can pick under order: "ordered" where
-    tcg_ldst_ordered() holds, which picks the ordered twins, else "plain".
-    nm is nm's listing of that
-    QEMU, from which each trace's ASLR slide is found. The events come at
-    translation, so this says that each gadget was picked, not that it
-    ran. Also checks that a Jcc right after a setter it can join took a
-    fused gadget, which the tests' hashes cannot show. Returns whether both
-    hold. """
-    names = {}
-    for line in open(nm):
-        parts = line.split()
-        if len(parts) == 3 and parts[2].lstrip("_").startswith("rcg_gadget_"):
-            names[int(parts[0], 16)] = parts[2].lstrip("_")[11:]
-    taken = set()
-    # What a setter's Jcc would be called. A Jcc of another state ran after
-    # a TCG instruction, which the trace does not show, set the flags again.
-    setters = {spec.name: (f"jcc_{'sub' if spec.op.cc == 'SUB' else 'logic'}"
-                           f"{spec.width}_")
-               for spec in fused_setters()}
-    unjoined = set()
-    for path in traces:
-        picked = []
-        for line in open(path):
-            m = re.search(r"rcg_(?:insn pc 0x[0-9a-f]+|jumps) gadget "
-                          r"(0x[0-9a-f]+)", line)
-            if m:
-                picked.append(int(m.group(1), 16))
-        seen = set(picked)
-        if not seen:
-            continue
-        # The one slide, a whole number of 16 KiB pages, that puts every
-        # gadget taken on a gadget.
-        first = min(seen)
-        slides = [s for s in (first - a for a in names) if s % 0x4000 == 0
-                  and all(g - s in names for g in seen)]
-        if len(slides) != 1:
-            print(f"{path}: cannot place the gadgets taken", file=sys.stderr)
-            return False
-        taken |= {names[g - slides[0]] for g in seen}
-        gadgets = [names[g - slides[0]] for g in picked]
-        unjoined |= {(a, b) for a, b in zip(gadgets, gadgets[1:])
-                     if a in setters and b.startswith(setters[a])}
-
-    want = {spec.name
-            for spec in [*specs(), *cond_specs(), *fused_specs()]
-            if (spec.ordered == (order == "ordered") or
-                not getattr(spec, "accesses_memory", False))}
-    missed = sorted(want - taken)
-    for name in missed:
-        print(f"never taken: rcg_gadget_{name}", file=sys.stderr)
-    print(f"RCG: {len(want) - len(missed)} of {len(want)} {order} gadgets "
-          f"taken", file=sys.stderr)
-    for setter, jcc in sorted(unjoined):
-        print(f"not joined: rcg_gadget_{setter}, then rcg_gadget_{jcc}",
-              file=sys.stderr)
-    return not missed and not unjoined
-
-
-def main():
-    parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
-    parser.add_argument("--insn-tests", metavar="FILE",
-                        help="write rcg-insns.c's cases to FILE")
-    parser.add_argument("--jcc-tests", metavar="FILE",
-                        help="write rcg-jcc.c's cases to FILE")
-    parser.add_argument("--jcc-fault-tests", metavar="FILE",
-                        help="write rcg-faults-jcc's cases to FILE")
-    parser.add_argument("--fault-tests", metavar="FILE",
-                        help="write rcg-faults.c's cases to FILE")
-    parser.add_argument("--check", action="store_true",
-                        help="render every gadget's body and check it")
-    parser.add_argument("--gadgets", metavar="DIR",
-                        help="write the gadgets for TCTI and their table "
-                             "to DIR")
-    parser.add_argument("--coverage", nargs="+", metavar="ARG",
-                        help="ORDER NM TRACE...: check that the traces "
-                             "took every gadget for ORDER (ordered or "
-                             "plain)")
-    args = parser.parse_args()
-    if not (args.insn_tests or args.jcc_tests or args.fault_tests or
-            args.jcc_fault_tests or args.check or args.gadgets or
-            args.coverage):
-        parser.error("nothing to do")
-    if args.coverage and (len(args.coverage) < 3 or
-                          args.coverage[0] not in ("ordered", "plain")):
-        parser.error("--coverage takes ordered|plain NM TRACE...")
-
-    if args.check:
-        check()
-    if args.gadgets:
-        write_gadgets(args.gadgets)
-    if args.insn_tests:
-        with open(args.insn_tests, "w") as out:
-            write_cases(insn_cases(), out, "rcg_insn_")
-    if args.jcc_tests:
-        with open(args.jcc_tests, "w") as out:
-            write_cases(jcc_cases(), out, "rcg_insn_")
-    if args.fault_tests:
-        with open(args.fault_tests, "w") as out:
-            write_cases(fault_cases(), out, "rcg_fault_", faults=True)
-    if args.jcc_fault_tests:
-        with open(args.jcc_fault_tests, "w") as out:
-            write_cases(jcc_fault_cases(), out, "rcg_fault_", faults=True)
-    if args.coverage:
-        order, nm, *traces = args.coverage
-        if not check_coverage(order, nm, traces):
-            sys.exit(1)
-
+X86.tests = {
+    "insns": lambda out: write_cases(insn_cases(), out, "rcg_insn_"),
+    "jcc": lambda out: write_cases(jcc_cases(), out, "rcg_insn_"),
+    "faults": lambda out: write_cases(fault_cases(), out, "rcg_fault_",
+                                      faults=True),
+    "faults-jcc": lambda out: write_cases(jcc_fault_cases(), out,
+                                          "rcg_fault_", faults=True),
+}
 
 if __name__ == "__main__":
-    main()
+    rcg.main(X86(), __doc__)
