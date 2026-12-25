@@ -120,6 +120,69 @@ tests += {
   }
 }
 
+# RCG runs instructions as gadgets under TCTI, so these tests need a build with
+# it. What the gadgets do must be what TCG does without them.
+if get_option('tcg_threaded_interpreter')
+  # The tests spend their time in the guest, so optimize them. Where one runs at
+  # EL2, the MMU is off, and misaligned accesses fault.
+  rcg_cflags = [cflags, '-O2', '-mstrict-align']
+  prog_rcg_diff = find_program('../../scripts/rcg-diff.sh')
+  # rcg-diff.sh compares what they print.
+  rcg_base_args = ['-serial', 'none', '-chardev', 'stdio,id=stdio0',
+                   '-semihosting-config', 'enable=on,chardev=stdio0',
+                   qemu_base_args]
+
+  # A CPU that all gadgets are for but the atomics, and one with every feature.
+  foreach suffix, cpu : {'': 'cortex-a72', '-max': 'max'}
+    rcg_qemu_args = ['-accel', 'tcg', '-M', 'virt', '-cpu', cpu, rcg_base_args]
+    foreach name : ['rcg-insns', 'rcg-random', 'rcg-programs', 'rcg-faults',
+                    'rcg-branches']
+      setup = {
+        'qemu_args': rcg_qemu_args,
+        'wrapper': [prog_rcg_diff],
+        'timeout': 2400,
+      }
+      if suffix == ''
+        setup += {'cflags': rcg_cflags}
+      else
+        setup += {'test_name': name + suffix}
+      endif
+      tests += {name + '.c': setup}
+    endforeach
+  endforeach
+
+  # Atomics have other gadgets where another CPU can run at the same time.
+  tests += {
+    'rcg-insns.c': {
+      'test_name': 'rcg-insns-smp',
+      'qemu_args': ['-accel', 'tcg', '-M', 'virt', '-cpu', 'max', '-smp', '2',
+                    rcg_base_args],
+      'wrapper': [prog_rcg_diff],
+      'timeout': 2400,
+    },
+  }
+
+  # TCTI swaps in another gadget where both ways of a branch end in a goto_tb;
+  # without chaining, the plain ones run. At EL2, addresses have one range.
+  tests += {
+    'rcg-branches.c': {
+      'test_name': 'rcg-branches-nochain',
+      'qemu_args': ['-d', 'nochain', '-accel', 'tcg', '-M', 'virt',
+                    '-cpu', 'cortex-a72', rcg_base_args],
+      'wrapper': [prog_rcg_diff],
+    },
+  }
+  tests += {
+    'rcg-branches.c': {
+      'test_name': 'rcg-branches-el2',
+      'qemu_args': ['-accel', 'tcg', '-M', 'virt,virtualization=on',
+                    '-cpu', 'cortex-a72',
+                    '-semihosting-config', 'arg=2', rcg_base_args],
+      'wrapper': [prog_rcg_diff],
+    },
+  }
+endif
+
 if 'qemu-system-aarch64' in emulators
   tcg_tests += {
     'aarch64-softmmu': {
