@@ -874,6 +874,7 @@ enum {
     HFLAGS_PMC_OTHER = 18, /* PMC other than PMC5-6 is enabled */
     HFLAGS_INSN_CNT = 19, /* PMU instruction count enabled */
     HFLAGS_BHRB_ENABLE = 20, /* Summary flag for enabling BHRB */
+    HFLAGS_FP_HOST = 21, /* FPSCR state allows FP on the host's FPU */
     HFLAGS_VSX = 23, /* MSR_VSX if cpu has VSX */
     HFLAGS_VR = 25,  /* MSR_VR if cpu has VRE */
 
@@ -1279,6 +1280,52 @@ DEXCR_ASPECT(PHIE, 6)
 #define BHRB_MAX_NUM_ENTRIES_LOG2 (5)
 #define BHRB_MAX_NUM_ENTRIES      (1 << BHRB_MAX_NUM_ENTRIES_LOG2)
 
+/*
+ * FP instructions which run on the host's FPU leave the update of FPSCR for
+ * later: they record here what they did, and ppc_fpscr_sync() works out
+ * FPSCR when something needs it.  Each instruction overwrites the record of
+ * the one before, as it would overwrite the bits in FPSCR.
+ */
+typedef enum PPCDeferredFpOp {
+    PPC_FP_NONE,
+    PPC_FP_FADD,
+    PPC_FP_FSUB,
+    PPC_FP_FMUL,
+    PPC_FP_FDIV,
+    PPC_FP_FMADD,
+    PPC_FP_FMSUB,
+    PPC_FP_FNMADD,
+    PPC_FP_FNMSUB,
+    PPC_FP_FADDS,
+    PPC_FP_FSUBS,
+    PPC_FP_FMULS,
+    PPC_FP_FDIVS,
+    PPC_FP_FMADDS,
+    PPC_FP_FMSUBS,
+    PPC_FP_FNMADDS,
+    PPC_FP_FNMSUBS,
+    PPC_FP_FRSP,
+    PPC_FP_FRES,
+    PPC_FP_FRSQRTE,
+} PPCDeferredFpOp;
+
+typedef struct PPCDeferredFp {
+    uint64_t a, b, c;           /* the operands, a * b + c for fmadd */
+    uint64_t scratch;           /* moves values between host registers */
+    union {
+        uint32_t word;          /* 0: nothing is pending */
+        struct {
+            uint8_t op;         /* PPCDeferredFpOp: sets FPRF and FI */
+            uint8_t unused;
+            /* Later instructions which replace a part of that */
+            uint8_t fpcc;       /* PPC_FP_VALID | new FPCC, or 0 */
+            uint8_t fi;         /* PPC_FP_VALID | new FI, or 0 */
+        };
+    };
+} PPCDeferredFp;
+
+#define PPC_FP_VALID 0x10
+
 struct CPUArchState {
     /* Most commonly used resources during translated code execution first */
     target_ulong gpr[32];  /* general purpose registers */
@@ -1318,6 +1365,8 @@ struct CPUArchState {
     ppc_vsr_t vsr[64] QEMU_ALIGNED(16);
     /* Non-zero if and only if VSCR_SAT should be set */
     ppc_vsr_t vscr_sat QEMU_ALIGNED(16);
+
+    PPCDeferredFp fp_deferred;
 
     /* when a memory exception occurs, the access type is stored here */
     int access_type;
@@ -1714,6 +1763,18 @@ void cpu_ppc_set_1lpar(PowerPCCPU *cpu);
 #endif
 
 void ppc_store_fpscr(CPUPPCState *env, target_ulong val);
+
+void ppc_fpscr_sync_slow(CPUPPCState *env);
+
+/* Bring env->fpscr up to date, see PPCDeferredFp. */
+static inline void ppc_fpscr_sync(CPUPPCState *env)
+{
+#if defined(CONFIG_TCG) && !defined(CONFIG_USER_ONLY)
+    if (unlikely(env->fp_deferred.word)) {
+        ppc_fpscr_sync_slow(env);
+    }
+#endif
+}
 void helper_hfscr_facility_check(CPUPPCState *env, uint32_t bit,
                                  const char *caller, uint32_t cause);
 

@@ -29,14 +29,419 @@ static void gen_set_cr1_from_fpscr(DisasContext *ctx)
 }
 #endif
 
+/***                    Floating-Point on the host's FPU                   ***/
+
+/*
+ * With HFLAGS_FP_HOST the common instructions run on the host's FPU, and
+ * record what they did in env->fp_deferred instead of updating FPSCR.
+ *
+ * The host gives the result that softfloat gives, and there is nothing to
+ * tell FPSCR but FPRF and FI, for every normal result.  Any other result
+ * takes a slow path after the end of the TB: NaNs, infinities and what may
+ * have been tiny before rounding.  The slow paths leave the TB for the next
+ * instruction, as a label within the TB would make TCG forget all it keeps in
+ * registers.  They cannot raise an exception.
+ */
+
+/* Twice the bits of a double, which drops the sign, for some limits */
+#define FP_2X_INF       (0x7ffull << 53)
+#define FP_2X_MIN       (0x001ull << 53)        /* smallest normal double */
+#define FP_2X_MIN_S     (0x381ull << 53)        /* smallest normal single */
+#define FP_2X_MAX_S     ((0x47full << 53) - (1ull << 30)) /* largest single */
+
+static bool can_use_host_fp(DisasContext *ctx, uint32_t hflags)
+{
+#ifndef CONFIG_USER_ONLY
+    return !(ctx->insns_flags2 & PPC2_VSX)
+        && tcg_can_emit_vec_op(INDEX_op_fp2_vec, TCG_TYPE_V64, MO_64) > 0
+        /* What follows cannot leave a TB early. */
+        && !(hflags & ((1 << HFLAGS_SE) | (1 << HFLAGS_BE) |
+                       (1 << HFLAGS_INSN_CNT)))
+        && !(tb_cflags(ctx->base.tb) & CF_USE_ICOUNT);
+#else
+    return false;
+#endif
+}
+
+/*
+ * FPSCR may have changed so that HFLAGS_FP_HOST did: look up the next TB.
+ * This must not be left out if the flag was set.
+ */
+static void gen_fpscr_written(DisasContext *ctx)
+{
+    bool was_set = ctx->base.tb->flags & (1 << HFLAGS_FP_HOST);
+
+    if ((was_set || ctx->fp_host_cvt) && ctx->base.is_jmp == DISAS_NEXT) {
+        ctx->base.is_jmp = DISAS_CHAIN_UPDATE;
+    }
+}
+
+#ifndef CONFIG_USER_ONLY
+#define FP_DEFERRED(F) offsetof(CPUPPCState, fp_deferred.F)
+
+static TCGLabel *gen_fp_slow_path(DisasContext *ctx,
+                                  void (*gen)(DisasContext *,
+                                              const HostFpSlowPath *))
+{
+    HostFpSlowPath *sp = tcg_malloc(sizeof(*sp));
+
+    sp->label = gen_new_label();
+    sp->gen = gen;
+    sp->opcode = ctx->opcode;
+    sp->nip = ctx->base.pc_next;
+    QSIMPLEQ_INSERT_TAIL(&ctx->fp_slow_paths, sp, next);
+    return sp->label;
+}
+
+/* Set FPR regno, on a CPU without VSX, where it is all of the register. */
+static void set_fpr_vec(int regno, TCGv_vec src)
+{
+    tcg_gen_st_vec(src, tcg_env, fpr_offset(regno));
+}
+
+static TCGv_vec get_fpr_vec(int regno)
+{
+    TCGv_vec t = tcg_temp_new_vec(TCG_TYPE_V64);
+
+    tcg_gen_ld_vec(t, tcg_env, fpr_offset(regno));
+    return t;
+}
+
+static TCGv_i64 host_fp_bits(TCGv_vec src)
+{
+    TCGv_i64 t = tcg_temp_new_i64();
+
+    tcg_gen_st_vec(src, tcg_env, FP_DEFERRED(scratch));
+    tcg_gen_ld_i64(t, tcg_env, FP_DEFERRED(scratch));
+    return t;
+}
+
+/* The operands are in fp_deferred. */
+static void gen_defer_fpscr(PPCDeferredFpOp op)
+{
+    tcg_gen_st_i32(tcg_constant_i32(HOST_BIG_ENDIAN ? op << 24 : op),
+                   tcg_env, FP_DEFERRED(word));
+}
+
+/* Go to the slow path unless min < 2 * |bits| < max, for the limits above. */
+static void gen_fp_check_range(TCGv_i64 bits, uint64_t min, uint64_t max,
+                               TCGLabel *slow)
+{
+    TCGv_i64 t = tcg_temp_new_i64();
+
+    tcg_gen_shli_i64(t, bits, 1);
+    tcg_gen_subi_i64(t, t, min + 1);
+    tcg_gen_brcondi_i64(TCG_COND_GEU, t, max - min - 1, slow);
+}
+
+/*
+ * Round a double, which is itself rounded, to single, and return it as a
+ * double.  Rounding twice gives what rounding once gives, except when the
+ * first rounding ends half way between two singles: only the slow path knows
+ * on which side of it the exact value was.
+ */
+static TCGv_vec gen_fp_round_single(TCGv_vec src, TCGLabel *slow)
+{
+    TCGv_vec r = tcg_temp_new_vec(TCG_TYPE_V64);
+    TCGv_i64 bits = host_fp_bits(src);
+    TCGv_i64 t = tcg_temp_new_i64();
+
+    gen_fp_check_range(bits, FP_2X_MIN_S, FP_2X_MAX_S + 1, slow);
+    tcg_gen_shli_i64(t, bits, 64 - 29);
+    tcg_gen_brcondi_i64(TCG_COND_EQ, t, INT64_MIN, slow);
+    tcg_gen_fp1_vec(TCG_FP_F64_TO_F32, MO_64, r, src);
+    tcg_gen_fp1_vec(TCG_FP_F32_TO_F64, MO_64, r, r);
+    return r;
+}
+
+static void gen_fp_host_slow(DisasContext *ctx, const HostFpSlowPath *sp)
+{
+    uint32_t opcode = sp->opcode;
+    TCGv_i64 t = tcg_temp_new_i64();
+
+    gen_helper_fp_host_slow(t, tcg_env);
+    set_fpr(rD(opcode), t);
+    if (Rc(opcode)) {
+        gen_set_cr1_from_fpscr(ctx);
+    }
+}
+
+static TCGv_vec fp_one_vec(void)
+{
+    return tcg_constant_vec(TCG_TYPE_V64, MO_64, 0x3ffull << 52);
+}
+
+/* frt = a op b, or a * b + c */
+static void gen_fp_host(DisasContext *ctx, PPCDeferredFpOp op,
+                        int frt, int fra, int frb, int frc)
+{
+    TCGLabel *slow = gen_fp_slow_path(ctx, gen_fp_host_slow);
+    bool single = op >= PPC_FP_FADDS;
+    bool is_madd = false;
+    TCGv_vec r = tcg_temp_new_vec(TCG_TYPE_V64);
+    TCGv_vec a = get_fpr_vec(fra), b = NULL, c;
+
+    tcg_gen_st_vec(a, tcg_env, FP_DEFERRED(a));
+    if (op != PPC_FP_FRSP && op != PPC_FP_FRES) {
+        b = get_fpr_vec(frb);
+        tcg_gen_st_vec(b, tcg_env, FP_DEFERRED(b));
+    }
+    gen_defer_fpscr(op);
+
+    switch (op) {
+    case PPC_FP_FADD:
+    case PPC_FP_FADDS:
+        tcg_gen_fp2_vec(TCG_FP_ADD, MO_64, r, a, b);
+        break;
+    case PPC_FP_FSUB:
+    case PPC_FP_FSUBS:
+        tcg_gen_fp2_vec(TCG_FP_SUB, MO_64, r, a, b);
+        break;
+    case PPC_FP_FMUL:
+    case PPC_FP_FMULS:
+        tcg_gen_fp2_vec(TCG_FP_MUL, MO_64, r, a, b);
+        break;
+    case PPC_FP_FDIV:
+    case PPC_FP_FDIVS:
+        tcg_gen_fp2_vec(TCG_FP_DIV, MO_64, r, a, b);
+        break;
+    case PPC_FP_FRSP:
+        r = a;
+        break;
+    case PPC_FP_FRES:
+        tcg_gen_fp2_vec(TCG_FP_DIV, MO_64, r, fp_one_vec(), a);
+        break;
+    default:
+        is_madd = true;
+        break;
+    }
+    if (is_madd) {
+        static const uint8_t madd_flags[4] = {
+            0, TCG_FP_NEG_C, TCG_FP_NEG_RESULT,
+            TCG_FP_NEG_C | TCG_FP_NEG_RESULT,
+        };
+        int i = op - (single ? PPC_FP_FMADDS : PPC_FP_FMADD);
+
+        c = get_fpr_vec(frc);
+        tcg_gen_st_vec(c, tcg_env, FP_DEFERRED(c));
+        tcg_gen_fpmadd_vec(madd_flags[i], MO_64, r, a, b, c);
+    }
+
+    if (single) {
+        r = gen_fp_round_single(r, slow);
+    } else if (op == PPC_FP_FADD || op == PPC_FP_FSUB) {
+        /* A tiny sum is exact, and so are zeros. */
+        TCGv_i64 t = tcg_temp_new_i64();
+
+        tcg_gen_shli_i64(t, host_fp_bits(r), 1);
+        tcg_gen_brcondi_i64(TCG_COND_GEU, t, FP_2X_INF, slow);
+    } else {
+        gen_fp_check_range(host_fp_bits(r), FP_2X_MIN, FP_2X_INF, slow);
+    }
+    set_fpr_vec(frt, r);
+    if (Rc(ctx->opcode)) {
+        gen_set_cr1_from_fpscr(ctx);
+    }
+}
+
+/* 1 / sqrt(b), rounded twice as in the helper */
+static void gen_fp_host_frsqrte(DisasContext *ctx, int frt, int frb)
+{
+    TCGLabel *slow = gen_fp_slow_path(ctx, gen_fp_host_slow);
+    TCGv_vec r = tcg_temp_new_vec(TCG_TYPE_V64);
+    TCGv_vec b = get_fpr_vec(frb);
+    TCGv_i64 t = tcg_temp_new_i64();
+
+    tcg_gen_st_vec(b, tcg_env, FP_DEFERRED(a));
+    gen_defer_fpscr(PPC_FP_FRSQRTE);
+
+    /* Any b with 0 < b < infinity gives a normal result. */
+    get_fpr(t, frb);
+    tcg_gen_subi_i64(t, t, 1);
+    tcg_gen_brcondi_i64(TCG_COND_GEU, t, (FP_2X_INF >> 1) - 1, slow);
+    tcg_gen_fp1_vec(TCG_FP_SQRT, MO_64, r, b);
+    tcg_gen_fp2_vec(TCG_FP_DIV, MO_64, r, fp_one_vec(), r);
+    set_fpr_vec(frt, r);
+    if (Rc(ctx->opcode)) {
+        gen_set_cr1_from_fpscr(ctx);
+    }
+}
+
+static void gen_fp_host_slow_cmp(DisasContext *ctx, const HostFpSlowPath *sp)
+{
+    uint32_t opcode = sp->opcode;
+    TCGv_i64 a = tcg_temp_new_i64(), b = tcg_temp_new_i64();
+    TCGv_i32 crf = tcg_constant_i32(crfD(opcode));
+
+    gen_reset_fpstatus();
+    get_fpr(a, rA(opcode));
+    get_fpr(b, rB(opcode));
+    if (extract32(opcode, 1, 10) == 0) {
+        gen_helper_FCMPU(tcg_env, a, b, crf);
+    } else {
+        gen_helper_FCMPO(tcg_env, a, b, crf);
+    }
+    gen_helper_float_check_status(tcg_env);
+}
+
+/* fcmpu and fcmpo differ for NaNs only, which take the slow path. */
+static void gen_fp_host_cmp(DisasContext *ctx, int bf, int fra, int frb)
+{
+    TCGLabel *slow = gen_fp_slow_path(ctx, gen_fp_host_slow_cmp);
+    TCGv_i64 x[2], mag[2], t = tcg_temp_new_i64();
+    TCGv_i32 cc = tcg_temp_new_i32();
+
+    for (int i = 0; i < 2; i++) {
+        x[i] = tcg_temp_new_i64();
+        mag[i] = tcg_temp_new_i64();
+        get_fpr(x[i], i ? frb : fra);
+        tcg_gen_andi_i64(mag[i], x[i], INT64_MAX);
+    }
+    tcg_gen_umax_i64(t, mag[0], mag[1]);
+    tcg_gen_brcondi_i64(TCG_COND_GTU, t, FP_2X_INF >> 1, slow);
+
+    /* As integers with a sign, both zeros are the same. */
+    for (int i = 0; i < 2; i++) {
+        tcg_gen_neg_i64(t, mag[i]);
+        tcg_gen_movcond_i64(TCG_COND_LT, x[i], x[i], tcg_constant_i64(0),
+                            t, mag[i]);
+    }
+    tcg_gen_movcond_i64(TCG_COND_LT, t, x[0], x[1],
+                        tcg_constant_i64(CRF_LT), tcg_constant_i64(CRF_GT));
+    tcg_gen_movcond_i64(TCG_COND_EQ, t, x[0], x[1],
+                        tcg_constant_i64(CRF_EQ), t);
+    tcg_gen_extrl_i64_i32(cc, t);
+    tcg_gen_mov_i32(cpu_crf[bf], cc);
+
+    /* This replaces FPCC, leaves the class bit of FPRF alone and clears FI. */
+    tcg_gen_ori_i32(cc, cc, PPC_FP_VALID);
+    tcg_gen_st8_i32(cc, tcg_env, FP_DEFERRED(fpcc));
+    tcg_gen_st8_i32(tcg_constant_i32(PPC_FP_VALID), tcg_env, FP_DEFERRED(fi));
+}
+
+static void gen_fp_host_slow_fctiwz(DisasContext *ctx, const HostFpSlowPath *sp)
+{
+    uint32_t opcode = sp->opcode;
+    TCGv_i64 t = tcg_temp_new_i64();
+
+    gen_reset_fpstatus();
+    get_fpr(t, rB(opcode));
+    gen_helper_FCTIWZ(t, tcg_env, t);
+    set_fpr(rD(opcode), t);
+    gen_helper_float_check_status(tcg_env);
+    if (Rc(opcode)) {
+        gen_set_cr1_from_fpscr(ctx);
+    }
+}
+
+static void gen_fp_host_fctiwz(DisasContext *ctx, int frt, int frb)
+{
+    TCGLabel *slow = gen_fp_slow_path(ctx, gen_fp_host_slow_fctiwz);
+    TCGv_vec b = get_fpr_vec(frb);
+    TCGv_vec r = tcg_temp_new_vec(TCG_TYPE_V64);
+    TCGv_vec back = tcg_temp_new_vec(TCG_TYPE_V64);
+    TCGv_i64 x = tcg_temp_new_i64(), t = tcg_temp_new_i64();
+    TCGv_i32 fi = tcg_temp_new_i32();
+
+    get_fpr(x, frb);
+    tcg_gen_shli_i64(t, x, 1);
+    tcg_gen_brcondi_i64(TCG_COND_GEU, t, 0x41eull << 53, slow); /* 2^31 */
+
+    tcg_gen_fp1_vec(TCG_FP_TO_SINT, MO_64, r, b);
+    tcg_gen_fp1_vec(TCG_FP_FROM_SINT, MO_64, back, r);
+    set_fpr_vec(frt, r);
+
+    /* Inexact if that is not the same number; -0 gives 0. */
+    tcg_gen_xor_i64(t, x, host_fp_bits(back));
+    tcg_gen_shli_i64(t, t, 1);
+    tcg_gen_setcondi_i64(TCG_COND_NE, t, t, 0);
+    tcg_gen_extrl_i64_i32(fi, t);
+    tcg_gen_ori_i32(fi, fi, PPC_FP_VALID);
+    tcg_gen_st8_i32(fi, tcg_env, FP_DEFERRED(fi));
+    if (Rc(ctx->opcode)) {
+        gen_set_cr1_from_fpscr(ctx);
+    }
+}
+
+static void gen_fp_host_slow_lfs(DisasContext *ctx, const HostFpSlowPath *sp)
+{
+    TCGv_i64 t = tcg_temp_new_i64();
+
+    gen_helper_todouble(t, sp->val);
+    set_fpr(rD(sp->opcode), t);
+}
+
+/* The host makes a quiet NaN of a signaling one: leave NaNs to the helper. */
+static void gen_fp_host_lfs(DisasContext *ctx, int frt, TCGv_i32 val)
+{
+    TCGLabel *slow = gen_fp_slow_path(ctx, gen_fp_host_slow_lfs);
+    TCGv_vec r = tcg_temp_new_vec(TCG_TYPE_V64);
+    TCGv_i32 t = tcg_temp_new_i32();
+
+    QSIMPLEQ_LAST(&ctx->fp_slow_paths, HostFpSlowPath, next)->val = val;
+    tcg_gen_shli_i32(t, val, 1);
+    tcg_gen_brcondi_i32(TCG_COND_GTU, t, 0xff000000, slow);
+    tcg_gen_dup_i32_vec(MO_32, r, val);
+    tcg_gen_fp1_vec(TCG_FP_F32_TO_F64, MO_64, r, r);
+    set_fpr_vec(frt, r);
+}
+
+static void gen_host_fp_slow_paths(DisasContext *ctx)
+{
+    HostFpSlowPath *sp;
+
+    QSIMPLEQ_FOREACH(sp, &ctx->fp_slow_paths, next) {
+        gen_set_label(sp->label);
+        sp->gen(ctx, sp);
+        gen_update_nip(ctx, sp->nip);
+        tcg_gen_lookup_and_goto_ptr();
+    }
+}
+#else
+static void gen_fp_host(DisasContext *ctx, PPCDeferredFpOp op,
+                        int frt, int fra, int frb, int frc)
+{
+    g_assert_not_reached();
+}
+
+static void gen_fp_host_cmp(DisasContext *ctx, int bf, int fra, int frb)
+{
+    g_assert_not_reached();
+}
+
+static void gen_fp_host_fctiwz(DisasContext *ctx, int frt, int frb)
+{
+    g_assert_not_reached();
+}
+
+static void gen_fp_host_frsqrte(DisasContext *ctx, int frt, int frb)
+{
+    g_assert_not_reached();
+}
+
+static void gen_fp_host_lfs(DisasContext *ctx, int frt, TCGv_i32 val)
+{
+    g_assert_not_reached();
+}
+
+static void gen_host_fp_slow_paths(DisasContext *ctx)
+{
+}
+#endif /* !CONFIG_USER_ONLY */
+
 /***                       Floating-Point arithmetic                       ***/
 static bool do_helper_acb(DisasContext *ctx, arg_A *a,
                           void (*helper)(TCGv_i64, TCGv_ptr, TCGv_i64,
-                                         TCGv_i64, TCGv_i64))
+                                         TCGv_i64, TCGv_i64),
+                          PPCDeferredFpOp host_op)
 {
     TCGv_i64 t0, t1, t2, t3;
     REQUIRE_INSNS_FLAGS(ctx, FLOAT);
     REQUIRE_FPU(ctx);
+    if (ctx->fp_host) {
+        gen_fp_host(ctx, host_op, a->frt, a->fra, a->frc, a->frb);
+        return true;
+    }
     t0 = tcg_temp_new_i64();
     t1 = tcg_temp_new_i64();
     t2 = tcg_temp_new_i64();
@@ -56,11 +461,16 @@ static bool do_helper_acb(DisasContext *ctx, arg_A *a,
 
 static bool do_helper_ab(DisasContext *ctx, arg_A_tab *a,
                          void (*helper)(TCGv_i64, TCGv_ptr, TCGv_i64,
-                                        TCGv_i64))
+                                        TCGv_i64),
+                         PPCDeferredFpOp host_op)
 {
     TCGv_i64 t0, t1, t2;
     REQUIRE_INSNS_FLAGS(ctx, FLOAT);
     REQUIRE_FPU(ctx);
+    if (ctx->fp_host) {
+        gen_fp_host(ctx, host_op, a->frt, a->fra, a->frb, -1);
+        return true;
+    }
     t0 = tcg_temp_new_i64();
     t1 = tcg_temp_new_i64();
     t2 = tcg_temp_new_i64();
@@ -78,11 +488,16 @@ static bool do_helper_ab(DisasContext *ctx, arg_A_tab *a,
 
 static bool do_helper_ac(DisasContext *ctx, arg_A_tac *a,
                          void (*helper)(TCGv_i64, TCGv_ptr, TCGv_i64,
-                                        TCGv_i64))
+                                        TCGv_i64),
+                         PPCDeferredFpOp host_op)
 {
     TCGv_i64 t0, t1, t2;
     REQUIRE_INSNS_FLAGS(ctx, FLOAT);
     REQUIRE_FPU(ctx);
+    if (ctx->fp_host) {
+        gen_fp_host(ctx, host_op, a->frt, a->fra, a->frc, -1);
+        return true;
+    }
     t0 = tcg_temp_new_i64();
     t1 = tcg_temp_new_i64();
     t2 = tcg_temp_new_i64();
@@ -183,35 +598,64 @@ static bool do_helper_fsqrt(DisasContext *ctx, arg_A_tb *a,
     return true;
 }
 
-TRANS(FADD, do_helper_ab, gen_helper_FADD);
-TRANS(FADDS, do_helper_ab, gen_helper_FADDS);
-TRANS(FSUB, do_helper_ab, gen_helper_FSUB);
-TRANS(FSUBS, do_helper_ab, gen_helper_FSUBS);
-TRANS(FDIV, do_helper_ab, gen_helper_FDIV);
-TRANS(FDIVS, do_helper_ab, gen_helper_FDIVS);
-TRANS(FMUL, do_helper_ac, gen_helper_FMUL);
-TRANS(FMULS, do_helper_ac, gen_helper_FMULS);
+TRANS(FADD, do_helper_ab, gen_helper_FADD, PPC_FP_FADD);
+TRANS(FADDS, do_helper_ab, gen_helper_FADDS, PPC_FP_FADDS);
+TRANS(FSUB, do_helper_ab, gen_helper_FSUB, PPC_FP_FSUB);
+TRANS(FSUBS, do_helper_ab, gen_helper_FSUBS, PPC_FP_FSUBS);
+TRANS(FDIV, do_helper_ab, gen_helper_FDIV, PPC_FP_FDIV);
+TRANS(FDIVS, do_helper_ab, gen_helper_FDIVS, PPC_FP_FDIVS);
+TRANS(FMUL, do_helper_ac, gen_helper_FMUL, PPC_FP_FMUL);
+TRANS(FMULS, do_helper_ac, gen_helper_FMULS, PPC_FP_FMULS);
 
-TRANS(FMADD, do_helper_acb, gen_helper_FMADD);
-TRANS(FMADDS, do_helper_acb, gen_helper_FMADDS);
-TRANS(FMSUB, do_helper_acb, gen_helper_FMSUB);
-TRANS(FMSUBS, do_helper_acb, gen_helper_FMSUBS);
+TRANS(FMADD, do_helper_acb, gen_helper_FMADD, PPC_FP_FMADD);
+TRANS(FMADDS, do_helper_acb, gen_helper_FMADDS, PPC_FP_FMADDS);
+TRANS(FMSUB, do_helper_acb, gen_helper_FMSUB, PPC_FP_FMSUB);
+TRANS(FMSUBS, do_helper_acb, gen_helper_FMSUBS, PPC_FP_FMSUBS);
 
-TRANS(FNMADD, do_helper_acb, gen_helper_FNMADD);
-TRANS(FNMADDS, do_helper_acb, gen_helper_FNMADDS);
-TRANS(FNMSUB, do_helper_acb, gen_helper_FNMSUB);
-TRANS(FNMSUBS, do_helper_acb, gen_helper_FNMSUBS);
+TRANS(FNMADD, do_helper_acb, gen_helper_FNMADD, PPC_FP_FNMADD);
+TRANS(FNMADDS, do_helper_acb, gen_helper_FNMADDS, PPC_FP_FNMADDS);
+TRANS(FNMSUB, do_helper_acb, gen_helper_FNMSUB, PPC_FP_FNMSUB);
+TRANS(FNMSUBS, do_helper_acb, gen_helper_FNMSUBS, PPC_FP_FNMSUBS);
 
 TRANS_FLAGS(FLOAT_EXT, FRE, do_helper_bs, gen_helper_FRE);
-TRANS_FLAGS(FLOAT_FRES, FRES, do_helper_bs, gen_helper_FRES);
-TRANS_FLAGS(FLOAT_FRSQRTE, FRSQRTE, do_helper_bs, gen_helper_FRSQRTE);
+
+static bool trans_FRES(DisasContext *ctx, arg_A_tb *a)
+{
+    REQUIRE_INSNS_FLAGS(ctx, FLOAT_FRES);
+    if (ctx->fp_host && ctx->fpu_enabled) {
+        gen_fp_host(ctx, PPC_FP_FRES, a->frt, a->frb, -1, -1);
+        return true;
+    }
+    return do_helper_bs(ctx, a, gen_helper_FRES);
+}
+
+static bool trans_FRSQRTE(DisasContext *ctx, arg_A_tb *a)
+{
+    REQUIRE_INSNS_FLAGS(ctx, FLOAT_FRSQRTE);
+    if (ctx->fp_host && ctx->fpu_enabled) {
+        gen_fp_host_frsqrte(ctx, a->frt, a->frb);
+        return true;
+    }
+    return do_helper_bs(ctx, a, gen_helper_FRSQRTE);
+}
+
 TRANS_FLAGS(FLOAT_FRSQRTES, FRSQRTES, do_helper_bs, gen_helper_FRSQRTES);
 
 TRANS(FSQRT, do_helper_fsqrt, gen_helper_FSQRT);
 TRANS(FSQRTS, do_helper_fsqrt, gen_helper_FSQRTS);
 
 /***                     Floating-Point round & convert                    ***/
-TRANS_FLAGS(FLOAT, FRSP, do_round_convert, gen_helper_FRSP, true);
+static bool trans_FRSP(DisasContext *ctx, arg_X_tb_rc *a)
+{
+    REQUIRE_INSNS_FLAGS(ctx, FLOAT);
+    if (ctx->fp_host && ctx->fpu_enabled) {
+        gen_fp_host(ctx, PPC_FP_FRSP, a->rt, a->rb, -1, -1);
+        return true;
+    }
+    return do_round_convert(ctx, a, gen_helper_FRSP, true);
+}
+
+
 TRANS_FLAGS(FLOAT_EXT, FRIN, do_round_convert, gen_helper_FRIN, true);
 TRANS_FLAGS(FLOAT_EXT, FRIZ, do_round_convert, gen_helper_FRIZ, true);
 TRANS_FLAGS(FLOAT_EXT, FRIP, do_round_convert, gen_helper_FRIP, true);
@@ -219,7 +663,18 @@ TRANS_FLAGS(FLOAT_EXT, FRIM, do_round_convert, gen_helper_FRIM, true);
 
 TRANS_FLAGS(FLOAT, FCTIW, do_round_convert, gen_helper_FCTIW, false);
 TRANS_FLAGS2(FP_CVT_ISA206, FCTIWU, do_round_convert, gen_helper_FCTIWU, false);
-TRANS_FLAGS(FLOAT, FCTIWZ, do_round_convert, gen_helper_FCTIWZ, false);
+
+static bool trans_FCTIWZ(DisasContext *ctx, arg_X_tb_rc *a)
+{
+    REQUIRE_INSNS_FLAGS(ctx, FLOAT);
+    if (ctx->fp_host && ctx->fpu_enabled) {
+        gen_fp_host_fctiwz(ctx, a->rt, a->rb);
+        return true;
+    }
+    return do_round_convert(ctx, a, gen_helper_FCTIWZ, false);
+}
+
+
 TRANS_FLAGS2(FP_CVT_ISA206, FCTIWUZ, do_round_convert, gen_helper_FCTIWUZ, false);
 
 TRANS_FLAGS2(FP_CVT_S64, FCTID, do_round_convert, gen_helper_FCTID, false);
@@ -265,6 +720,10 @@ static bool do_helper_cmp(DisasContext *ctx, arg_X_bf *a,
     TCGv_i64 t0, t1;
     REQUIRE_INSNS_FLAGS(ctx, FLOAT);
     REQUIRE_FPU(ctx);
+    if (ctx->fp_host) {
+        gen_fp_host_cmp(ctx, a->bf, a->ra, a->rb);
+        return true;
+    }
     t0 = tcg_temp_new_i64();
     t1 = tcg_temp_new_i64();
     gen_reset_fpstatus();
@@ -389,6 +848,7 @@ static void gen_mcrfs(DisasContext *ctx)
     bfa = crfS(ctx->opcode);
     nibble = 7 - bfa;
     shift = 4 * nibble;
+    gen_reset_fpstatus();       /* brings FPSCR up to date */
     tcg_gen_shri_tl(tmp, cpu_fpscr, shift);
     tcg_gen_trunc_tl_i32(cpu_crf[crfD(ctx->opcode)], tmp);
     tcg_gen_andi_i32(cpu_crf[crfD(ctx->opcode)], cpu_crf[crfD(ctx->opcode)],
@@ -400,6 +860,7 @@ static void gen_mcrfs(DisasContext *ctx)
     /* FEX and VX need to be updated, so don't set fpscr directly */
     tmask = tcg_constant_i32(1 << nibble);
     gen_helper_store_fpscr(tcg_env, tnew_fpscr, tmask);
+    gen_fpscr_written(ctx);
 }
 
 static TCGv_i64 place_from_fpscr(int rt, uint64_t mask)
@@ -462,6 +923,7 @@ static bool trans_MFFSCE(DisasContext *ctx, arg_X_t *a)
     gen_reset_fpstatus();
     fpscr = place_from_fpscr(a->rt, UINT64_MAX);
     store_fpscr_masked(fpscr, FP_ENABLES, tcg_constant_i64(0), 0x0003);
+    gen_fpscr_written(ctx);
     return true;
 }
 
@@ -478,6 +940,7 @@ static bool trans_MFFSCRN(DisasContext *ctx, arg_X_tb *a)
     gen_reset_fpstatus();
     fpscr = place_from_fpscr(a->rt, FP_DRN | FP_ENABLES | FP_NI | FP_RN);
     store_fpscr_masked(fpscr, FP_RN, t1, 0x0001);
+    gen_fpscr_written(ctx);
     return true;
 }
 
@@ -509,6 +972,7 @@ static bool trans_MFFSCRNI(DisasContext *ctx, arg_X_imm2 *a)
     gen_reset_fpstatus();
     fpscr = place_from_fpscr(a->rt, FP_DRN | FP_ENABLES | FP_NI | FP_RN);
     store_fpscr_masked(fpscr, FP_RN, t1, 0x0001);
+    gen_fpscr_written(ctx);
     return true;
 }
 
@@ -554,6 +1018,7 @@ static void gen_mtfsb0(DisasContext *ctx)
         tcg_gen_trunc_tl_i32(cpu_crf[1], cpu_fpscr);
         tcg_gen_shri_i32(cpu_crf[1], cpu_crf[1], FPSCR_OX);
     }
+    gen_fpscr_written(ctx);
 }
 
 /* mtfsb1 */
@@ -576,6 +1041,7 @@ static void gen_mtfsb1(DisasContext *ctx)
     }
     /* We can raise a deferred exception */
     gen_helper_fpscr_check_status(tcg_env);
+    gen_fpscr_written(ctx);
 }
 
 /* mtfsf */
@@ -612,6 +1078,7 @@ static void gen_mtfsf(DisasContext *ctx)
     }
     /* We can raise a deferred exception */
     gen_helper_fpscr_check_status(tcg_env);
+    gen_fpscr_written(ctx);
 }
 
 /* mtfsfi */
@@ -641,6 +1108,7 @@ static void gen_mtfsfi(DisasContext *ctx)
     }
     /* We can raise a deferred exception */
     gen_helper_fpscr_check_status(tcg_env);
+    gen_fpscr_written(ctx);
 }
 
 static void gen_qemu_ld32fs(DisasContext *ctx, TCGv_i64 dest, TCGv addr)
@@ -907,6 +1375,15 @@ static bool do_lsfpsd(DisasContext *ctx, int rt, int ra, TCGv displ,
         } else {
             gen_qemu_st64_i64(ctx, t0, ea);
         }
+    } else if (single && ctx->fp_host_cvt) {
+        TCGv_i32 val = tcg_temp_new_i32();
+
+        tcg_gen_qemu_ld_i32(val, ea, ctx->mem_idx, DEF_MEMOP(MO_UL));
+        if (update) {
+            tcg_gen_mov_tl(cpu_gpr[ra], ea);
+        }
+        gen_fp_host_lfs(ctx, rt, val);
+        return true;
     } else {
         if (single) {
             gen_qemu_ld32fs(ctx, t0, ea);

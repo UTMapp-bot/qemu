@@ -357,6 +357,8 @@ static inline void float_inexact_excp(CPUPPCState *env)
 void HELPER(fpscr_clrbit)(CPUPPCState *env, uint32_t bit)
 {
     uint32_t mask = 1u << bit;
+
+    ppc_fpscr_sync(env);
     if (env->fpscr & mask) {
         ppc_store_fpscr(env, env->fpscr & ~(target_ulong)mask);
     }
@@ -365,6 +367,8 @@ void HELPER(fpscr_clrbit)(CPUPPCState *env, uint32_t bit)
 void HELPER(fpscr_setbit)(CPUPPCState *env, uint32_t bit)
 {
     uint32_t mask = 1u << bit;
+
+    ppc_fpscr_sync(env);
     if (!(env->fpscr & mask)) {
         ppc_store_fpscr(env, env->fpscr | mask);
     }
@@ -375,6 +379,7 @@ void HELPER(store_fpscr)(CPUPPCState *env, uint64_t val, uint32_t nibbles)
     target_ulong mask = 0;
     int i;
 
+    ppc_fpscr_sync(env);
     /* TODO: push this extension back to translation time */
     for (i = 0; i < sizeof(target_ulong) * 2; i++) {
         if (nibbles & (1 << i)) {
@@ -475,6 +480,7 @@ void HELPER(float_check_status)(CPUPPCState *env)
 
 void HELPER(reset_fpstatus)(CPUPPCState *env)
 {
+    ppc_fpscr_sync(env);
     set_float_exception_flags(0, &env->fp_status);
 }
 
@@ -788,6 +794,199 @@ FPU_HELPER(FMUL, float64_mul, mul_flags_handler)
 FPU_HELPER(FMULS, float64r32_mul, mul_flags_handler)
 FPU_HELPER(FDIV, float64_div, div_flags_handler)
 FPU_HELPER(FDIVS, float64r32_div, div_flags_handler)
+
+#ifndef CONFIG_USER_ONLY
+/*
+ * Run the instruction in env->fp_deferred again, the way it runs when it does
+ * not use the host's FPU, for the result and for FPSCR.  This never raises an
+ * exception, as none is enabled while instructions are recorded there.
+ */
+static uint64_t replay_deferred_fp(CPUPPCState *env)
+{
+    static const struct {
+        uint8_t flags;
+        bool single;
+    } madd[] = {
+        [PPC_FP_FMADD] = { MADD_FLGS, false },
+        [PPC_FP_FMSUB] = { MSUB_FLGS, false },
+        [PPC_FP_FNMADD] = { NMADD_FLGS, false },
+        [PPC_FP_FNMSUB] = { NMSUB_FLGS, false },
+        [PPC_FP_FMADDS] = { MADD_FLGS, true },
+        [PPC_FP_FMSUBS] = { MSUB_FLGS, true },
+        [PPC_FP_FNMADDS] = { NMADD_FLGS, true },
+        [PPC_FP_FNMSUBS] = { NMSUB_FLGS, true },
+    };
+    uint64_t a = env->fp_deferred.a;
+    uint64_t b = env->fp_deferred.b;
+    uint64_t c = env->fp_deferred.c;
+    int op = env->fp_deferred.op;
+    uint64_t ret;
+
+    env->fp_deferred.op = PPC_FP_NONE;
+    set_float_exception_flags(0, &env->fp_status);
+    switch (op) {
+    case PPC_FP_FADD:
+        ret = HELPER(FADD)(env, a, b);
+        break;
+    case PPC_FP_FSUB:
+        ret = HELPER(FSUB)(env, a, b);
+        break;
+    case PPC_FP_FMUL:
+        ret = HELPER(FMUL)(env, a, b);
+        break;
+    case PPC_FP_FDIV:
+        ret = HELPER(FDIV)(env, a, b);
+        break;
+    case PPC_FP_FADDS:
+        ret = HELPER(FADDS)(env, a, b);
+        break;
+    case PPC_FP_FSUBS:
+        ret = HELPER(FSUBS)(env, a, b);
+        break;
+    case PPC_FP_FMULS:
+        ret = HELPER(FMULS)(env, a, b);
+        break;
+    case PPC_FP_FDIVS:
+        ret = HELPER(FDIVS)(env, a, b);
+        break;
+    case PPC_FP_FRSP:
+        ret = do_frsp(env, a, 0);
+        break;
+    case PPC_FP_FRES:
+        ret = HELPER(FRES)(env, a);
+        break;
+    case PPC_FP_FRSQRTE:
+        ret = HELPER(FRSQRTE)(env, a);
+        break;
+    default:
+        if (madd[op].single) {
+            ret = do_fmadds(env, a, b, c, madd[op].flags, 0);
+        } else {
+            ret = do_fmadd(env, a, b, c, madd[op].flags, 0);
+        }
+        break;
+    }
+    HELPER(compute_fprf_float64)(env, ret);
+    do_float_check_status(env, true, 0);
+    return ret;
+}
+
+void ppc_fpscr_sync_slow(CPUPPCState *env)
+{
+    if (env->fp_deferred.op) {
+        replay_deferred_fp(env);
+    }
+    if (env->fp_deferred.fpcc) {
+        env->fpscr &= ~FP_FPCC;
+        env->fpscr |= (env->fp_deferred.fpcc & ~PPC_FP_VALID) << FPSCR_FPCC;
+    }
+    if (env->fp_deferred.fi) {
+        env->fpscr = FIELD_DP64(env->fpscr, FPSCR, FI,
+                                env->fp_deferred.fi & ~PPC_FP_VALID);
+    }
+    env->fp_deferred.word = 0;
+}
+
+typedef union HostDouble {
+    double d;
+    uint64_t ll;
+} HostDouble;
+
+static bool is_finite(HostDouble x)
+{
+    return extract64(x.ll, 52, 11) != 0x7ff;
+}
+
+static bool zero_product(HostDouble a, HostDouble b)
+{
+    return (a.d == 0 || b.d == 0) && is_finite(a) && is_finite(b);
+}
+
+/*
+ * Zeros are common, and take the slow path as they may come from underflow.
+ * If this one is exact, it is a plain result which leaves FPSCR for later.
+ */
+static bool deferred_fp_exact_zero(const PPCDeferredFp *d, uint64_t *ret)
+{
+    HostDouble a = { .ll = d->a }, b = { .ll = d->b }, c = { .ll = d->c }, r;
+    int op = d->op;
+
+    switch (op) {
+    case PPC_FP_FADDS:
+        r.d = a.d + b.d;
+        if (r.d != 0) {
+            return false;
+        }
+        break;
+    case PPC_FP_FSUBS:
+        r.d = a.d - b.d;
+        if (r.d != 0) {
+            return false;
+        }
+        break;
+    case PPC_FP_FDIV:
+    case PPC_FP_FDIVS:
+        if (a.d != 0 || b.d == 0 || float64_is_any_nan(b.ll)) {
+            return false;
+        }
+        r.d = a.d / b.d;
+        break;
+    case PPC_FP_FRSP:
+        if (a.d != 0) {
+            return false;
+        }
+        r = a;
+        break;
+    case PPC_FP_FMUL:
+    case PPC_FP_FMULS:
+        if (!zero_product(a, b)) {
+            return false;
+        }
+        r.d = a.d * b.d;
+        break;
+    case PPC_FP_FMADDS:
+    case PPC_FP_FMSUBS:
+    case PPC_FP_FNMADDS:
+    case PPC_FP_FNMSUBS:
+        if ((float)c.d != c.d) {
+            return false;
+        }
+        /* fall through */
+    case PPC_FP_FMADD:
+    case PPC_FP_FMSUB:
+    case PPC_FP_FNMADD:
+    case PPC_FP_FNMSUB:
+        if (!zero_product(a, b) || !is_finite(c)) {
+            return false;
+        }
+        if (op == PPC_FP_FMSUB || op == PPC_FP_FMSUBS ||
+            op == PPC_FP_FNMSUB || op == PPC_FP_FNMSUBS) {
+            c.ll ^= 1ull << 63;
+        }
+        r.d = a.d * b.d + c.d;
+        if (op == PPC_FP_FNMADD || op == PPC_FP_FNMADDS ||
+            op == PPC_FP_FNMSUB || op == PPC_FP_FNMSUBS) {
+            r.ll ^= 1ull << 63;
+        }
+        break;
+    default:
+        return false;
+    }
+    *ret = r.ll;
+    return true;
+}
+
+/* The result of what is in fp_deferred, where the host's may be wrong. */
+uint64_t HELPER(fp_host_slow)(CPUPPCState *env)
+{
+    uint64_t ret;
+
+    if (deferred_fp_exact_zero(&env->fp_deferred, &ret)) {
+        return ret;
+    }
+    return replay_deferred_fp(env);
+}
+#endif /* !CONFIG_USER_ONLY */
 
 /* fsel - fsel. */
 uint64_t HELPER(FSEL)(uint64_t a, uint64_t b, uint64_t c)

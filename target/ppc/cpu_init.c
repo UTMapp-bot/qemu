@@ -7668,6 +7668,10 @@ void ppc_cpu_dump_state(CPUState *cs, FILE *f, int flags)
                 qemu_fprintf(f, "\n");
             }
         }
+        /* The monitor gets here while the CPU runs. */
+        if (qemu_cpu_is_self(cs) || cpu_is_stopped(cs)) {
+            ppc_fpscr_sync(env);
+        }
         qemu_fprintf(f, "FPSCR " TARGET_FMT_lx "\n", env->fpscr);
     }
 
