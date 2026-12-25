@@ -165,3 +165,7 @@ virtio_pmem_flush_done(int type) "fsync return=%d"
 virtio_gpio_start(void) "start"
 virtio_gpio_stop(void) "stop"
 virtio_gpio_set_status(uint8_t status) "0x%x"
+
+# virtio-fs-server.c
+virtio_fs_request(uint32_t opcode, uint64_t unique, uint64_t nodeid) "opcode %" PRIu32 " unique %" PRIu64 " nodeid %" PRIu64
+virtio_fs_reply(uint64_t unique, int err, size_t len) "unique %" PRIu64 " errno %d len %zu"

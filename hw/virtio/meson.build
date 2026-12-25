@@ -58,7 +58,7 @@ system_virtio_ss.add(when: 'CONFIG_VIRTIO_RTC', if_true: files('virtio-rtc.c'))
 
 system_virtio_ss.add(when: 'CONFIG_VIRTIO_BALLOON', if_true: files('virtio-balloon.c'))
 system_virtio_ss.add(when: 'CONFIG_VHOST_USER_FS', if_true: files('vhost-user-fs.c'))
-system_virtio_ss.add(when: 'CONFIG_VIRTIO_FS', if_true: files('virtio-fs-host-darwin.c'))
+system_virtio_ss.add(when: 'CONFIG_VIRTIO_FS', if_true: files('virtio-fs-host-darwin.c', 'virtio-fs-server.c'))
 system_virtio_ss.add(when: 'CONFIG_VIRTIO_PMEM', if_true: files('virtio-pmem.c'))
 system_virtio_ss.add(when: 'CONFIG_VHOST_VSOCK', if_true: files('vhost-vsock.c'))
 system_virtio_ss.add(when: 'CONFIG_VIRTIO_MEM', if_true: files('virtio-mem.c'))
