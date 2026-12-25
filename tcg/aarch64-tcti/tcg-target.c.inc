@@ -48,6 +48,7 @@
 #include "disas/dis-asm.h"
 #include "tcg/tcg-inline-fp.h"
 #include "tcti-gadget-defs.h"
+#include "trace/trace-accel_tcg.h"
 
 /* The helper the lookup gadgets stand in for (accel/tcg/tcg-runtime.h). */
 const void *helper_lookup_tb_ptr(CPUArchState *env);
@@ -677,6 +678,50 @@ static int tcti_inline_fp_form(const TCGInlineFP *fp)
     }
 }
 
+#ifdef TCG_HAVE_RCG
+/*
+ * An RCG gadget, for a whole guest instruction: its address, then the
+ * operand words it loads first (rcg-gen.py's TctiHarness). Its slow paths
+ * unwind from the stream position after the words.
+ */
+static void tcg_out_rich(TCGContext *s, const void *gadget,
+                         const uint64_t *words, unsigned nb_words)
+{
+    tcg_out_gadget(s, gadget);
+    for (unsigned i = 0; i < nb_words; i++) {
+        tcg_out64(s, words[i]);
+    }
+}
+
+/*
+ * The last rich_br emitted, for tcti_join_rich_br(): where its gadget
+ * address is, where it ends (after the label), or NULL with no jumps
+ * gadget, its label, and its jumps gadget.
+ */
+static __thread struct {
+    tcg_insn_unit *start, *end;
+    TCGLabel *label;
+    const void *jumps;
+} tcti_last_rich_br;
+
+/*
+ * The same, then the label it branches to, as a brcond gadget takes it.
+ * Notes it for tcti_join_rich_br().
+ */
+static void tcg_out_rich_br(TCGContext *s, const void *gadget,
+                            const uint64_t *words, unsigned nb_words,
+                            const void *jumps, TCGLabel *l)
+{
+    tcg_insn_unit *start = s->code_ptr;
+
+    tcg_out_rich(s, gadget, words, nb_words);
+    tcti_out_label(s, l);
+    tcti_last_rich_br.start = start;
+    tcti_last_rich_br.end = jumps ? s->code_ptr : NULL;
+    tcti_last_rich_br.label = l;
+    tcti_last_rich_br.jumps = jumps;
+}
+#endif
 
 /*
  * The last lookup_tb gadget emitted, for tcg_out_goto_ptr(), specifying where
@@ -918,13 +963,19 @@ static void tcti_forget_notes(void)
  * rewind forgets them all; fusing is never needed for correctness. A 32-bit
  * constant stored just before the rewound code stays: what it notes is
  * untouched, and the addi_env that a goto_tb joins it with is itself made
- * by rewinding.
+ * by rewinding. So does a rich_br that ends at or before it, for the same
+ * reason.
  */
 static void tcti_rewind(TCGContext *s, tcg_insn_unit *to)
 {
     if (tcti_last_sti32.end != to) {
         tcti_last_sti32.end = NULL;
     }
+#ifdef TCG_HAVE_RCG
+    if (tcti_last_rich_br.end > to) {
+        tcti_last_rich_br.end = NULL;
+    }
+#endif
     s->code_ptr = to;
     tcti_forget_notes();
 }
@@ -1118,6 +1169,26 @@ static void tcg_out_exit_tb(TCGContext *s, uintptr_t arg)
     tcg_out_imm64_gadget(s, gadget_exit_tb, arg);
 }
 
+#ifdef TCG_HAVE_RCG
+/*
+ * An addi_env_goto_tb gadget has just been written at start. If the last
+ * rich_br branches here and the code after it starts with one too, swap in
+ * its jumps gadget, which does the work of both. The two addi_env_goto_tb
+ * gadgets stay: the jumps gadget skips their addresses and reads their
+ * words, and goto_tb patching still writes to them.
+ */
+static void tcti_join_rich_br(TCGContext *s, tcg_insn_unit *start)
+{
+    typeof(tcti_last_rich_br) *br = &tcti_last_rich_br;
+
+    if (br->end && br->label->has_value && br->label->u.value_ptr == start &&
+        *(uint64_t *)br->end == (uintptr_t)gadget_addi_env_goto_tb) {
+        *(uint64_t *)br->start = (uintptr_t)br->jumps;
+        br->end = NULL;
+        trace_rcg_jumps(br->jumps);
+    }
+}
+#endif
 
 static void tcg_out_goto_tb(TCGContext *s, int which)
 {
@@ -1149,6 +1220,9 @@ static void tcg_out_goto_tb(TCGContext *s, int which)
         } else {
             tcti_rewind(s, add->start);
             tcg_out_gadget(s, gadget_addi_env_goto_tb);
+#ifdef TCG_HAVE_RCG
+            tcti_join_rich_br(s, add->start);
+#endif
         }
         tcg_out64(s, offset);
         tcg_out64(s, imm);
@@ -2697,6 +2771,9 @@ static void tcti_remove_exit_check_ops(TCGContext *s)
 static void tcg_out_tb_start(TCGContext *s)
 {
     /* Nothing from a previous (or restarted) translation may be fused. */
+#ifdef TCG_HAVE_RCG
+    tcti_last_rich_br.end = NULL;
+#endif
     tcti_forget_notes();
     tcti_last_sti32.end = NULL;
 
