@@ -1,0 +1,41 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: osy <osy@turing.llc>
+Date: Fri, 25 Dec 2026 16:54:10 -0800
+Subject: [PATCH] macio: end the sound-objects property with an empty string
+
+The length of the property is two bytes short: the last string has no zero at
+its end, and after it there is no empty string. "Apple Audio Extension" of Mac
+OS 9 reads the list up to an empty string. Without one it goes on in whatever
+is behind the property in memory, and overwrites its stack. Depending on that
+memory, Mac OS 9 stops during startup with an address error or an illegal
+instruction.
+
+Assisted-by: Claude:claude-opus-5-6
+---
+ drivers/macio.c | 3 ++-
+ 1 file changed, 2 insertions(+), 1 deletion(-)
+
+diff --git a/drivers/macio.c b/drivers/macio.c
+index 8e26f76..f06585e 100644
+--- a/drivers/macio.c
++++ b/drivers/macio.c
+@@ -238,6 +238,7 @@ screamer_init(const char *path)
+             set_int_property(dnode, "name-id", 0xffffbf4d);
+             set_property(dnode, "default-monitor", "none", 5);
+     
++            /* Mac OS 9 reads strings until it finds an empty one */
+             set_property(dnode, "sound-objects",
+                                 "init operation 2 param 00000001 param-size 4\0"
+                                 "feature index 0 model Proj7PowerControl\0"
+@@ -256,7 +257,7 @@ screamer_init(const char *path)
+                                 "output device-mask 2 device-match 0 icon-id -16563 index 0 name-id -20525 "
+                                 "port-connection 2 port-type 0x6973706B model OutputPort\0"
+                                 "output device-mask 2 device-match 2 icon-id -16563 index 1 name-id -20524 "
+-                                "port-connection 1 port-type 0x6864706E model OutputPort\0", 0x3e4);
++                                "port-connection 1 port-type 0x6864706E model OutputPort\0", 0x3e6);
+         }
+ 
+         fword("finish-device");
+-- 
+2.54.0 (Apple Git-157)
+
