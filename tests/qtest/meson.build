@@ -58,6 +58,7 @@ qtests_filter = \
 
 qtests_i386 = \
   (slirp.found() ? ['pxe-test'] : []) + \
+  (config_all_devices.has_key('CONFIG_ATI_R300') ? ['ati-r300-test'] : []) + \
   qtests_filter + \
   (config_all_devices.has_key('CONFIG_ACPI_VMGENID') ? ['vmgenid-test'] : []) +             \
   (config_all_devices.has_key('CONFIG_AHCI_ICH9') and have_tools ? ['ahci-test'] : []) +    \
@@ -191,6 +192,8 @@ qtests_mips64el = qtests_mips
 
 qtests_ppc = \
   qtests_filter + \
+  (config_all_devices.has_key('CONFIG_ATI_R300') and                                               \
+   config_all_devices.has_key('CONFIG_MAC_NEWWORLD') ? ['ati-r300-agp-test'] : []) +               \
   (config_all_devices.has_key('CONFIG_ISA_TESTDEV') ? ['endianness-test'] : []) +            \
   (config_all_accel.has_key('CONFIG_TCG') ? ['prom-env-test'] : []) +                              \
   (config_all_accel.has_key('CONFIG_TCG') ? ['boot-serial-test'] : []) +                           \
