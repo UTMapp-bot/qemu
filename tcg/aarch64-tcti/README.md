@@ -97,7 +97,7 @@ of a barrier before every access. They need FEAT_LRCPC and FEAT_LSE2, which is c
 starts, and `-accel tcg,tcti-ordered=off` turns them off.
 
 The templates for all of these are in `tcti_memory.py`. The gadgets that `target/i386/tcg/rcg-gen.py`
-makes for whole x86-64 instructions use them too.
+makes for whole guest instructions use them too.
 
 There are no byte-swapping accesses, as `tcg_target_has_memory_bswap()` tells TCG to swap in a
 register instead.

@@ -28,10 +28,10 @@ if get_option('tcg_threaded_interpreter')
               'fused', 'sse', 'vfp', 'vex']
     rcg_outputs += 'rcg_gadgets_@0@.c'.format(f)
   endforeach
-  rcg_gadgets = custom_target('rcg-gadgets',
+  rcg_gadgets = custom_target('rcg-gadgets-x86',
                               output: rcg_outputs,
                               input: files('rcg-gen.py'),
-                              depend_files: [tcti_memory, files(
+                              depend_files: [rcg_modules, files(
                                 meson.project_source_root() / 'tests' / 'tcg' /
                                 'x86_64' / 'system' / 'rcg-test.h')],
                               command: [python, '@INPUT@', '--gadgets',

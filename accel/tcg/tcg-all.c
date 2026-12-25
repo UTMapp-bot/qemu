@@ -333,7 +333,7 @@ static void tcg_accel_class_init(ObjectClass *oc, const void *data)
 #ifdef TCG_HAVE_RCG
     object_class_property_add_bool(oc, "rcg", tcg_get_rcg, tcg_set_rcg);
     object_class_property_set_description(oc, "rcg",
-        "Run x86-64 instructions as one gadget each where there is one");
+        "Run guest instructions as one gadget each where there is one");
 #endif
 
 #ifdef CONFIG_TCG_THREADED_INTERPRETER

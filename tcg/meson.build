@@ -48,6 +48,8 @@ if get_option('tcg_threaded_interpreter')
                      'tcti_@0@_gadgets.h'.format(c)]
   endforeach
   tcti_memory = files('@0@/tcti_memory.py'.format(tcg_arch))
+  # What the targets' RCG generators import: see docs/devel/tcg-rcg.rst.
+  rcg_modules = [tcti_memory, files('@0@/rcg.py'.format(tcg_arch))]
   tcg_ss.add(custom_target('tcti-gadgets',
                            output: tcti_sources,
                            input: '@0@/tcti-gadget-gen.py'.format(tcg_arch),

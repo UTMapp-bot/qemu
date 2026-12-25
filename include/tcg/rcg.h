@@ -2,7 +2,7 @@
 /*
  * RCG, the rich code generator: under TCTI, a guest instruction the front
  * end has a gadget for runs as that one gadget rather than as a gadget for
- * each of its TCG ops. Only x86-64 guests have gadgets.
+ * each of its TCG ops. docs/devel/tcg-rcg.rst has the whole picture.
  *
  * tcg_rcg_active() is a constant false in builds without TCTI, so a test of
  * it costs nothing there.
