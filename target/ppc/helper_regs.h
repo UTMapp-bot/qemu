@@ -33,6 +33,12 @@ int hreg_store_msr(CPUPPCState *env, target_ulong value, int alter_hv);
 static inline void check_tlb_flush(CPUPPCState *env, bool global) { }
 #else
 void check_tlb_flush(CPUPPCState *env, bool global);
+
+/*
+ * The MMU indexes which translate, of those which hreg_compute_hflags_value()
+ * chooses for the MMUs with segment registers: these have no HV mode.
+ */
+#define PPC_TRANSLATED_MMUIDX_BITS ((1 << 0) | (1 << 1))
 #endif
 
 #endif /* HELPER_REGS_H */
