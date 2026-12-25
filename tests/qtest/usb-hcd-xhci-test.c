@@ -528,6 +528,45 @@ static void test_xhci_isoch_ep_type_mismatch(void)
     xhci_test_end(&x);
 }
 
+/* The state of a controller without MSI-X vectors loads. */
+static void test_xhci_migrate_no_msix(void)
+{
+    const char *args = "-device nec-usb-xhci,msi=off,msix=off";
+    g_autofree char *path = NULL;
+    g_autofree char *uri = NULL;
+    QTestState *from, *to;
+    int fd = g_file_open_tmp("qtest-xhci-XXXXXX", &path, NULL);
+
+    g_assert_cmpint(fd, >=, 0);
+    close(fd);
+    uri = g_strdup_printf("file:%s", path);
+
+    from = qtest_init(args);
+    qtest_qmp_assert_success(from, "{ 'execute': 'migrate',"
+                             " 'arguments': { 'uri': %s } }", uri);
+    qtest_qmp_eventwait(from, "STOP");
+    for (;;) {
+        QDict *rsp = qtest_qmp_assert_success_ref(from,
+                                        "{ 'execute': 'query-migrate' }");
+        g_autofree char *status = g_strdup(qdict_get_str(rsp, "status"));
+
+        qobject_unref(rsp);
+        g_assert_cmpstr(status, !=, "failed");
+        if (g_str_equal(status, "completed")) {
+            break;
+        }
+        g_usleep(1000);
+    }
+    qtest_quit(from);
+
+    to = qtest_initf("%s -incoming defer", args);
+    qtest_qmp_assert_success(to, "{ 'execute': 'migrate-incoming',"
+                             " 'arguments': { 'uri': %s } }", uri);
+    qtest_qmp_eventwait(to, "RESUME");
+    qtest_quit(to);
+    unlink(path);
+}
+
 int main(int argc, char **argv)
 {
     int ret;
@@ -550,6 +589,7 @@ int main(int argc, char **argv)
                    test_xhci_intr_mfindex_32bit);
     qtest_add_func("/xhci/pci/isoch/ep-type-mismatch",
                    test_xhci_isoch_ep_type_mismatch);
+    qtest_add_func("/xhci/pci/migrate/no-msix", test_xhci_migrate_no_msix);
 
     qtest_start("-device nec-usb-xhci,id=xhci"
                 " -drive id=drive0,if=none,file=null-co://,"
