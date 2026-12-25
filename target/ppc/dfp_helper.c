@@ -147,6 +147,7 @@ static void dfp_set_round_mode_from_immediate(uint8_t r, uint8_t rmc,
 static void dfp_prepare_decimal64(struct PPC_DFP *dfp, ppc_fprp_t *a,
                                   ppc_fprp_t *b, CPUPPCState *env)
 {
+    ppc_fpscr_sync(env);
     decContextDefault(&dfp->context, DEC_INIT_DECIMAL64);
     dfp_prepare_rounding_mode(&dfp->context, env->fpscr);
     dfp->env = env;
@@ -171,6 +172,7 @@ static void dfp_prepare_decimal64(struct PPC_DFP *dfp, ppc_fprp_t *a,
 static void dfp_prepare_decimal128(struct PPC_DFP *dfp, ppc_fprp_t *a,
                                    ppc_fprp_t *b, CPUPPCState *env)
 {
+    ppc_fpscr_sync(env);
     decContextDefault(&dfp->context, DEC_INIT_DECIMAL128);
     dfp_prepare_rounding_mode(&dfp->context, env->fpscr);
     dfp->env = env;

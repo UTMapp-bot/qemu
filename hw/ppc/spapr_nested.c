@@ -211,6 +211,7 @@ static void nested_save_state(struct nested_ppc_state *save, PowerPCCPU *cpu)
         save->siar = env->spr[SPR_POWER_SIAR];
         save->sier = env->spr[SPR_POWER_SIER];
         save->vscr = ppc_get_vscr(env);
+        ppc_fpscr_sync(env);
         save->fpscr = env->fpscr;
     } else if (spapr_nested_api(spapr) == NESTED_API_KVM_HV) {
         save->tb_offset = env->tb_env->tb_offset;

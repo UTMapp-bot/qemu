@@ -7320,6 +7320,7 @@ static void ppc_cpu_reset_hold(Object *obj, ResetType type)
                               &env->fp_status);
     /* Similarly for flush-to-zero */
     set_float_ftz_detection(float_ftz_before_rounding, &env->fp_status);
+    ppc_update_fp_host(env);
 
     /*
      * PowerPC propagation rules:
@@ -7672,6 +7673,10 @@ void ppc_cpu_dump_state(CPUState *cs, FILE *f, int flags)
             if ((i & (RFPL - 1)) == (RFPL - 1)) {
                 qemu_fprintf(f, "\n");
             }
+        }
+        /* The monitor gets here while the CPU runs. */
+        if (qemu_cpu_is_self(cs) || cpu_is_stopped(cs)) {
+            ppc_fpscr_sync(env);
         }
         qemu_fprintf(f, "FPSCR " TARGET_FMT_lx "\n", env->fpscr);
     }
