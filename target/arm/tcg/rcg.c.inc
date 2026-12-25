@@ -12,7 +12,34 @@
 
 #ifdef TCG_HAVE_RCG
 
+#include "host/cpuinfo.h"
 #include "tcg/rcg-insn.h"
+
+/*
+ * What rcg-gen.py says of a gadget for an Advanced SIMD or floating-point
+ * instruction: it depends on FPCR, needs the host's crypto extensions, shifts
+ * to the right, or reads or writes the flags.
+ */
+enum {
+    RCG_SIMD_FP = 1,
+    RCG_SIMD_CRYPTO = 2,
+    RCG_SIMD_RIGHT = 4,
+    RCG_SIMD_FLAGS_IN = 8,
+    RCG_SIMD_FLAGS_OUT = 16,
+};
+
+/*
+ * An encoding that has a gadget: the bits of it that are not operands, which
+ * mask of rcg_simd_masks[] those are, the above, and the gadget's index, which
+ * is never 0.
+ */
+typedef struct RCGSimd {
+    uint32_t key;
+    uint8_t mask;
+    uint8_t flags;
+    uint16_t gadget;
+} RCGSimd;
+
 #include "tcg/rcg-table.c.inc"
 
 static bool rcg_ok(DisasContext *s)
@@ -549,6 +576,23 @@ static void rcg_data(RCGInsn *r, unsigned word, int rt, bool store)
     (store ? rcg_src : rcg_dst)(r, word, rt);
 }
 
+/* The same if it is a V register: these have no globals. */
+static void rcg_data_v(DisasContext *s, RCGInsn *r, unsigned word, int rt)
+{
+    rcg_word(r, word, vec_full_reg_offset(s, rt));
+}
+
+/* After a gadget that wrote the low 128 bits of @rd, clears the rest. */
+static void rcg_clear_high(DisasContext *s, int rd)
+{
+    unsigned vsz = vec_full_reg_size(s);
+
+    if (vsz > 16) {
+        tcg_gen_gvec_dup_imm(MO_64, vec_full_reg_offset(s, rd) + 16, vsz - 16,
+                             vsz - 16, 0);
+    }
+}
+
 static bool rcg_ldst_imm(DisasContext *s, arg_ldst_imm *a, MemOp memop,
                          int memidx, bool store)
 {
@@ -567,6 +611,26 @@ static bool rcg_ldst_imm(DisasContext *s, arg_ldst_imm *a, MemOp memop,
     return true;
 }
 
+static bool rcg_ldst_imm_v(DisasContext *s, int rt, int rn, bool w, bool p,
+                           int64_t imm, MemOp memop, bool store)
+{
+    RCGInsn r = { };
+
+    if (!rcg_mem_ok(s, memop, NULL)) {
+        return false;
+    }
+    rcg_data_v(s, &r, RCG_W_D, rt);
+    rcg_base(&r, rn, w);
+    rcg_word(&r, RCG_W_IMM, imm);
+    rcg_word_mem(&r, memop, get_mem_index(s));
+    rcg_emit(s, (store ? rcg_store_v : rcg_load_v)
+             [memop & MO_SIZE][rcg_mode_imm(w, p)], &r);
+    if (!store) {
+        rcg_clear_high(s, rt);
+    }
+    return true;
+}
+
 /* The mode of an index extended by @opt, and shifted by the size if @shift. */
 static unsigned rcg_mode_reg(int opt, bool shift)
 {
@@ -578,21 +642,32 @@ QEMU_BUILD_BUG_ON(RCG_MODE_XS != RCG_MODE_X + 1 ||
                   RCG_MODE_UWS != RCG_MODE_UW + 1 ||
                   RCG_MODE_SWS != RCG_MODE_SW + 1);
 
-static bool rcg_ldst_reg(DisasContext *s, arg_ldst *a, MemOp memop, bool store)
+static bool rcg_ldst_reg(DisasContext *s, arg_ldst *a, MemOp memop, bool store,
+                         bool vector)
 {
     unsigned size = memop & MO_SIZE;
     unsigned mode = rcg_mode_reg(a->opt, a->s && size);
+    const RCGGadget *g;
     RCGInsn r = { };
 
     if (!rcg_mem_ok(s, memop, NULL)) {
         return false;
     }
-    rcg_data(&r, RCG_W_D, a->rt, store);
+    if (vector) {
+        g = (store ? rcg_store_v : rcg_load_v)[size][mode];
+        rcg_data_v(s, &r, RCG_W_D, a->rt);
+    } else {
+        g = store ? rcg_store[size][mode] :
+            rcg_load[rcg_load_index(memop, a->ext)][mode];
+        rcg_data(&r, RCG_W_D, a->rt, store);
+    }
     rcg_src_sp(&r, RCG_W_N, a->rn);
     rcg_src(&r, RCG_W_M, a->rm);
     rcg_word_mem(&r, memop, get_mem_index(s));
-    rcg_emit(s, store ? rcg_store[size][mode] :
-             rcg_load[rcg_load_index(memop, a->ext)][mode], &r);
+    rcg_emit(s, g, &r);
+    if (vector && !store) {
+        rcg_clear_high(s, a->rt);
+    }
     return true;
 }
 
@@ -623,25 +698,108 @@ static bool rcg_ldst_ordered(DisasContext *s, int rt, int rn, int64_t imm,
 }
 
 static bool rcg_ldst_pair(DisasContext *s, arg_ldstpair *a, MemOp memop,
-                          bool store)
+                          bool store, bool vector)
 {
     unsigned mode = rcg_mode_imm(a->w, a->p);
+    const RCGGadget *g;
     RCGInsn r = { };
 
     if (!rcg_mem_ok(s, memop, NULL)) {
         return false;
     }
-    rcg_data(&r, RCG_W_D, a->rt, store);
-    rcg_data(&r, RCG_W_D2, a->rt2, store);
+    if (vector) {
+        g = (store ? rcg_stp_v : rcg_ldp_v)[a->sz - MO_32][mode];
+        rcg_data_v(s, &r, RCG_W_D, a->rt);
+        rcg_data_v(s, &r, RCG_W_D2, a->rt2);
+    } else {
+        g = store ? rcg_stp[a->sz - MO_32][mode] :
+            rcg_ldp[a->sign ? 2 : a->sz - MO_32][mode];
+        rcg_data(&r, RCG_W_D, a->rt, store);
+        rcg_data(&r, RCG_W_D2, a->rt2, store);
+    }
     rcg_base(&r, a->rn, a->w);
     rcg_word(&r, RCG_W_IMM, (int64_t)a->imm << a->sz);
     rcg_word_mem(&r, memop, get_mem_index(s));
-    rcg_emit(s, store ? rcg_stp[a->sz - MO_32][mode] :
-             rcg_ldp[a->sign ? 2 : a->sz - MO_32][mode], &r);
+    rcg_emit(s, g, &r);
+    if (vector && !store) {
+        rcg_clear_high(s, a->rt);
+        rcg_clear_high(s, a->rt2);
+    }
     return true;
 }
 
-static bool rcg_ld_lit(DisasContext *s, int rt, int64_t diff, MemOp memop)
+/* The base after an LD1 or ST1: plus @total, or plus register @rm. */
+static void rcg_post_index(DisasContext *s, int rn, int rm, int total)
+{
+    if (rm == 31) {
+        rcg_alu(s, rcg_alu_i[RCG_ALU_ADD][1], false, true, rn, true, rn, 31,
+                total);
+    } else {
+        rcg_alu(s, rcg_alu_r[RCG_ALU_ADD][1][0], false, true, rn, true, rn, rm,
+                0);
+    }
+}
+
+/*
+ * LD1 and ST1 of one to four whole registers, which are bytes in the same
+ * order whatever their elements are: one gadget for each two registers. As
+ * with TCG's ops, the first may be loaded before the next faults.
+ */
+static bool rcg_ldst1_mult(DisasContext *s, arg_ldst_mult *a, bool store)
+{
+    MemOp size = a->q ? MO_128 : MO_64;
+    MemOp memop = MO_LE | size | MO_ATOM_IFALIGN_PAIR;
+
+    if (a->selem != 1 || s->align_mem || !rcg_mem_ok(s, memop, NULL)) {
+        return false;
+    }
+    for (int r = 0; r < a->rpt; r += 2) {
+        const RCGGadget *g;
+        bool pair = r + 1 < a->rpt;
+        RCGInsn insn = { };
+
+        if (pair) {
+            g = (store ? rcg_stp_v : rcg_ldp_v)[size - MO_32][RCG_MODE_I];
+            rcg_data_v(s, &insn, RCG_W_D2, (a->rt + r + 1) % 32);
+        } else {
+            g = (store ? rcg_store_v : rcg_load_v)[size][RCG_MODE_I];
+        }
+        rcg_data_v(s, &insn, RCG_W_D, (a->rt + r) % 32);
+        rcg_base(&insn, a->rn, false);
+        rcg_word(&insn, RCG_W_IMM, r << size);
+        rcg_word_mem(&insn, memop, get_mem_index(s));
+        rcg_emit(s, g, &insn);
+    }
+    for (int r = 0; r < a->rpt && !store; r++) {
+        rcg_clear_high(s, (a->rt + r) % 32);
+    }
+    if (a->p) {
+        rcg_post_index(s, a->rn, a->rm, a->rpt << size);
+    }
+    return true;
+}
+
+static bool rcg_do_ld1r(DisasContext *s, arg_LD_single_repl *a, MemOp memop)
+{
+    RCGInsn r = { };
+
+    if (a->selem != 1 || !rcg_mem_ok(s, memop, NULL)) {
+        return false;
+    }
+    rcg_data_v(s, &r, RCG_W_D, a->rt);
+    rcg_base(&r, a->rn, false);
+    rcg_word(&r, RCG_W_IMM, 0);
+    rcg_word_mem(&r, memop, get_mem_index(s));
+    rcg_emit(s, rcg_ld1r[a->scale][a->q], &r);
+    rcg_clear_high(s, a->rt);
+    if (a->p) {
+        rcg_post_index(s, a->rn, a->rm, 1 << a->scale);
+    }
+    return true;
+}
+
+static bool rcg_ld_lit(DisasContext *s, int rt, int64_t diff, MemOp memop,
+                       bool vector)
 {
     RCGInsn r = { };
 
@@ -650,8 +808,14 @@ static bool rcg_ld_lit(DisasContext *s, int rt, int64_t diff, MemOp memop)
     }
     rcg_word(&r, RCG_W_N, offsetof(CPUARMState, pc));
     rcg_word_mem(&r, memop, get_mem_index(s));
-    rcg_dst(&r, RCG_W_D, rt);
-    rcg_emit(s, rcg_load[rcg_load_index(memop, false)][RCG_MODE_I], &r);
+    if (vector) {
+        rcg_data_v(s, &r, RCG_W_D, rt);
+        rcg_emit(s, rcg_load_v[memop & MO_SIZE][RCG_MODE_I], &r);
+        rcg_clear_high(s, rt);
+    } else {
+        rcg_dst(&r, RCG_W_D, rt);
+        rcg_emit(s, rcg_load[rcg_load_index(memop, false)][RCG_MODE_I], &r);
+    }
     return true;
 }
 
@@ -748,6 +912,255 @@ static bool rcg_atomic_ld(DisasContext *s, int op, int rt, int rs, int rn,
     return true;
 }
 
+/*
+ * Advanced SIMD and floating point
+ */
+
+static bool decode_esz_idx(int imm, MemOp *pesz, unsigned *pidx);
+
+/* A word that is the env offset of element @idx of V register @reg. */
+static void rcg_element(DisasContext *s, RCGInsn *r, unsigned word, int reg,
+                        unsigned idx, MemOp esz)
+{
+    rcg_word(r, word, vec_reg_offset(s, reg, idx, esz));
+}
+
+/*
+ * What copies between general registers, V registers and their elements, and
+ * from immediates: the gadget, with @r filled in, or NULL.
+ */
+static const RCGGadget *rcg_simd_copy(DisasContext *s, uint32_t insn,
+                                      RCGInsn *r)
+{
+    int rd = extract32(insn, 0, 5), rn = extract32(insn, 5, 5);
+    int imm5 = extract32(insn, 16, 5);
+    bool q = extract32(insn, 30, 1);
+    MemOp esz = MO_64;
+    unsigned idx = 0;
+
+    rcg_data_v(s, r, RCG_W_D, rd);
+    if ((insn & 0x9fe08400) == 0x0e000400 ||
+        (insn & 0xffe0fc00) == 0x5e000400) {
+        int imm4 = extract32(insn, 11, 4);
+
+        if (!decode_esz_idx(imm5, &esz, &idx)) {
+            return NULL;
+        }
+        if (insn & (1 << 29)) {
+            /* INS (element) */
+            rcg_element(s, r, RCG_W_N, rn, imm4 >> esz, esz);
+            return rcg_ins[esz][idx];
+        }
+        if (insn & (1 << 28)) {
+            /* DUP (element), scalar */
+            rcg_element(s, r, RCG_W_N, rn, idx, esz);
+            return rcg_dup_s[esz];
+        }
+        switch (imm4) {
+        case 0: /* DUP (element) */
+            rcg_element(s, r, RCG_W_N, rn, idx, esz);
+            return rcg_dup[esz][q];
+        case 1: /* DUP (general) */
+            rcg_src(r, RCG_W_N, rn);
+            return rcg_dup[esz][q];
+        case 3: /* INS (general) */
+            rcg_src(r, RCG_W_N, rn);
+            return rcg_ins[esz][idx];
+        case 5: /* SMOV */
+            rcg_dst(r, RCG_W_XD, rd);
+            rcg_element(s, r, RCG_W_N, rn, idx, esz);
+            return rcg_smov[esz][q];
+        case 7: /* UMOV */
+            rcg_dst(r, RCG_W_XD, rd);
+            rcg_element(s, r, RCG_W_N, rn, idx, esz);
+            return rcg_umov[esz];
+        }
+        return NULL;
+    }
+    if ((insn & 0x9ff80c00) == 0x0f000400) {
+        /* MOVI, MVNI, ORR, BIC and FMOV (vector, immediate) */
+        int abcdefgh = extract32(insn, 16, 3) << 5 | rn;
+        int cmode = extract32(insn, 12, 4), op = extract32(insn, 29, 1);
+
+        rcg_word(r, RCG_W_IMM64, asimd_imm_const(abcdefgh, cmode, op));
+        return rcg_modified[(cmode & 1) && cmode < 12 ? 1 + op : 0][q];
+    }
+    if ((insn & 0xffa01fe0) == 0x1e201000) {
+        /* FMOV (scalar, immediate) */
+        esz = extract32(insn, 22, 1) ? MO_64 : MO_32;
+        rcg_word(r, RCG_W_IMM64,
+                 vfp_expand_imm(esz, extract32(insn, 13, 8)));
+        return rcg_modified[0][0];
+    }
+    switch (insn & 0xfffffc00) {
+    case 0x1e204000: /* FMOV Sd, Sn */
+        esz = MO_32;
+        /* fall through */
+    case 0x1e604000: /* FMOV Dd, Dn */
+        rcg_element(s, r, RCG_W_N, rn, 0, esz);
+        return rcg_dup_s[esz];
+    case 0x1e270000: /* FMOV Sd, Wn */
+        esz = MO_32;
+        /* fall through */
+    case 0x9e670000: /* FMOV Dd, Xn */
+        rcg_src(r, RCG_W_N, rn);
+        return rcg_dup_s[esz];
+    case 0x9eaf0000: /* FMOV Vd.D[1], Xn */
+        rcg_src(r, RCG_W_N, rn);
+        return rcg_ins[MO_64][1];
+    case 0x1e260000: /* FMOV Wd, Sn */
+        esz = MO_32;
+        /* fall through */
+    case 0x9e660000: /* FMOV Xd, Dn */
+    case 0x9eae0000: /* FMOV Xd, Vn.D[1] */
+        rcg_dst(r, RCG_W_XD, rd);
+        rcg_element(s, r, RCG_W_N, rn, insn == (insn | 0x00080000), esz);
+        return rcg_umov[esz];
+    }
+    return NULL;
+}
+
+static uint32_t rcg_simd_hash(uint32_t key, unsigned mask)
+{
+    return ((key ^ mask) * 0x9e3779b1u) >> (32 - RCG_SIMD_HASH_BITS);
+}
+
+static const RCGSimd *rcg_simd_find(uint32_t insn)
+{
+    for (unsigned i = 0; i < ARRAY_SIZE(rcg_simd_masks); i++) {
+        uint32_t key = insn & rcg_simd_masks[i];
+        uint32_t at = rcg_simd_hash(key, i);
+
+        while (rcg_simd_table[at].gadget) {
+            if (rcg_simd_table[at].key == key && rcg_simd_table[at].mask == i) {
+                return &rcg_simd_table[at];
+            }
+            at = (at + 1) % ARRAY_SIZE(rcg_simd_table);
+        }
+    }
+    return NULL;
+}
+
+/* Sets operand word @name, from where @insn has such an operand. */
+static void rcg_simd_word(DisasContext *s, RCGInsn *r, unsigned name,
+                          uint32_t insn, unsigned flags)
+{
+    int rd = extract32(insn, 0, 5), rn = extract32(insn, 5, 5);
+    int rm = extract32(insn, 16, 5);
+
+    switch (name) {
+    case RCG_W_D:
+        rcg_data_v(s, r, name, rd);
+        break;
+    case RCG_W_N:
+        rcg_data_v(s, r, name, rn);
+        break;
+    case RCG_W_N2:
+        rcg_data_v(s, r, name, (rn + 1) % 32);
+        break;
+    case RCG_W_M:
+        rcg_data_v(s, r, name, rm);
+        break;
+    case RCG_W_A:
+        rcg_data_v(s, r, name, extract32(insn, 10, 5));
+        break;
+    case RCG_W_XD:
+        rcg_dst(r, name, rd);
+        break;
+    case RCG_W_XN:
+        rcg_src(r, name, rn);
+        break;
+    case RCG_W_NZCV:
+        rcg_word(r, name, (int32_t)(insn << 28));
+        break;
+    case RCG_W_SH:
+    case RCG_W_MASK:
+    {
+        /* The highest bit of immh that is set says the size. */
+        int imm = extract32(insn, 16, 7);
+        int esize = 8 << (28 - clz32(imm));
+        int count = flags & RCG_SIMD_RIGHT ? 2 * esize - imm : imm - esize;
+
+        if (name == RCG_W_SH) {
+            /* A shift to the left by a negative amount goes right. */
+            rcg_word(r, name, flags & RCG_SIMD_RIGHT ? -count : count);
+        } else if (count == esize) {
+            rcg_word(r, name, 0);
+        } else {
+            /* The bits of an element that the shifted ones take. */
+            rcg_word(r, name, MAKE_64BIT_MASK(flags & RCG_SIMD_RIGHT ? 0
+                                                                     : count,
+                                              esize - count));
+        }
+        break;
+    }
+    case RCG_W_ELT:
+    {
+        MemOp esz = extract32(insn, 22, 2);
+        int hlm = extract32(insn, 11, 1) << 2 | extract32(insn, 20, 2);
+
+        rcg_element(s, r, name, esz == MO_16 ? rm % 16 : rm,
+                    hlm >> (esz - MO_16), esz);
+        break;
+    }
+    default:
+        g_assert_not_reached();
+    }
+}
+
+/*
+ * The hook for all of these but loads and stores. fp_access_check() is what
+ * their trans_*() functions call when nothing is left to check, and if it
+ * returns false they emit nothing.
+ */
+static bool rcg_simd(DisasContext *s)
+{
+    const uint32_t insn = s->insn;
+    const RCGGadget *g;
+    unsigned flags = 0;
+    bool writes_v = false;
+    RCGInsn r = { };
+
+    /* Loads, stores and SVE also check for access, but are not here. */
+    if (extract32(insn, 25, 3) != 7 || !rcg_ok(s)) {
+        return false;
+    }
+    g = rcg_simd_copy(s, insn, &r);
+    if (!g) {
+        const unsigned crypto = CPUINFO_AES | CPUINFO_PMULL | CPUINFO_SHA;
+        const RCGSimd *e = rcg_simd_find(insn);
+
+        if (!e) {
+            return false;
+        }
+        flags = e->flags;
+        if (((flags & RCG_SIMD_FP) &&
+             (s->fpcr_ah || s->fpcr_nep || s->fpcr_fiz)) ||
+            ((flags & RCG_SIMD_CRYPTO) && (cpuinfo & crypto) != crypto)) {
+            return false;
+        }
+        g = &rcg_gadgets[e->gadget];
+        r = (RCGInsn){ };
+        for (int i = 0; i < RCG_MAX_WORDS && g->words[i] != RCG_W_END; i++) {
+            rcg_simd_word(s, &r, g->words[i], insn, flags);
+        }
+    }
+    if (flags & RCG_SIMD_FLAGS_IN) {
+        rcg_flags_in(&r);
+    }
+    if (flags & RCG_SIMD_FLAGS_OUT) {
+        rcg_flags_out(&r);
+    }
+    for (int i = 0; i < RCG_MAX_WORDS && g->words[i] != RCG_W_END; i++) {
+        writes_v |= g->words[i] == RCG_W_D;
+    }
+    rcg_emit(s, g, &r);
+    if (writes_v) {
+        rcg_clear_high(s, extract32(insn, 0, 5));
+    }
+    return true;
+}
+
 #else
 
 /* What trans_*() functions name to say which gadget, without RCG. */
@@ -758,6 +1171,7 @@ enum {
     RCG_ATOMIC_SWP,
 };
 
+#define rcg_simd(...)           false
 #define rcg_addsub_imm(...)     false
 #define rcg_addsub_reg(...)     false
 #define rcg_addsub_ext(...)     false
@@ -779,9 +1193,12 @@ enum {
 #define rcg_b_cond(...)         false
 #define rcg_indirect(...)       false
 #define rcg_ldst_imm(...)       false
+#define rcg_ldst_imm_v(...)     false
 #define rcg_ldst_reg(...)       false
 #define rcg_ldst_ordered(...)   false
 #define rcg_ldst_pair(...)      false
+#define rcg_ldst1_mult(...)     false
+#define rcg_do_ld1r(...)        false
 #define rcg_ld_lit(...)         false
 #define rcg_load_exclusive(...)     false
 #define rcg_store_exclusive(...)    false
