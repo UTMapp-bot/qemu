@@ -141,6 +141,7 @@ uint8_t cpu_ldb_mmu(CPUArchState *env, vaddr addr, MemOpIdx oi, uintptr_t ra)
 
     tcg_debug_assert((get_memop(oi) & MO_SIZE) == MO_UB);
     ret = do_ld1_mmu(env_cpu(env), addr, oi, ra, MMU_DATA_LOAD);
+    cpu_order_load(env_cpu(env));
     plugin_load_cb(env, addr, ret, 0, oi);
     return ret;
 }
@@ -152,6 +153,7 @@ uint16_t cpu_ldw_mmu(CPUArchState *env, vaddr addr,
 
     tcg_debug_assert((get_memop(oi) & MO_SIZE) == MO_16);
     ret = do_ld2_mmu(env_cpu(env), addr, oi, ra, MMU_DATA_LOAD);
+    cpu_order_load(env_cpu(env));
     plugin_load_cb(env, addr, ret, 0, oi);
     return ret;
 }
@@ -163,6 +165,7 @@ uint32_t cpu_ldl_mmu(CPUArchState *env, vaddr addr,
 
     tcg_debug_assert((get_memop(oi) & MO_SIZE) == MO_32);
     ret = do_ld4_mmu(env_cpu(env), addr, oi, ra, MMU_DATA_LOAD);
+    cpu_order_load(env_cpu(env));
     plugin_load_cb(env, addr, ret, 0, oi);
     return ret;
 }
@@ -174,6 +177,7 @@ uint64_t cpu_ldq_mmu(CPUArchState *env, vaddr addr,
 
     tcg_debug_assert((get_memop(oi) & MO_SIZE) == MO_64);
     ret = do_ld8_mmu(env_cpu(env), addr, oi, ra, MMU_DATA_LOAD);
+    cpu_order_load(env_cpu(env));
     plugin_load_cb(env, addr, ret, 0, oi);
     return ret;
 }
@@ -185,6 +189,7 @@ Int128 cpu_ld16_mmu(CPUArchState *env, vaddr addr,
 
     tcg_debug_assert((get_memop(oi) & MO_SIZE) == MO_128);
     ret = do_ld16_mmu(env_cpu(env), addr, oi, ra);
+    cpu_order_load(env_cpu(env));
     plugin_load_cb(env, addr, int128_getlo(ret), int128_gethi(ret), oi);
     return ret;
 }

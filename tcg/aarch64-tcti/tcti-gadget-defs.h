@@ -24,9 +24,11 @@
 
 /*
  * The MMU indices that have TLB fast-path gadgets, which are 0 to this minus
- * one. Must match QEMU_TLB_FAST_MMU_INDICES in tcti_memory.py.
+ * one; and those that have ordered ones. Must match QEMU_TLB_FAST_MMU_INDICES
+ * and TLB_ORDERED_MMU_INDICES in tcti_memory.py.
  */
 #define TCTI_TLB_FAST_MMU_INDICES 8
+#define TCTI_TLB_ORDERED_MMU_INDICES 6
 
 /* LDP takes a signed, 8-byte scaled 7-bit offset. */
 QEMU_BUILD_BUG_ON(TCTI_TLB_FAST_OFS(TCTI_TLB_FAST_MMU_INDICES - 1) < -512);

@@ -6,6 +6,7 @@
 #include "accel/tcg/cpu-ldst.h"
 #include "accel/tcg/probe.h"
 #include "exec/target_page.h"
+#include "exec/translation-block.h"
 #include "access.h"
 
 
@@ -84,12 +85,28 @@ static void *access_ptr(X86Access *ac, vaddr addr, unsigned len)
 #endif
 }
 
+/*
+ * TCTI may order guest accesses with load-acquire instructions, which can
+ * pass a plain load before them: see cpu_order_load() in accel/tcg.
+ */
+static void access_order_load(X86Access *ac)
+{
+#ifdef CONFIG_TCG_THREADED_INTERPRETER
+    if (env_cpu(ac->env)->tcg_cflags & CF_PARALLEL) {
+        smp_rmb();
+    }
+#endif
+}
+
 uint8_t access_ldb(X86Access *ac, vaddr addr)
 {
     void *p = access_ptr(ac, addr, sizeof(uint8_t));
 
     if (likely(p)) {
-        return ldub_p(p);
+        uint8_t ret = ldub_p(p);
+
+        access_order_load(ac);
+        return ret;
     }
     return cpu_ldub_mmuidx_ra(ac->env, addr, ac->mmu_idx, ac->ra);
 }
@@ -99,7 +116,10 @@ uint16_t access_ldw(X86Access *ac, vaddr addr)
     void *p = access_ptr(ac, addr, sizeof(uint16_t));
 
     if (likely(p)) {
-        return lduw_le_p(p);
+        uint16_t ret = lduw_le_p(p);
+
+        access_order_load(ac);
+        return ret;
     }
     return cpu_lduw_le_mmuidx_ra(ac->env, addr, ac->mmu_idx, ac->ra);
 }
@@ -109,7 +129,10 @@ uint32_t access_ldl(X86Access *ac, vaddr addr)
     void *p = access_ptr(ac, addr, sizeof(uint32_t));
 
     if (likely(p)) {
-        return ldl_le_p(p);
+        uint32_t ret = ldl_le_p(p);
+
+        access_order_load(ac);
+        return ret;
     }
     return cpu_ldl_le_mmuidx_ra(ac->env, addr, ac->mmu_idx, ac->ra);
 }
@@ -119,7 +142,10 @@ uint64_t access_ldq(X86Access *ac, vaddr addr)
     void *p = access_ptr(ac, addr, sizeof(uint64_t));
 
     if (likely(p)) {
-        return ldq_le_p(p);
+        uint64_t ret = ldq_le_p(p);
+
+        access_order_load(ac);
+        return ret;
     }
     return cpu_ldq_le_mmuidx_ra(ac->env, addr, ac->mmu_idx, ac->ra);
 }

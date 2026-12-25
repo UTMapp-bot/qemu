@@ -92,6 +92,10 @@ lowest eight MMU indexes. Everything else has only the call to the helper, as do
 alignment larger than their size. The offset and the layout of the TLB are operands of the gadget's
 `asm`, so the compiler fills them in.
 
+For a guest with total store order there are _ordered_ variants, which use `LDAPR` and `STLR` instead
+of a barrier before every access. They need FEAT_LRCPC and FEAT_LSE2, which is checked when QEMU
+starts, and `-accel tcg,tcti-ordered=off` turns them off.
+
 The templates for all of these are in `tcti_memory.py`.
 
 There are no byte-swapping accesses, as `tcg_target_has_memory_bswap()` tells TCG to swap in a
