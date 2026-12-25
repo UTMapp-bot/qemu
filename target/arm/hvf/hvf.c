@@ -2844,10 +2844,25 @@ static int hvf_handle_exception(CPUState *cpu, hv_vcpu_exit_exception_t *excp)
         bool ea = (syndrome >> 9) & 1;
         bool s1ptw = (syndrome >> 7) & 1;
         uint32_t ifsc = (syndrome >> 0) & 0x3f;
+        AddressSpace *as = cpu_get_address_space(cpu, ARMASIdx_NS);
+        hwaddr xlat;
+        MemoryRegion *mr;
 
-        trace_hvf_insn_abort(env->pc, set, fnv, ea, s1ptw, ifsc);
+        trace_hvf_insn_abort(excp->virtual_address, set, fnv, ea, s1ptw, ifsc);
 
-        /* fall through */
+        mr = address_space_translate(as, excp->physical_address, &xlat, NULL,
+                                     false, MEMTXATTRS_UNSPECIFIED);
+        if (ifsc < 0x10 && !memory_region_is_ram_device(mr) &&
+            (memory_region_is_ram(mr) || mr->rom_device) &&
+            !hvf_is_unmapped_ram(excp->physical_address)) {
+            /* The mapping is gone only for a moment, as for data aborts. */
+            break;
+        }
+
+        /* Code cannot run from the registers of a device. */
+        hvf_raise_abort(cpu, EXCP_PREFETCH_ABORT, excp->virtual_address,
+                        false, s1ptw, ifsc < 0x10 ? 0x10 : ifsc);
+        break;
     }
     default:
         cpu_synchronize_state(cpu);
