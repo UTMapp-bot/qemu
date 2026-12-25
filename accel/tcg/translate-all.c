@@ -38,6 +38,7 @@
 #include "internal-common.h"
 #include "tcg/perf.h"
 #include "tcg/insn-start-words.h"
+#include "handoff-code.h"
 
 TBContext tb_ctx;
 
@@ -259,7 +260,7 @@ static int setjmp_gen_code(CPUArchState *env, TranslationBlock *tb,
 }
 
 /* Called with mmap_lock held for user mode emulation.  */
-TranslationBlock *tb_gen_code(CPUState *cpu, TCGTBCPUState s)
+TranslationBlock *tb_gen_code(CPUState *cpu, TCGTBCPUState s, bool *reused)
 {
     CPUArchState *env = cpu_env(cpu);
     TranslationBlock *tb, *existing_tb;
@@ -269,6 +270,7 @@ TranslationBlock *tb_gen_code(CPUState *cpu, TCGTBCPUState s)
     int64_t ti;
     void *host_pc;
 
+    *reused = false;
     assert_memory_lock();
     qemu_thread_jit_write();
 
@@ -287,7 +289,8 @@ TranslationBlock *tb_gen_code(CPUState *cpu, TCGTBCPUState s)
 
  buffer_overflow:
     assert_no_pages_locked();
-    tb = tcg_tb_alloc(tcg_ctx);
+    tb = tcg_tb_alloc(tcg_ctx, s.cflags & CF_HANDOFF_GUARD ?
+                      tcg_handoff_alloc_size(max_insns) : 0);
     if (unlikely(!tb)) {
         /*
          * Flush must be done.  Always exit the cpu loop so that the
@@ -319,6 +322,13 @@ TranslationBlock *tb_gen_code(CPUState *cpu, TCGTBCPUState s)
     tcg_ctx->guest_mo = cpu->cc->tcg_ops->guest_default_memory_order;
 
  restart_translate:
+    if (s.cflags & CF_HANDOFF_GUARD) {
+        TcgHandoffCode *code = tcg_handoff_code(tb);
+
+        memset(code, 0, tcg_handoff_alloc_size(max_insns));
+        code->size = tcg_handoff_code_size(max_insns);
+        code->consistent = true;
+    }
     trace_translate_block(tb, s.pc, tb->tc.ptr);
 
     gen_code_size = setjmp_gen_code(env, tb, s.pc, host_pc, &max_insns, &ti);
@@ -530,10 +540,9 @@ TranslationBlock *tb_gen_code(CPUState *cpu, TCGTBCPUState s)
 
     /* if the TB already exists, discard what we just translated */
     if (unlikely(existing_tb != tb)) {
-        uintptr_t orig_aligned = (uintptr_t)gen_code_buf;
-
-        orig_aligned -= ROUND_UP(sizeof(*tb), qemu_icache_linesize);
-        qatomic_set(&tcg_ctx->code_gen_ptr, (void *)orig_aligned);
+        /* Release the TB, and the guest code of a guarded one after it. */
+        *reused = true;
+        qatomic_set(&tcg_ctx->code_gen_ptr, (void *)tb);
         tcg_tb_remove(tb);
         return existing_tb;
     }
