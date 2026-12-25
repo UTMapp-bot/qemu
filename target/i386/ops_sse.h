@@ -21,6 +21,7 @@
 #include "crypto/aes.h"
 #include "crypto/aes-round.h"
 #include "crypto/clmul.h"
+#include "ops_sse_host.h"
 
 #if SHIFT == 0
 #define Reg MMXReg
@@ -45,6 +46,8 @@
 #endif
 
 #define LANE_WIDTH (SHIFT ? 16 : 8)
+/* The 128-bit lanes of an XMM or YMM register, for the host fast paths. */
+#define HOST_LANES (SHIFT == 2 ? 2 : 1)
 #define PACK_WIDTH (LANE_WIDTH / 2)
 
 #if SHIFT == 0
@@ -463,11 +466,32 @@ void glue(HELPER(pshufhw), SUFFIX)(Reg *d, Reg *s, int order)
 /* FPU ops */
 /* XXX: not accurate */
 
+/*
+ * HOST_P_<name>/HOST_S_<name>: the host FPU fast path for packed and scalar
+ * forms (ops_sse_host.h); false when softfloat must do it.
+ */
+#define HOST_P_add(w, d, v, s, n) sse_host_ ## w(env, d, v, s, n, SSE_HOST_ADD)
+#define HOST_P_sub(w, d, v, s, n) sse_host_ ## w(env, d, v, s, n, SSE_HOST_SUB)
+#define HOST_P_mul(w, d, v, s, n) sse_host_ ## w(env, d, v, s, n, SSE_HOST_MUL)
+#define HOST_P_div(w, d, v, s, n) sse_host_ ## w(env, d, v, s, n, SSE_HOST_DIV)
+#define HOST_P_min(w, d, v, s, n) sse_host_minmax_ ## w(env, d, v, s, n, false)
+#define HOST_P_max(w, d, v, s, n) sse_host_minmax_ ## w(env, d, v, s, n, true)
+#define HOST_S_add(w, d, v, s) sse_host_ ## w(env, d, v, s, SSE_HOST_ADD)
+#define HOST_S_sub(w, d, v, s) sse_host_ ## w(env, d, v, s, SSE_HOST_SUB)
+#define HOST_S_mul(w, d, v, s) sse_host_ ## w(env, d, v, s, SSE_HOST_MUL)
+#define HOST_S_div(w, d, v, s) sse_host_ ## w(env, d, v, s, SSE_HOST_DIV)
+#define HOST_S_min(w, d, v, s) sse_host_minmax_ ## w(env, d, v, s, false)
+#define HOST_S_max(w, d, v, s) sse_host_minmax_ ## w(env, d, v, s, true)
+
 #define SSE_HELPER_P(name, F)                                           \
     void HELPER(glue(name ## ps, SUFFIX))(CPUX86State *env,             \
             Reg *d, Reg *v, Reg *s)                                     \
     {                                                                   \
         int i;                                                          \
+        if (HOST_P_ ## name(ps, &d->ZMM_S(0), &v->ZMM_S(0),             \
+                            &s->ZMM_S(0), 2 << SHIFT)) {                \
+            return;                                                     \
+        }                                                               \
         for (i = 0; i < 2 << SHIFT; i++) {                              \
             d->ZMM_S(i) = F(32, v->ZMM_S(i), s->ZMM_S(i));              \
         }                                                               \
@@ -477,6 +501,10 @@ void glue(HELPER(pshufhw), SUFFIX)(Reg *d, Reg *s, int order)
             Reg *d, Reg *v, Reg *s)                                     \
     {                                                                   \
         int i;                                                          \
+        if (HOST_P_ ## name(pd, &d->ZMM_D(0), &v->ZMM_D(0),             \
+                            &s->ZMM_D(0), 1 << SHIFT)) {                \
+            return;                                                     \
+        }                                                               \
         for (i = 0; i < 1 << SHIFT; i++) {                              \
             d->ZMM_D(i) = F(64, v->ZMM_D(i), s->ZMM_D(i));              \
         }                                                               \
@@ -490,7 +518,9 @@ void glue(HELPER(pshufhw), SUFFIX)(Reg *d, Reg *s, int order)
     void HELPER(name ## ss)(CPUX86State *env, Reg *d, Reg *v, Reg *s)   \
     {                                                                   \
         int i;                                                          \
-        d->ZMM_S(0) = F(32, v->ZMM_S(0), s->ZMM_S(0));                  \
+        if (!HOST_S_ ## name(ss, &d->ZMM_S(0), v->ZMM_S(0), s->ZMM_S(0))) { \
+            d->ZMM_S(0) = F(32, v->ZMM_S(0), s->ZMM_S(0));              \
+        }                                                               \
         for (i = 1; i < 2 << SHIFT; i++) {                              \
             d->ZMM_L(i) = v->ZMM_L(i);                                  \
         }                                                               \
@@ -499,7 +529,9 @@ void glue(HELPER(pshufhw), SUFFIX)(Reg *d, Reg *s, int order)
     void HELPER(name ## sd)(CPUX86State *env, Reg *d, Reg *v, Reg *s)   \
     {                                                                   \
         int i;                                                          \
-        d->ZMM_D(0) = F(64, v->ZMM_D(0), s->ZMM_D(0));                  \
+        if (!HOST_S_ ## name(sd, &d->ZMM_D(0), v->ZMM_D(0), s->ZMM_D(0))) { \
+            d->ZMM_D(0) = F(64, v->ZMM_D(0), s->ZMM_D(0));              \
+        }                                                               \
         for (i = 1; i < 1 << SHIFT; i++) {                              \
             d->ZMM_Q(i) = v->ZMM_Q(i);                                  \
         }                                                               \
@@ -535,6 +567,10 @@ SSE_HELPER_S(max, FPU_MAX)
 void glue(HELPER(sqrtps), SUFFIX)(CPUX86State *env, Reg *d, Reg *s)
 {
     int i;
+    if (sse_host_unary_s(env, &d->ZMM_S(0), &s->ZMM_S(0), 2 << SHIFT,
+                         SSE_HOST_SQRT)) {
+        return;
+    }
     for (i = 0; i < 2 << SHIFT; i++) {
         d->ZMM_S(i) = float32_sqrt(s->ZMM_S(i), &env->sse_status);
     }
@@ -543,6 +579,10 @@ void glue(HELPER(sqrtps), SUFFIX)(CPUX86State *env, Reg *d, Reg *s)
 void glue(HELPER(sqrtpd), SUFFIX)(CPUX86State *env, Reg *d, Reg *s)
 {
     int i;
+    if (sse_host_unary_d(env, &d->ZMM_D(0), &s->ZMM_D(0), 1 << SHIFT,
+                         SSE_HOST_SQRT)) {
+        return;
+    }
     for (i = 0; i < 1 << SHIFT; i++) {
         d->ZMM_D(i) = float64_sqrt(s->ZMM_D(i), &env->sse_status);
     }
@@ -552,7 +592,9 @@ void glue(HELPER(sqrtpd), SUFFIX)(CPUX86State *env, Reg *d, Reg *s)
 void HELPER(sqrtss)(CPUX86State *env, Reg *d, Reg *v, Reg *s)
 {
     int i;
-    d->ZMM_S(0) = float32_sqrt(s->ZMM_S(0), &env->sse_status);
+    if (!sse_host_unary_s(env, &d->ZMM_S(0), &s->ZMM_S(0), 1, SSE_HOST_SQRT)) {
+        d->ZMM_S(0) = float32_sqrt(s->ZMM_S(0), &env->sse_status);
+    }
     for (i = 1; i < 2 << SHIFT; i++) {
         d->ZMM_L(i) = v->ZMM_L(i);
     }
@@ -561,7 +603,9 @@ void HELPER(sqrtss)(CPUX86State *env, Reg *d, Reg *v, Reg *s)
 void HELPER(sqrtsd)(CPUX86State *env, Reg *d, Reg *v, Reg *s)
 {
     int i;
-    d->ZMM_D(0) = float64_sqrt(s->ZMM_D(0), &env->sse_status);
+    if (!sse_host_unary_d(env, &d->ZMM_D(0), &s->ZMM_D(0), 1, SSE_HOST_SQRT)) {
+        d->ZMM_D(0) = float64_sqrt(s->ZMM_D(0), &env->sse_status);
+    }
     for (i = 1; i < 1 << SHIFT; i++) {
         d->ZMM_Q(i) = v->ZMM_Q(i);
     }
@@ -572,6 +616,10 @@ void HELPER(sqrtsd)(CPUX86State *env, Reg *d, Reg *v, Reg *s)
 void glue(HELPER(cvtps2pd), SUFFIX)(CPUX86State *env, Reg *d, Reg *s)
 {
     int i;
+
+    if (sse_host_cvtps2pd(env, &d->ZMM_D(0), &s->ZMM_S(0), 1 << SHIFT)) {
+        return;
+    }
     for (i = 1 << SHIFT; --i >= 0; ) {
         d->ZMM_D(i) = float32_to_float64(s->ZMM_S(i), &env->sse_status);
     }
@@ -580,11 +628,14 @@ void glue(HELPER(cvtps2pd), SUFFIX)(CPUX86State *env, Reg *d, Reg *s)
 void glue(HELPER(cvtpd2ps), SUFFIX)(CPUX86State *env, Reg *d, Reg *s)
 {
     int i;
-    for (i = 0; i < 1 << SHIFT; i++) {
-         d->ZMM_S(i) = float64_to_float32(s->ZMM_D(i), &env->sse_status);
+
+    if (!sse_host_cvtpd2ps(env, &d->ZMM_S(0), &s->ZMM_D(0), 1 << SHIFT)) {
+        for (i = 0; i < 1 << SHIFT; i++) {
+            d->ZMM_S(i) = float64_to_float32(s->ZMM_D(i), &env->sse_status);
+        }
     }
-    for (i >>= 1; i < 1 << SHIFT; i++) {
-         d->Q(i) = 0;
+    for (i = (1 << SHIFT) >> 1; i < 1 << SHIFT; i++) {
+        d->Q(i) = 0;
     }
 }
 
@@ -620,8 +671,15 @@ void glue(HELPER(cvtps2ph), SUFFIX)(CPUX86State *env, Reg *d, Reg *s, int mode)
 #if SHIFT == 1
 void HELPER(cvtss2sd)(CPUX86State *env, Reg *d, Reg *v, Reg *s)
 {
+    uint32_t in[2] = { s->ZMM_S(0), s->ZMM_S(0) };
+    uint64_t out[2];
     int i;
-    d->ZMM_D(0) = float32_to_float64(s->ZMM_S(0), &env->sse_status);
+
+    if (sse_host_cvtps2pd(env, out, in, 2)) {
+        d->ZMM_D(0) = out[0];
+    } else {
+        d->ZMM_D(0) = float32_to_float64(s->ZMM_S(0), &env->sse_status);
+    }
     for (i = 1; i < 1 << SHIFT; i++) {
         d->ZMM_Q(i) = v->ZMM_Q(i);
     }
@@ -629,8 +687,15 @@ void HELPER(cvtss2sd)(CPUX86State *env, Reg *d, Reg *v, Reg *s)
 
 void HELPER(cvtsd2ss)(CPUX86State *env, Reg *d, Reg *v, Reg *s)
 {
+    uint64_t in[2] = { s->ZMM_D(0), s->ZMM_D(0) };
+    uint32_t out[2];
     int i;
-    d->ZMM_S(0) = float64_to_float32(s->ZMM_D(0), &env->sse_status);
+
+    if (sse_host_cvtpd2ps(env, out, in, 2)) {
+        d->ZMM_S(0) = out[0];
+    } else {
+        d->ZMM_S(0) = float64_to_float32(s->ZMM_D(0), &env->sse_status);
+    }
     for (i = 1; i < 2 << SHIFT; i++) {
         d->ZMM_L(i) = v->ZMM_L(i);
     }
@@ -641,6 +706,11 @@ void HELPER(cvtsd2ss)(CPUX86State *env, Reg *d, Reg *v, Reg *s)
 void glue(HELPER(cvtdq2ps), SUFFIX)(CPUX86State *env, Reg *d, Reg *s)
 {
     int i;
+
+    if (sse_host_cvtdq2ps(env, &d->ZMM_S(0), (int32_t *)&s->ZMM_L(0),
+                          2 << SHIFT)) {
+        return;
+    }
     for (i = 0; i < 2 << SHIFT; i++) {
         d->ZMM_S(i) = int32_to_float32(s->ZMM_L(i), &env->sse_status);
     }
@@ -649,6 +719,10 @@ void glue(HELPER(cvtdq2ps), SUFFIX)(CPUX86State *env, Reg *d, Reg *s)
 void glue(HELPER(cvtdq2pd), SUFFIX)(CPUX86State *env, Reg *d, Reg *s)
 {
     int i;
+
+    if (sse_host_cvtdq2pd(&d->ZMM_D(0), (int32_t *)&s->ZMM_L(0), 1 << SHIFT)) {
+        return;
+    }
     for (i = 1 << SHIFT; --i >= 0; ) {
         int32_t l = s->ZMM_L(i);
         d->ZMM_D(i) = int32_to_float64(l, &env->sse_status);
@@ -668,8 +742,18 @@ void HELPER(cvtpi2pd)(CPUX86State *env, ZMMReg *d, MMXReg *s)
     d->ZMM_D(1) = int32_to_float64(s->MMX_L(1), &env->sse_status);
 }
 
+/*
+ * The host converts in one rounding, as softfloat does, once
+ * sse_host_i2f_ok() says the mode and the flags allow.
+ */
 void HELPER(cvtsi2ss)(CPUX86State *env, ZMMReg *d, uint32_t val)
 {
+    if (sse_host_i2f_ok(env, (int32_t)val, 24)) {
+        float f = (int32_t)val;
+
+        memcpy(&d->ZMM_S(0), &f, 4);
+        return;
+    }
     d->ZMM_S(0) = int32_to_float32(val, &env->sse_status);
 }
 
@@ -681,11 +765,23 @@ void HELPER(cvtsi2sd)(CPUX86State *env, ZMMReg *d, uint32_t val)
 #ifdef TARGET_X86_64
 void HELPER(cvtsq2ss)(CPUX86State *env, ZMMReg *d, uint64_t val)
 {
+    if (sse_host_i2f_ok(env, val, 24)) {
+        float f = (int64_t)val;
+
+        memcpy(&d->ZMM_S(0), &f, 4);
+        return;
+    }
     d->ZMM_S(0) = int64_to_float32(val, &env->sse_status);
 }
 
 void HELPER(cvtsq2sd)(CPUX86State *env, ZMMReg *d, uint64_t val)
 {
+    if (sse_host_i2f_ok(env, val, 53)) {
+        double f = (int64_t)val;
+
+        memcpy(&d->ZMM_D(0), &f, 8);
+        return;
+    }
     d->ZMM_D(0) = int64_to_float64(val, &env->sse_status);
 }
 #endif
@@ -730,6 +826,11 @@ WRAP_FLOATCONV(int64_t, float64_to_int64_round_to_zero, float64, INT64_MIN)
 void glue(HELPER(cvtps2dq), SUFFIX)(CPUX86State *env, ZMMReg *d, ZMMReg *s)
 {
     int i;
+
+    if (sse_host_cvtps2dq(env, (int32_t *)&d->ZMM_L(0), &s->ZMM_S(0),
+                          2 << SHIFT, false)) {
+        return;
+    }
     for (i = 0; i < 2 << SHIFT; i++) {
         d->ZMM_L(i) = x86_float32_to_int32(s->ZMM_S(i), &env->sse_status);
     }
@@ -738,11 +839,15 @@ void glue(HELPER(cvtps2dq), SUFFIX)(CPUX86State *env, ZMMReg *d, ZMMReg *s)
 void glue(HELPER(cvtpd2dq), SUFFIX)(CPUX86State *env, ZMMReg *d, ZMMReg *s)
 {
     int i;
-    for (i = 0; i < 1 << SHIFT; i++) {
-        d->ZMM_L(i) = x86_float64_to_int32(s->ZMM_D(i), &env->sse_status);
+
+    if (!sse_host_cvtpd2dq(env, (int32_t *)&d->ZMM_L(0), &s->ZMM_D(0),
+                           1 << SHIFT, false)) {
+        for (i = 0; i < 1 << SHIFT; i++) {
+            d->ZMM_L(i) = x86_float64_to_int32(s->ZMM_D(i), &env->sse_status);
+        }
     }
-    for (i >>= 1; i < 1 << SHIFT; i++) {
-         d->Q(i) = 0;
+    for (i = (1 << SHIFT) >> 1; i < 1 << SHIFT; i++) {
+        d->Q(i) = 0;
     }
 }
 
@@ -761,22 +866,42 @@ void HELPER(cvtpd2pi)(CPUX86State *env, MMXReg *d, ZMMReg *s)
 
 int32_t HELPER(cvtss2si)(CPUX86State *env, ZMMReg *s)
 {
+    int64_t r;
+
+    if (sse_host_ss2si(env, &r, s->ZMM_S(0), false, false)) {
+        return r;
+    }
     return x86_float32_to_int32(s->ZMM_S(0), &env->sse_status);
 }
 
 int32_t HELPER(cvtsd2si)(CPUX86State *env, ZMMReg *s)
 {
+    int64_t r;
+
+    if (sse_host_sd2si(env, &r, s->ZMM_D(0), false, false)) {
+        return r;
+    }
     return x86_float64_to_int32(s->ZMM_D(0), &env->sse_status);
 }
 
 #ifdef TARGET_X86_64
 int64_t HELPER(cvtss2sq)(CPUX86State *env, ZMMReg *s)
 {
+    int64_t r;
+
+    if (sse_host_ss2si(env, &r, s->ZMM_S(0), true, false)) {
+        return r;
+    }
     return x86_float32_to_int64(s->ZMM_S(0), &env->sse_status);
 }
 
 int64_t HELPER(cvtsd2sq)(CPUX86State *env, ZMMReg *s)
 {
+    int64_t r;
+
+    if (sse_host_sd2si(env, &r, s->ZMM_D(0), true, false)) {
+        return r;
+    }
     return x86_float64_to_int64(s->ZMM_D(0), &env->sse_status);
 }
 #endif
@@ -786,6 +911,11 @@ int64_t HELPER(cvtsd2sq)(CPUX86State *env, ZMMReg *s)
 void glue(HELPER(cvttps2dq), SUFFIX)(CPUX86State *env, ZMMReg *d, ZMMReg *s)
 {
     int i;
+
+    if (sse_host_cvtps2dq(env, (int32_t *)&d->ZMM_L(0), &s->ZMM_S(0),
+                          2 << SHIFT, true)) {
+        return;
+    }
     for (i = 0; i < 2 << SHIFT; i++) {
         d->ZMM_L(i) = x86_float32_to_int32_round_to_zero(s->ZMM_S(i),
                                                          &env->sse_status);
@@ -795,12 +925,16 @@ void glue(HELPER(cvttps2dq), SUFFIX)(CPUX86State *env, ZMMReg *d, ZMMReg *s)
 void glue(HELPER(cvttpd2dq), SUFFIX)(CPUX86State *env, ZMMReg *d, ZMMReg *s)
 {
     int i;
-    for (i = 0; i < 1 << SHIFT; i++) {
-        d->ZMM_L(i) = x86_float64_to_int32_round_to_zero(s->ZMM_D(i),
-                                                         &env->sse_status);
+
+    if (!sse_host_cvtpd2dq(env, (int32_t *)&d->ZMM_L(0), &s->ZMM_D(0),
+                           1 << SHIFT, true)) {
+        for (i = 0; i < 1 << SHIFT; i++) {
+            d->ZMM_L(i) = x86_float64_to_int32_round_to_zero(s->ZMM_D(i),
+                                                             &env->sse_status);
+        }
     }
-    for (i >>= 1; i < 1 << SHIFT; i++) {
-         d->Q(i) = 0;
+    for (i = (1 << SHIFT) >> 1; i < 1 << SHIFT; i++) {
+        d->Q(i) = 0;
     }
 }
 
@@ -819,22 +953,42 @@ void HELPER(cvttpd2pi)(CPUX86State *env, MMXReg *d, ZMMReg *s)
 
 int32_t HELPER(cvttss2si)(CPUX86State *env, ZMMReg *s)
 {
+    int64_t r;
+
+    if (sse_host_ss2si(env, &r, s->ZMM_S(0), false, true)) {
+        return r;
+    }
     return x86_float32_to_int32_round_to_zero(s->ZMM_S(0), &env->sse_status);
 }
 
 int32_t HELPER(cvttsd2si)(CPUX86State *env, ZMMReg *s)
 {
+    int64_t r;
+
+    if (sse_host_sd2si(env, &r, s->ZMM_D(0), false, true)) {
+        return r;
+    }
     return x86_float64_to_int32_round_to_zero(s->ZMM_D(0), &env->sse_status);
 }
 
 #ifdef TARGET_X86_64
 int64_t HELPER(cvttss2sq)(CPUX86State *env, ZMMReg *s)
 {
+    int64_t r;
+
+    if (sse_host_ss2si(env, &r, s->ZMM_S(0), true, true)) {
+        return r;
+    }
     return x86_float32_to_int64_round_to_zero(s->ZMM_S(0), &env->sse_status);
 }
 
 int64_t HELPER(cvttsd2sq)(CPUX86State *env, ZMMReg *s)
 {
+    int64_t r;
+
+    if (sse_host_sd2si(env, &r, s->ZMM_D(0), true, true)) {
+        return r;
+    }
     return x86_float64_to_int64_round_to_zero(s->ZMM_D(0), &env->sse_status);
 }
 #endif
@@ -844,6 +998,10 @@ void glue(HELPER(rsqrtps), SUFFIX)(CPUX86State *env, ZMMReg *d, ZMMReg *s)
 {
     int old_flags = get_float_exception_flags(&env->sse_status);
     int i;
+    if (sse_host_unary_s(env, &d->ZMM_S(0), &s->ZMM_S(0), 2 << SHIFT,
+                         SSE_HOST_RSQRT)) {
+        return;
+    }
     for (i = 0; i < 2 << SHIFT; i++) {
         d->ZMM_S(i) = float32_div(float32_one,
                                   float32_sqrt(s->ZMM_S(i), &env->sse_status),
@@ -857,9 +1015,12 @@ void HELPER(rsqrtss)(CPUX86State *env, ZMMReg *d, ZMMReg *v, ZMMReg *s)
 {
     int old_flags = get_float_exception_flags(&env->sse_status);
     int i;
-    d->ZMM_S(0) = float32_div(float32_one,
-                              float32_sqrt(s->ZMM_S(0), &env->sse_status),
-                              &env->sse_status);
+    if (!sse_host_unary_s(env, &d->ZMM_S(0), &s->ZMM_S(0), 1,
+                          SSE_HOST_RSQRT)) {
+        d->ZMM_S(0) = float32_div(float32_one,
+                                  float32_sqrt(s->ZMM_S(0), &env->sse_status),
+                                  &env->sse_status);
+    }
     set_float_exception_flags(old_flags, &env->sse_status);
     for (i = 1; i < 2 << SHIFT; i++) {
         d->ZMM_L(i) = v->ZMM_L(i);
@@ -871,6 +1032,10 @@ void glue(HELPER(rcpps), SUFFIX)(CPUX86State *env, ZMMReg *d, ZMMReg *s)
 {
     int old_flags = get_float_exception_flags(&env->sse_status);
     int i;
+    if (sse_host_unary_s(env, &d->ZMM_S(0), &s->ZMM_S(0), 2 << SHIFT,
+                         SSE_HOST_RCP)) {
+        return;
+    }
     for (i = 0; i < 2 << SHIFT; i++) {
         d->ZMM_S(i) = float32_div(float32_one, s->ZMM_S(i), &env->sse_status);
     }
@@ -882,7 +1047,9 @@ void HELPER(rcpss)(CPUX86State *env, ZMMReg *d, ZMMReg *v, ZMMReg *s)
 {
     int old_flags = get_float_exception_flags(&env->sse_status);
     int i;
-    d->ZMM_S(0) = float32_div(float32_one, s->ZMM_S(0), &env->sse_status);
+    if (!sse_host_unary_s(env, &d->ZMM_S(0), &s->ZMM_S(0), 1, SSE_HOST_RCP)) {
+        d->ZMM_S(0) = float32_div(float32_one, s->ZMM_S(0), &env->sse_status);
+    }
     for (i = 1; i < 2 << SHIFT; i++) {
         d->ZMM_L(i) = v->ZMM_L(i);
     }
@@ -1002,6 +1169,13 @@ void glue(HELPER(addsubpd), SUFFIX)(CPUX86State *env, Reg *d, Reg *v, Reg *s)
                                              Reg *d, Reg *v, Reg *s)    \
     {                                                                   \
         int i;                                                          \
+        if (sse_host_plain_ps(env, &v->ZMM_S(0), &s->ZMM_S(0), 2 << SHIFT)) { \
+            for (i = 0; i < 2 << SHIFT; i++) {                          \
+                d->ZMM_L(i) =                                           \
+                    C(sse_host_rel_s(v->ZMM_S(i), s->ZMM_S(i))) ? -1 : 0; \
+            }                                                           \
+            return;                                                     \
+        }                                                               \
         for (i = 0; i < 2 << SHIFT; i++) {                              \
             d->ZMM_L(i) = C(F(32, v->ZMM_S(i), s->ZMM_S(i))) ? -1 : 0;  \
         }                                                               \
@@ -1011,6 +1185,13 @@ void glue(HELPER(addsubpd), SUFFIX)(CPUX86State *env, Reg *d, Reg *v, Reg *s)
                                              Reg *d, Reg *v, Reg *s)    \
     {                                                                   \
         int i;                                                          \
+        if (sse_host_plain_pd(env, &v->ZMM_D(0), &s->ZMM_D(0), 1 << SHIFT)) { \
+            for (i = 0; i < 1 << SHIFT; i++) {                          \
+                d->ZMM_Q(i) =                                           \
+                    C(sse_host_rel_d(v->ZMM_D(i), s->ZMM_D(i))) ? -1 : 0; \
+            }                                                           \
+            return;                                                     \
+        }                                                               \
         for (i = 0; i < 1 << SHIFT; i++) {                              \
             d->ZMM_Q(i) = C(F(64, v->ZMM_D(i), s->ZMM_D(i))) ? -1 : 0;  \
         }                                                               \
@@ -1022,7 +1203,12 @@ void glue(HELPER(addsubpd), SUFFIX)(CPUX86State *env, Reg *d, Reg *v, Reg *s)
     void HELPER(name ## ss)(CPUX86State *env, Reg *d, Reg *v, Reg *s)       \
     {                                                                       \
         int i;                                                              \
-        d->ZMM_L(0) = C(F(32, v->ZMM_S(0), s->ZMM_S(0))) ? -1 : 0;          \
+        if (sse_host_plain_s(env, v->ZMM_S(0), s->ZMM_S(0))) {              \
+            d->ZMM_L(0) =                                                   \
+                C(sse_host_rel_s(v->ZMM_S(0), s->ZMM_S(0))) ? -1 : 0;       \
+        } else {                                                            \
+            d->ZMM_L(0) = C(F(32, v->ZMM_S(0), s->ZMM_S(0))) ? -1 : 0;      \
+        }                                                                   \
         for (i = 1; i < 2 << SHIFT; i++) {                                  \
             d->ZMM_L(i) = v->ZMM_L(i);                                      \
         }                                                                   \
@@ -1031,7 +1217,12 @@ void glue(HELPER(addsubpd), SUFFIX)(CPUX86State *env, Reg *d, Reg *v, Reg *s)
     void HELPER(name ## sd)(CPUX86State *env, Reg *d, Reg *v, Reg *s)       \
     {                                                                       \
         int i;                                                              \
-        d->ZMM_Q(0) = C(F(64, v->ZMM_D(0), s->ZMM_D(0))) ? -1 : 0;          \
+        if (sse_host_plain_d(env, v->ZMM_D(0), s->ZMM_D(0))) {              \
+            d->ZMM_Q(0) =                                                   \
+                C(sse_host_rel_d(v->ZMM_D(0), s->ZMM_D(0))) ? -1 : 0;       \
+        } else {                                                            \
+            d->ZMM_Q(0) = C(F(64, v->ZMM_D(0), s->ZMM_D(0))) ? -1 : 0;      \
+        }                                                                   \
         for (i = 1; i < 1 << SHIFT; i++) {                                  \
             d->ZMM_Q(i) = v->ZMM_Q(i);                                      \
         }                                                                   \
@@ -1110,7 +1301,11 @@ void HELPER(ucomiss)(CPUX86State *env, Reg *d, Reg *s)
 
     s0 = d->ZMM_S(0);
     s1 = s->ZMM_S(0);
-    ret = float32_compare_quiet(s0, s1, &env->sse_status);
+    if (sse_host_plain_s(env, s0, s1)) {
+        ret = sse_host_rel_s(s0, s1);
+    } else {
+        ret = float32_compare_quiet(s0, s1, &env->sse_status);
+    }
     CC_SRC = comis_eflags[ret + 1];
     CC_OP = CC_OP_EFLAGS;
 }
@@ -1122,7 +1317,11 @@ void HELPER(comiss)(CPUX86State *env, Reg *d, Reg *s)
 
     s0 = d->ZMM_S(0);
     s1 = s->ZMM_S(0);
-    ret = float32_compare(s0, s1, &env->sse_status);
+    if (sse_host_plain_s(env, s0, s1)) {
+        ret = sse_host_rel_s(s0, s1);
+    } else {
+        ret = float32_compare(s0, s1, &env->sse_status);
+    }
     CC_SRC = comis_eflags[ret + 1];
     CC_OP = CC_OP_EFLAGS;
 }
@@ -1134,7 +1333,11 @@ void HELPER(ucomisd)(CPUX86State *env, Reg *d, Reg *s)
 
     d0 = d->ZMM_D(0);
     d1 = s->ZMM_D(0);
-    ret = float64_compare_quiet(d0, d1, &env->sse_status);
+    if (sse_host_plain_d(env, d0, d1)) {
+        ret = sse_host_rel_d(d0, d1);
+    } else {
+        ret = float64_compare_quiet(d0, d1, &env->sse_status);
+    }
     CC_SRC = comis_eflags[ret + 1];
     CC_OP = CC_OP_EFLAGS;
 }
@@ -1146,7 +1349,11 @@ void HELPER(comisd)(CPUX86State *env, Reg *d, Reg *s)
 
     d0 = d->ZMM_D(0);
     d1 = s->ZMM_D(0);
-    ret = float64_compare(d0, d1, &env->sse_status);
+    if (sse_host_plain_d(env, d0, d1)) {
+        ret = sse_host_rel_d(d0, d1);
+    } else {
+        ret = float64_compare(d0, d1, &env->sse_status);
+    }
     CC_SRC = comis_eflags[ret + 1];
     CC_OP = CC_OP_EFLAGS;
 }
@@ -1178,12 +1385,15 @@ uint32_t glue(HELPER(movmskpd), SUFFIX)(CPUX86State *env, Reg *s)
 
 #endif
 
-#define PACK_HELPER_B(name, F) \
-void HELPER(glue(pack ## name, SUFFIX))(CPUX86State *env,     \
+#define PACK_HELPER_B(name, F, HOST) \
+void HELPER(glue(pack ## name, SUFFIX))(CPUX86State *env,      \
         Reg *d, Reg *v, Reg *s)                               \
 {                                                             \
     uint8_t r[PACK_WIDTH * 2];                                \
     int j, k;                                                 \
+    if (SHIFT >= 1 && sse_host_pack(d, v, s, HOST_LANES, HOST)) { \
+        return;                                               \
+    }                                                         \
     for (j = 0; j < 4 << SHIFT; j += PACK_WIDTH) {            \
         for (k = 0; k < PACK_WIDTH; k++) {                    \
             r[k] = F((int16_t)v->W(j + k));                   \
@@ -1197,13 +1407,18 @@ void HELPER(glue(pack ## name, SUFFIX))(CPUX86State *env,     \
     }                                                         \
 }
 
-PACK_HELPER_B(sswb, satsb)
-PACK_HELPER_B(uswb, satub)
+PACK_HELPER_B(sswb, satsb, SSE_HOST_PACKSSWB)
+PACK_HELPER_B(uswb, satub, SSE_HOST_PACKUSWB)
 
 void glue(HELPER(packssdw), SUFFIX)(CPUX86State *env, Reg *d, Reg *v, Reg *s)
 {
     uint16_t r[PACK_WIDTH];
     int j, k;
+
+    if (SHIFT >= 1 &&
+        sse_host_pack(d, v, s, HOST_LANES, SSE_HOST_PACKSSDW)) {
+        return;
+    }
 
     for (j = 0; j < 2 << SHIFT; j += PACK_WIDTH / 2) {
         for (k = 0; k < PACK_WIDTH / 2; k++) {
@@ -1225,6 +1440,10 @@ void glue(HELPER(packssdw), SUFFIX)(CPUX86State *env, Reg *d, Reg *v, Reg *s)
     {                                                                   \
         uint8_t r[PACK_WIDTH * 2];                                      \
         int j, i;                                                       \
+        if (SHIFT >= 1 &&                                               \
+            sse_host_unpck(d, v, s, HOST_LANES, 1, base)) {            \
+            return;                                                     \
+        }                                                               \
                                                                         \
         for (j = 0; j < 8 << SHIFT; ) {                                 \
             int k = j + base * PACK_WIDTH;                              \
@@ -1243,6 +1462,10 @@ void glue(HELPER(packssdw), SUFFIX)(CPUX86State *env, Reg *d, Reg *v, Reg *s)
     {                                                                   \
         uint16_t r[PACK_WIDTH];                                         \
         int j, i;                                                       \
+        if (SHIFT >= 1 &&                                               \
+            sse_host_unpck(d, v, s, HOST_LANES, 2, base)) {            \
+            return;                                                     \
+        }                                                               \
                                                                         \
         for (j = 0; j < 4 << SHIFT; ) {                                 \
             int k = j + base * PACK_WIDTH / 2;                          \
@@ -1261,6 +1484,10 @@ void glue(HELPER(packssdw), SUFFIX)(CPUX86State *env, Reg *d, Reg *v, Reg *s)
     {                                                                   \
         uint32_t r[PACK_WIDTH / 2];                                     \
         int j, i;                                                       \
+        if (SHIFT >= 1 &&                                               \
+            sse_host_unpck(d, v, s, HOST_LANES, 4, base)) {            \
+            return;                                                     \
+        }                                                               \
                                                                         \
         for (j = 0; j < 2 << SHIFT; ) {                                 \
             int k = j + base * PACK_WIDTH / 4;                          \
@@ -1280,6 +1507,9 @@ void glue(HELPER(packssdw), SUFFIX)(CPUX86State *env, Reg *d, Reg *v, Reg *s)
              {                                                          \
                  uint64_t r[2];                                         \
                  int i;                                                 \
+                 if (sse_host_unpck(d, v, s, HOST_LANES, 8, base)) {    \
+                     return;                                            \
+                 }                                                      \
                                                                         \
                  for (i = 0; i < 1 << SHIFT; i += 2) {                  \
                      r[0] = v->Q(base + i);                             \
@@ -1463,6 +1693,9 @@ void glue(HELPER(pshufb), SUFFIX)(CPUX86State *env, Reg *d, Reg *v, Reg *s)
 #else
     uint8_t r[8 << SHIFT];
 
+    if (sse_host_pshufb(d, v, s, HOST_LANES)) {
+        return;
+    }
     for (i = 0; i < 8 << SHIFT; i++) {
         int j = i & ~0xf;
         r[i] = (s->B(i) & 0x80) ? 0 : v->B(j | (s->B(i) & 0xf));
@@ -1550,6 +1783,11 @@ void glue(HELPER(palignr), SUFFIX)(CPUX86State *env, Reg *d, Reg *v, Reg *s,
         }
     } else {
         int shift = imm * 8;
+#if SHIFT >= 1
+        if (sse_host_palignr(d, v, s, HOST_LANES, imm)) {
+            return;
+        }
+#endif
 #define SHR(v, i) (i < 64 && i > -64 ? i > 0 ? v >> (i) : (v << -(i)) : 0)
 #if SHIFT == 0
         d->Q(0) = SHR(s->Q(0), shift - 0) |
@@ -1581,6 +1819,10 @@ void glue(HELPER(palignr), SUFFIX)(CPUX86State *env, Reg *d, Reg *v, Reg *s,
                             Reg *m)                                     \
     {                                                                   \
         int i;                                                          \
+        if (sse_host_blendv(d, v, s, m, HOST_LANES,                     \
+                            (int)sizeof(d->elem(0)))) {                 \
+            return;                                                     \
+        }                                                               \
         for (i = 0; i < num; i++) {                                     \
             d->elem(i) = F(v->elem(i), s->elem(i), m->elem(i));         \
         }                                                               \
@@ -1631,19 +1873,32 @@ void glue(HELPER(ptest), SUFFIX)(CPUX86State *env, Reg *d, Reg *s)
         }                                                       \
     }
 
+/* pmovzx and pmovsx: `from` and `to` are the element sizes in bytes. */
+#define SSE_HELPER_PMOVX(name, elem, num, F, from, to, sign)    \
+    void glue(name, SUFFIX)(CPUX86State *env, Reg *d, Reg *s)   \
+    {                                                           \
+        int n = num;                                            \
+        if (sse_host_pmovx(d, s, 16 * HOST_LANES, from, to, sign)) { \
+            return;                                             \
+        }                                                       \
+        for (int i = n; --i >= 0; ) {                           \
+            d->elem(i) = F(i);                                  \
+        }                                                       \
+    }
+
 #if SHIFT > 0
-SSE_HELPER_F(HELPER(pmovsxbw), W, 4 << SHIFT, (int8_t) s->B)
-SSE_HELPER_F(HELPER(pmovsxbd), L, 2 << SHIFT, (int8_t) s->B)
-SSE_HELPER_F(HELPER(pmovsxbq), Q, 1 << SHIFT, (int8_t) s->B)
-SSE_HELPER_F(HELPER(pmovsxwd), L, 2 << SHIFT, (int16_t) s->W)
-SSE_HELPER_F(HELPER(pmovsxwq), Q, 1 << SHIFT, (int16_t) s->W)
-SSE_HELPER_F(HELPER(pmovsxdq), Q, 1 << SHIFT, (int32_t) s->L)
-SSE_HELPER_F(HELPER(pmovzxbw), W, 4 << SHIFT, s->B)
-SSE_HELPER_F(HELPER(pmovzxbd), L, 2 << SHIFT, s->B)
-SSE_HELPER_F(HELPER(pmovzxbq), Q, 1 << SHIFT, s->B)
-SSE_HELPER_F(HELPER(pmovzxwd), L, 2 << SHIFT, s->W)
-SSE_HELPER_F(HELPER(pmovzxwq), Q, 1 << SHIFT, s->W)
-SSE_HELPER_F(HELPER(pmovzxdq), Q, 1 << SHIFT, s->L)
+SSE_HELPER_PMOVX(HELPER(pmovsxbw), W, 4 << SHIFT, (int8_t) s->B, 1, 2, true)
+SSE_HELPER_PMOVX(HELPER(pmovsxbd), L, 2 << SHIFT, (int8_t) s->B, 1, 4, true)
+SSE_HELPER_PMOVX(HELPER(pmovsxbq), Q, 1 << SHIFT, (int8_t) s->B, 1, 8, true)
+SSE_HELPER_PMOVX(HELPER(pmovsxwd), L, 2 << SHIFT, (int16_t) s->W, 2, 4, true)
+SSE_HELPER_PMOVX(HELPER(pmovsxwq), Q, 1 << SHIFT, (int16_t) s->W, 2, 8, true)
+SSE_HELPER_PMOVX(HELPER(pmovsxdq), Q, 1 << SHIFT, (int32_t) s->L, 4, 8, true)
+SSE_HELPER_PMOVX(HELPER(pmovzxbw), W, 4 << SHIFT, s->B, 1, 2, false)
+SSE_HELPER_PMOVX(HELPER(pmovzxbd), L, 2 << SHIFT, s->B, 1, 4, false)
+SSE_HELPER_PMOVX(HELPER(pmovzxbq), Q, 1 << SHIFT, s->B, 1, 8, false)
+SSE_HELPER_PMOVX(HELPER(pmovzxwd), L, 2 << SHIFT, s->W, 2, 4, false)
+SSE_HELPER_PMOVX(HELPER(pmovzxwq), Q, 1 << SHIFT, s->W, 2, 8, false)
+SSE_HELPER_PMOVX(HELPER(pmovzxdq), Q, 1 << SHIFT, s->L, 4, 8, false)
 SSE_HELPER_F(HELPER(pmovsldup), L, 2 << SHIFT, FMOVSLDUP)
 SSE_HELPER_F(HELPER(pmovshdup), L, 2 << SHIFT, FMOVSHDUP)
 SSE_HELPER_F(HELPER(pmovdldup), Q, 1 << SHIFT, FMOVDLDUP)
@@ -1662,6 +1917,10 @@ void glue(HELPER(packusdw), SUFFIX)(CPUX86State *env, Reg *d, Reg *v, Reg *s)
 {
     uint16_t r[8];
     int i, j, k;
+
+    if (sse_host_pack(d, v, s, HOST_LANES, SSE_HOST_PACKUSDW)) {
+        return;
+    }
 
     for (i = 0, j = 0; i <= 2 << SHIFT; i += 8, j += 4) {
         r[0] = satuw(v->L(j));
@@ -1719,6 +1978,10 @@ void glue(HELPER(roundps), SUFFIX)(CPUX86State *env, Reg *d, Reg *s,
     FloatRoundMode prev_rounding_mode = get_float_rounding_mode(&env->sse_status);
     int i;
 
+    if (sse_host_round_s(env, &d->ZMM_S(0), &s->ZMM_S(0), 2 << SHIFT, mode)) {
+        return;
+    }
+
     if (!(mode & (1 << 2))) {
         set_x86_rounding_mode(mode & 3, &env->sse_status);
     }
@@ -1741,6 +2004,10 @@ void glue(HELPER(roundpd), SUFFIX)(CPUX86State *env, Reg *d, Reg *s,
     int old_flags = get_float_exception_flags(&env->sse_status);
     FloatRoundMode prev_rounding_mode = get_float_rounding_mode(&env->sse_status);
     int i;
+
+    if (sse_host_round_d(env, &d->ZMM_D(0), &s->ZMM_D(0), 1 << SHIFT, mode)) {
+        return;
+    }
 
     if (!(mode & (1 << 2))) {
         set_x86_rounding_mode(mode & 3, &env->sse_status);
@@ -1766,6 +2033,13 @@ void glue(HELPER(roundss), SUFFIX)(CPUX86State *env, Reg *d, Reg *v, Reg *s,
     FloatRoundMode prev_rounding_mode = get_float_rounding_mode(&env->sse_status);
     int i;
 
+    if (sse_host_round_s(env, &d->ZMM_S(0), &s->ZMM_S(0), 1, mode)) {
+        for (i = 1; i < 2 << SHIFT; i++) {
+            d->ZMM_L(i) = v->ZMM_L(i);
+        }
+        return;
+    }
+
     if (!(mode & (1 << 2))) {
         set_x86_rounding_mode(mode & 3, &env->sse_status);
     }
@@ -1789,6 +2063,13 @@ void glue(HELPER(roundsd), SUFFIX)(CPUX86State *env, Reg *d, Reg *v, Reg *s,
     int old_flags = get_float_exception_flags(&env->sse_status);
     FloatRoundMode prev_rounding_mode = get_float_rounding_mode(&env->sse_status);
     int i;
+
+    if (sse_host_round_d(env, &d->ZMM_D(0), &s->ZMM_D(0), 1, mode)) {
+        for (i = 1; i < 1 << SHIFT; i++) {
+            d->ZMM_Q(i) = v->ZMM_Q(i);
+        }
+        return;
+    }
 
     if (!(mode & (1 << 2))) {
         set_x86_rounding_mode(mode & 3, &env->sse_status);
@@ -1820,6 +2101,10 @@ void glue(HELPER(dpps), SUFFIX)(CPUX86State *env, Reg *d, Reg *v, Reg *s,
     int i;
 
     for (i = 0; i < 2 << SHIFT; i += 4) {
+        if (sse_host_dpps(env, &d->ZMM_S(i), &v->ZMM_S(i), &s->ZMM_S(i),
+                          mask)) {
+            continue;
+        }
         /*
          * We must evaluate (A+B)+(C+D), not ((A+B)+C)+D
          * to correctly round the intermediate results
@@ -2507,29 +2792,39 @@ void HELPER(vpermd_ymm)(Reg *d, Reg *v, Reg *s)
 
 /* FMA3 op helpers */
 #if SHIFT == 1
-#define SSE_HELPER_FMAS(name, elem, F)                                         \
+#define SSE_HELPER_FMAS(name, elem, F, HOST)                                   \
     void name(CPUX86State *env, Reg *d, Reg *a, Reg *b, Reg *c, int flags)     \
     {                                                                          \
+        if (HOST(env, &d->elem(0), a->elem(0), b->elem(0), c->elem(0),      \
+                 flags)) {                                                     \
+            return;                                                            \
+        }                                                                      \
         d->elem(0) = F(a->elem(0), b->elem(0), c->elem(0), flags, &env->sse_status); \
     }
-#define SSE_HELPER_FMAP(name, elem, num, F)                                    \
+#define SSE_HELPER_FMAP(name, elem, num, F, HOST)                              \
     void glue(name, SUFFIX)(CPUX86State *env, Reg *d, Reg *a, Reg *b, Reg *c,  \
                             int flags, int flip)                               \
     {                                                                          \
         int i;                                                                 \
+        if (HOST(env, &d->elem(0), &a->elem(0), &b->elem(0), &c->elem(0),     \
+                 num, flags, flip)) {                                          \
+            return;                                                            \
+        }                                                                      \
         for (i = 0; i < num; i++) {                                            \
             d->elem(i) = F(a->elem(i), b->elem(i), c->elem(i), flags, &env->sse_status); \
             flags ^= flip;                                                     \
         }                                                                      \
     }
 
-SSE_HELPER_FMAS(HELPER(fma4ss),  ZMM_S, float32_muladd)
-SSE_HELPER_FMAS(HELPER(fma4sd),  ZMM_D, float64_muladd)
+SSE_HELPER_FMAS(HELPER(fma4ss),  ZMM_S, float32_muladd, sse_host_fma_ss)
+SSE_HELPER_FMAS(HELPER(fma4sd),  ZMM_D, float64_muladd, sse_host_fma_sd)
 #endif
 
 #if SHIFT >= 1
-SSE_HELPER_FMAP(HELPER(fma4ps),  ZMM_S, 2 << SHIFT, float32_muladd)
-SSE_HELPER_FMAP(HELPER(fma4pd),  ZMM_D, 1 << SHIFT, float64_muladd)
+SSE_HELPER_FMAP(HELPER(fma4ps),  ZMM_S, 2 << SHIFT, float32_muladd,
+                sse_host_fma_ps)
+SSE_HELPER_FMAP(HELPER(fma4pd),  ZMM_D, 1 << SHIFT, float64_muladd,
+                sse_host_fma_pd)
 #endif
 
 #if SHIFT == 1
@@ -2663,6 +2958,7 @@ void HELPER(sha256msg2)(Reg *d, Reg *a, Reg *b)
 #undef SSE_HELPER_S
 
 #undef LANE_WIDTH
+#undef HOST_LANES
 #undef SHIFT
 #undef XMM_ONLY
 #undef Reg
