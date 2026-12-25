@@ -26,7 +26,7 @@
 #define W           64
 #define H           64
 
-/* ---- a machine that is all video memory ---- */
+/* ---- a machine that is all video memory, but for what is behind bus ---- */
 
 typedef struct Machine {
     R300State st;
@@ -34,6 +34,7 @@ typedef struct Machine {
     const R300RendererOps *ops;
     R300Renderer *r;
     uint64_t version;               /* of the texels */
+    uint32_t bus;                   /* 0: no memory on the bus */
 } Machine;
 
 static bool env_read(void *opaque, uint32_t addr, void *dst, uint32_t len)
@@ -50,9 +51,12 @@ static bool env_read(void *opaque, uint32_t addr, void *dst, uint32_t len)
 static bool env_to_vram(void *opaque, uint32_t addr, uint32_t *off,
                         uint32_t *avail)
 {
+    Machine *m = opaque;
+    uint32_t end = m->bus ? m->bus : VRAM_SIZE;
+
     *off = addr;
-    *avail = VRAM_SIZE - addr;
-    return addr < VRAM_SIZE;
+    *avail = end - addr;
+    return addr < end;
 }
 
 static bool machine_init(Machine *m, const R300RendererOps *ops)
@@ -192,7 +196,8 @@ typedef struct Vertex {
     float pos[4], color[4], tex[4];
 } Vertex;
 
-static const char *draw(Machine *m, unsigned prim, const Vertex *v, unsigned n)
+static const char *draw_data(Machine *m, unsigned prim, unsigned walk,
+                             const Vertex *v, unsigned n)
 {
     R300DrawEnv env = {
         .opaque = m, .read = env_read, .to_vram = env_to_vram,
@@ -203,8 +208,8 @@ static const char *draw(Machine *m, unsigned prim, const Vertex *v, unsigned n)
     R300Draw d;
 
     err = r300_draw_build(&m->st, &env,
-                          prim | VF_WALK_VERTEX_EMBEDDED << 4 | n << 16,
-                          (const uint32_t *)v, n * sizeof(*v) / 4, &d);
+                          prim | walk << 4 | n << 16,
+                          (const uint32_t *)v, v ? n * sizeof(*v) / 4 : 0, &d);
     if (!err) {
         for (int i = 0; i < R300_NUM_TEX; i++) {
             d.tex[i].version = m->version;
@@ -213,6 +218,11 @@ static const char *draw(Machine *m, unsigned prim, const Vertex *v, unsigned n)
         r300_draw_clear(&d);
     }
     return err;
+}
+
+static const char *draw(Machine *m, unsigned prim, const Vertex *v, unsigned n)
+{
+    return draw_data(m, prim, VF_WALK_VERTEX_EMBEDDED, v, n);
 }
 
 /* the whole target, with depth z and corners of different colours */
@@ -442,6 +452,50 @@ static void test_draw(gconstpointer data)
     machine_exit(&m);
 }
 
+/*
+ * The guest asks for swapped vertices: this is for those on the bus, while
+ * those in VRAM have been swapped on their way there.
+ */
+static void test_arrays(gconstpointer data)
+{
+    static const float pos[4][4] = {
+        { -1, 1, 0, 1 }, { 1, 1, 0, 1 }, { 1, -1, 0, 1 }, { -1, -1, 0, 1 },
+    };
+    static const float color[4] = { 1, 0, 1, 1 };
+    const uint32_t vram = TEXTURES, bus = TEXTURES + 64 * KiB;
+    Machine m = { .bus = bus };
+
+    if (!machine_init(&m, data)) {
+        g_test_skip("no such renderer on this host");
+        machine_exit(&m);
+        return;
+    }
+    set_defaults(&m);
+    set_alu_output(&m, 0, 1);
+    set_fragment_program(&m, 0, 1);
+    for (int i = 0; i < 4; i++) {
+        for (int c = 0; c < 4; c++) {
+            uint32_t p, q;
+
+            memcpy(&p, &pos[i][c], 4);
+            memcpy(&q, &color[c], 4);
+            stl_le_p(m.vram + vram + (4 * i + c) * 4, p);
+            stl_be_p(m.vram + bus + (4 * i + c) * 4, q);
+        }
+    }
+    reg(&m, R_VAP_CNTL_STATUS, 2);
+    reg(&m, R_VAP_VTX_NUM_ARRAYS, 3);
+    reg(&m, R_VAP_VTX_NUM_ARRAYS + 4, 0x0404 | 0x0404u << 16);
+    reg(&m, R_VAP_VTX_NUM_ARRAYS + 8, vram);
+    reg(&m, R_VAP_VTX_NUM_ARRAYS + 12, bus);
+    reg(&m, R_VAP_VTX_NUM_ARRAYS + 16, 0x0404);
+    reg(&m, R_VAP_VTX_NUM_ARRAYS + 20, vram);
+    g_assert_null(draw_data(&m, 13, VF_WALK_VERTEX_LIST, NULL, 4));
+    g_assert_cmphex(pixel(&m, 0, 0), ==, 0xffff00ff);
+    g_assert_cmphex(pixel(&m, W / 2, H / 2), ==, 0xffff00ff);
+    machine_exit(&m);
+}
+
 static void test_depth(gconstpointer data)
 {
     Machine m = { 0 };
@@ -593,6 +647,333 @@ static void test_clip(void)
     machine_exit(&m);
 }
 
+/* ---- random states: a GPU renderer against the reference ---- */
+
+/* registers of the same value on both machines */
+static void reg2(Machine m[2], uint32_t addr, uint32_t val)
+{
+    reg(&m[0], addr, val);
+    reg(&m[1], addr, val);
+}
+
+static uint32_t float24(float f)
+{
+    uint32_t v;
+
+    memcpy(&v, &f, 4);
+    return !(v & 0x7fffffff) ? 0 :
+           (v >> 31) << 23 | (((v >> 23) & 0xff) - 127 + 63) << 16 |
+           ((v >> 7) & 0xffff);
+}
+
+static void random_program(Machine m[2], unsigned ntex, unsigned nalu)
+{
+    static const uint8_t rgb_ops[] = { 0, 0, 1, 2, 3, 4, 5, 7, 8, 9, 10 };
+    static const uint8_t alpha_ops[] = { 0, 0, 1, 2, 3, 5, 6, 7, 8 };
+
+    for (int i = 0; i < 32 * 4; i++) {
+        reg2(m, R_PFS_PARAM_0_X + 4 * i,
+             float24((float)g_test_rand_double_range(-2, 2)));
+    }
+    for (int i = 0; i < ntex; i++) {
+        /* only from the interpolated coordinates, into temporaries 2 up */
+        unsigned op = rnd(8) ? US_TEX_LD : US_TEX_PROJ;
+
+        reg2(m, R_US_TEX_INST_0 + 4 * i, 0 | (2 + i) << 6 | i << 11 | op << 15);
+    }
+    for (int i = 0; i < nalu; i++) {
+        uint32_t v[4] = { 0 };
+        unsigned dst = 1 + rnd(6);
+
+        for (int k = 0; k < 3; k++) {
+            v[0] |= (rnd(2) ? rnd(7) : US_SRC_CONST | rnd(32)) << (6 * k);
+            v[1] |= (rnd(2) ? rnd(7) : US_SRC_CONST | rnd(32)) << (6 * k);
+            v[2] |= rnd(32) << (7 * k) | rnd(4) << (7 * k + 5);
+            v[3] |= rnd(19) << (7 * k) | rnd(4) << (7 * k + 5);
+        }
+        v[0] |= dst << 18 | rnd(8) << 23;
+        v[1] |= dst << 18 | rnd(2) << 23;
+        /* clamped, so that rounding errors do not grow */
+        v[2] |= rnd(4) << 21 | rgb_ops[rnd(ARRAY_SIZE(rgb_ops))] << 23 |
+                rnd(7) << 27 | 1 << 30;
+        v[3] |= rnd(4) << 21 | alpha_ops[rnd(ARRAY_SIZE(alpha_ops))] << 23 |
+                rnd(7) << 27 | 1 << 30;
+        for (int k = 0; k < 2; k++) {
+            set_alu(&m[k], i, v);
+        }
+    }
+    for (int k = 0; k < 2; k++) {
+        set_alu_output(&m[k], nalu, 1 + rnd(1));
+        set_fragment_program(&m[k], ntex, nalu + 1);
+    }
+}
+
+static void random_texture(Machine m[2], unsigned unit)
+{
+    /* not DXT: what hosts decode differs a little, which programs amplify */
+    static const uint8_t formats[] = {
+        TXF_X8, TXF_X16, TXF_Y4X4, TXF_Y8X8, TXF_Y16X16, TXF_Z3Y3X2, TXF_Z5Y6X5,
+        TXF_Z6Y5X5, TXF_Z11Y11X10, TXF_Z10Y11X11, TXF_W4Z4Y4X4, TXF_W1Z5Y5X5,
+        TXF_W8Z8Y8X8, TXF_W8Z8Y8X8, TXF_W8Z8Y8X8, TXF_W2Z10Y10X10,
+        TXF_W16Z16Y16X16, TXF_CXV8U8,
+        TXF_AVYU444, TXF_VYUY422, TXF_YVYU422,
+    };
+    static const uint8_t wraps[] = { 0, 1, 2, 3, 4, 5, 6 };
+    unsigned fmt = formats[rnd(ARRAY_SIZE(formats))];
+    unsigned dim = rnd(6) ? 0 : 1 + rnd(2);
+    unsigned w = 4u << rnd(5), h = dim == 2 ? w : 4u << rnd(5), levels = 0;
+    unsigned mag = 1 + rnd(2), swz = 0;
+    uint32_t f1;
+
+    if (rnd(3) == 0) {
+        levels = 1 + rnd(5);
+    }
+    if (dim == 2) {
+        mag = 1;        /* host GPUs filter across the edges of a cube */
+    }
+    for (int i = 0; i < 4; i++) {
+        swz |= rnd(6) << (9 + 3 * i);
+    }
+    f1 = fmt | swz | dim << 25;
+    if (fmt == TXF_W8Z8Y8X8 && rnd(8) == 0) {
+        f1 |= rnd(2) ? 0xf << 5 : TXF1_GAMMA;
+    }
+    if (fmt >= TXF_AVYU444 && rnd(2)) {
+        f1 |= TXF1_YUV_TO_RGB;
+    }
+    reg2(m, R_TX_FILTER0_0 + 4 * unit,
+         wraps[rnd(7)] | wraps[rnd(7)] << 3 | wraps[rnd(3)] << 6 | mag << 9 |
+         mag << 11 | rnd(3) << 13);
+    reg2(m, R_TX_FILTER1_0 + 4 * unit, 0);
+    reg2(m, R_TX_FORMAT0_0 + 4 * unit,
+         (w - 1) | (h - 1) << 11 | (dim == 1 ? 2 : 0) << 22 | levels << 26);
+    reg2(m, R_TX_FORMAT1_0 + 4 * unit, f1);
+    reg2(m, R_TX_OFFSET_0 + 4 * unit, TEXTURES + rnd(64) * 4096);
+    reg2(m, R_TX_BORDER_COLOR_0 + 4 * unit, g_test_rand_int());
+}
+
+static void random_pixel_ops(Machine m[2])
+{
+    static const uint8_t factors[] = { 32, 33, 34, 35, 36, 37, 38, 39, 40, 41,
+                                       42, 43, 44, 45, 46 };
+    uint32_t bl[2], blend = 0;
+
+    for (int i = 0; i < 2; i++) {
+        bl[i] = rnd(8) << 12 | factors[rnd(ARRAY_SIZE(factors))] << 16 |
+                factors[rnd(ARRAY_SIZE(factors))] << 24;
+    }
+    if (rnd(2)) {
+        blend = 1 | rnd(2) << 1 | 4;
+    }
+    reg2(m, R_RB3D_CBLEND, bl[0] | blend);
+    reg2(m, R_RB3D_ABLEND, bl[1]);
+    reg2(m, R_RB3D_BLEND_COLOR, g_test_rand_int());
+    reg2(m, R_RB3D_COLOR_CHANNEL_MASK, rnd(4) ? 0xf : rnd(16));
+    reg2(m, R_RB3D_ROPCNTL, rnd(8) ? 0 : 4 | rnd(16) << 8);
+    reg2(m, R_FG_ALPHA_FUNC, rnd(4) ? 0 : 1 << 11 | rnd(8) << 8 | rnd(256));
+    reg2(m, R_FG_FOG_BLEND, rnd(6) ? 0 : 1 | rnd(4) << 1);
+    reg2(m, R_FG_FOG_FACTOR, rnd(1024));
+    reg2(m, R_GB_SELECT, rnd(6));
+    reg2(m, R_GA_FOG_SCALE, 0x3f800000);
+    reg2(m, R_SC_CLIP_RULE, rnd(4) ? 0xffff : g_test_rand_int() & 0xffff);
+    for (int i = 0; i < 4; i++) {
+        uint32_t x = SC_COORD_OFFSET + rnd(W), y = SC_COORD_OFFSET + rnd(H);
+
+        reg2(m, R_SC_CLIPRECT_TL_0 + 8 * i, x | y << 13);
+        reg2(m, R_SC_CLIPRECT_TL_0 + 8 * i + 4, (x + rnd(W)) | (y + rnd(H)) << 13);
+    }
+    if (rnd(3) == 0) {
+        reg2(m, R_ZB_CNTL, rnd(32));
+        reg2(m, R_ZB_ZSTENCILCNTL, g_test_rand_int() & 0x7ffffff);
+        reg2(m, R_ZB_STENCILREFMASK, g_test_rand_int() & 0xffffff);
+        reg2(m, R_ZB_FORMAT, rnd(4) ? 2 : 0);
+    } else {
+        reg2(m, R_ZB_CNTL, 0);
+    }
+}
+
+static void random_target(Machine m[2])
+{
+    static const struct {
+        uint8_t cf, of;
+    } fmt[] = {
+        { CF_ARGB8888, OF_C4_8 }, { CF_ARGB8888, OF_C4_8 }, { CF_RGB565, 0 },
+        { CF_ARGB1555, 0 }, { CF_ARGB4444, 0 }, { CF_I8, 0 }, { CF_UV88, 0 },
+        { CF_ARGB16161616, OF_C4_16 }, { CF_ARGB16161616, OF_C4_16_FP },
+        { CF_ARGB8888, OF_C2_16 }, { CF_ARGB32323232, OF_C4_32_FP },
+    };
+    int i = rnd(2) ? 0 : rnd(ARRAY_SIZE(fmt));
+    uint32_t sel = rnd(4) ? 3 << 8 | 2 << 10 | 1 << 12 : rnd(256) << 8;
+
+    reg2(m, R_RB3D_COLORPITCH0, W | fmt[i].cf << 21);
+    reg2(m, R_US_OUT_FMT_0, fmt[i].of | sel);
+}
+
+static unsigned target_channels(Machine *m, float *out)
+{
+    /* the pixels as floats, whatever they are */
+    unsigned cf = COLORPITCH_FORMAT(r300_reg(&m->st, R_RB3D_COLORPITCH0));
+    const uint8_t *p = m->vram + COLOR;
+    unsigned n = 0;
+
+    for (int i = 0; i < W * H; i++) {
+        uint32_t v = lduw_le_p(p + 2 * i);
+
+        switch (cf) {
+        case CF_ARGB32323232:
+            for (int k = 0; k < 4; k++, n++) {
+                memcpy(&out[n], p + 16 * i + 4 * k, 4);
+            }
+            break;
+        case CF_ARGB16161616:
+            for (int k = 0; k < 4; k++) {
+                v = lduw_le_p(p + 8 * i + 2 * k);
+                if ((r300_reg(&m->st, R_US_OUT_FMT_0) & 0x1f) == OF_C4_16) {
+                    out[n++] = v / 65535.0f;
+                } else {
+                    out[n++] = (v & 0x8000 ? -1 : 1) *
+                               ldexpf((v & 0x3ff) | (v & 0x7c00 ? 0x400 : 0),
+                                      MAX((v >> 10) & 0x1f, 1) - 25);
+                }
+            }
+            break;
+        case CF_RGB565:
+            out[n++] = (v & 31) / 31.0f;
+            out[n++] = ((v >> 5) & 63) / 63.0f;
+            out[n++] = (v >> 11) / 31.0f;
+            break;
+        case CF_ARGB1555:
+            out[n++] = (v & 31) / 31.0f;
+            out[n++] = ((v >> 5) & 31) / 31.0f;
+            out[n++] = ((v >> 10) & 31) / 31.0f;
+            break;
+        case CF_ARGB4444:
+            for (int k = 0; k < 4; k++) {
+                out[n++] = ((v >> (4 * k)) & 15) / 15.0f;
+            }
+            break;
+        case CF_I8:
+            out[n++] = p[i] / 255.0f;
+            break;
+        case CF_UV88:
+            out[n++] = (v & 255) / 255.0f;
+            out[n++] = (v >> 8) / 255.0f;
+            break;
+        default:
+            if ((r300_reg(&m->st, R_US_OUT_FMT_0) & 0x1f) == OF_C2_16) {
+                out[n++] = lduw_le_p(p + 4 * i) / 65535.0f;
+                out[n++] = lduw_le_p(p + 4 * i + 2) / 65535.0f;
+                break;
+            }
+            for (int k = 0; k < 4; k++) {
+                out[n++] = p[4 * i + k] / 255.0f;
+            }
+            break;
+        }
+    }
+    return n;
+}
+
+static void compare_targets(Machine m[2], unsigned iteration)
+{
+    static float a[W * H * 4], b[W * H * 4];
+    unsigned n, bad = 0;
+    float tolerance;
+
+    switch (COLORPITCH_FORMAT(r300_reg(&m[0].st, R_RB3D_COLORPITCH0))) {
+    case CF_ARGB4444:
+        tolerance = 1.01f / 15;         /* ties may go either way */
+        break;
+    case CF_ARGB1555:
+    case CF_RGB565:
+        tolerance = 1.01f / 31;
+        break;
+    default:
+        tolerance = 2.55f / 255;
+        break;
+    }
+    m[1].ops->finish(m[1].r);
+    n = target_channels(&m[0], a);
+    target_channels(&m[1], b);
+    for (unsigned i = 0; i < n; i++) {
+        float d = fabsf(a[i] - b[i]);
+
+        /* both not a number is fine too */
+        bad += d > tolerance && !(isnan(a[i]) && isnan(b[i]));
+    }
+    for (int i = 0; i < W * H; i++) {
+        uint32_t za = ldl_le_p(m[0].vram + DEPTH + 4 * i);
+        uint32_t zb = ldl_le_p(m[1].vram + DEPTH + 4 * i);
+
+        if (r300_reg(&m[0].st, R_ZB_FORMAT) < 2) {
+            /* two pixels of 16 bits */
+            bad += abs((int)(za & 0xffff) - (int)(zb & 0xffff)) > 1;
+            bad += abs((int)(za >> 16) - (int)(zb >> 16)) > 1;
+        } else {
+            bad += llabs((int64_t)za - zb) > 0x400;
+        }
+    }
+    if (bad > n / 50) {
+        g_test_message("iteration %u: %u of %u channels differ", iteration, bad,
+                       n);
+        for (uint32_t r = 0x4000; r < 0x5000; r += 4) {
+            if (r300_reg(&m[0].st, r) &&
+                (r < R_PFS_PARAM_0_X || r >= R_RB3D_CCTL)) {
+                g_test_message("  %04x: %08x", r, r300_reg(&m[0].st, r));
+            }
+        }
+        g_test_fail();
+    }
+}
+
+static void test_random(gconstpointer data)
+{
+    Machine m[2] = { { 0 } };
+    unsigned n = g_test_slow() ? 2000 : 100;
+
+    if (!machine_init(&m[0], &r300_soft_ops) || !machine_init(&m[1], data)) {
+        g_test_skip("no such renderer on this host");
+        machine_exit(&m[0]);
+        machine_exit(&m[1]);
+        return;
+    }
+    for (unsigned i = 0; i < n && !g_test_failed(); i++) {
+        unsigned ntex = rnd(4), units = 0;
+        float z = g_test_rand_double_range(-0.9, 0.9);
+
+        for (int k = 0; k < TEXTURES + MiB; k += 4) {
+            stl_he_p(m[0].vram + k, g_test_rand_int());
+        }
+        memcpy(m[1].vram, m[0].vram, TEXTURES + MiB);
+        m[0].version = m[1].version = i;
+        set_defaults(&m[0]);
+        set_defaults(&m[1]);
+        random_target(m);
+        if (COLORPITCH_FORMAT(r300_reg(&m[0].st, R_RB3D_COLORPITCH0)) ==
+            CF_ARGB32323232 ||
+            (r300_reg(&m[0].st, R_US_OUT_FMT_0) & 0x1f) == OF_C4_16_FP) {
+            /* random bits are not good floats */
+            memset(m[0].vram, 0, DEPTH);
+            memset(m[1].vram, 0, DEPTH);
+        }
+        random_pixel_ops(m);
+        for (unsigned t = 0; t < ntex; t++) {
+            random_texture(m, t);
+            units |= 1u << t;
+        }
+        reg2(m, R_TX_ENABLE, units);
+        random_program(m, ntex, 1 + rnd(12));
+        {
+            const char *e0 = draw_quad(&m[0], z), *e1 = draw_quad(&m[1], z);
+
+            g_assert_cmpstr(e0, ==, e1);
+        }
+        compare_targets(m, i);
+    }
+    machine_exit(&m[0]);
+    machine_exit(&m[1]);
+}
+
 int main(int argc, char **argv)
 {
     g_test_init(&argc, &argv, NULL);
@@ -602,8 +983,16 @@ int main(int argc, char **argv)
     g_test_add_func("/r300/tex/dxt", test_tex_dxt);
     g_test_add_func("/r300/limits", test_limits);
     g_test_add_data_func("/r300/soft/draw", &r300_soft_ops, test_draw);
+    g_test_add_data_func("/r300/soft/arrays", &r300_soft_ops, test_arrays);
     g_test_add_data_func("/r300/soft/depth", &r300_soft_ops, test_depth);
     g_test_add_data_func("/r300/soft/filter", &r300_soft_ops, test_filter);
     g_test_add_func("/r300/soft/clip", test_clip);
+#ifdef CONFIG_DARWIN
+    g_test_add_data_func("/r300/metal/draw", &r300_metal_ops, test_draw);
+    g_test_add_data_func("/r300/metal/arrays", &r300_metal_ops, test_arrays);
+    g_test_add_data_func("/r300/metal/depth", &r300_metal_ops, test_depth);
+    g_test_add_data_func("/r300/metal/filter", &r300_metal_ops, test_filter);
+    g_test_add_data_func("/r300/metal/random", &r300_metal_ops, test_random);
+#endif
     return g_test_run();
 }
