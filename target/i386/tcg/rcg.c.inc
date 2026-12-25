@@ -589,6 +589,49 @@ static bool rcg_translate_cond(DisasContext *s, X86DecodedInsn *decode)
     return false;
 }
 
+/* The gadget for the flags of a rotate after state cc_op, or NULL. */
+static const RCGGadget *rcg_rotflags_gadget(CCOp cc_op)
+{
+    int cls;
+
+    if (CC_OP_HAS_EFLAGS(cc_op)) {
+        return &rcg_rotflags[0];
+    }
+    if (cc_op < CC_OP_FIRST_BWLQ || cc_op > CC_OP_LAST_BWLQ) {
+        return NULL;
+    }
+    switch (cc_op - cc_op_size(cc_op)) {
+    case CC_OP_ADDB:
+        cls = RCG_ROTFLAGS_ADD;
+        break;
+    case CC_OP_ADCB:
+        cls = RCG_ROTFLAGS_ADC;
+        break;
+    case CC_OP_SUBB:
+        cls = RCG_ROTFLAGS_SUB;
+        break;
+    case CC_OP_SBBB:
+        cls = RCG_ROTFLAGS_SBB;
+        break;
+    case CC_OP_INCB:
+        cls = RCG_ROTFLAGS_INC;
+        break;
+    case CC_OP_DECB:
+        cls = RCG_ROTFLAGS_DEC;
+        break;
+    case CC_OP_LOGICB:
+    case CC_OP_SHLB:
+    case CC_OP_SARB:
+    case CC_OP_MULB:
+        /* AF is 0, and PF, ZF and SF are the result's. */
+        cls = RCG_ROTFLAGS_LOGIC;
+        break;
+    default:
+        return NULL;
+    }
+    return &rcg_rotflags[cls + cc_op_size(cc_op)];
+}
+
 /*
  * After the gadget has rotated register reg (width ot) right by count
  * (less than the width), sets CF and OF as gen_ROL and gen_ROR do and keeps
@@ -601,9 +644,28 @@ static bool rcg_translate_cond(DisasContext *s, X86DecodedInsn *decode)
 static void rcg_rotate_flags(DisasContext *s, MemOp ot, TCGv reg, int lsb,
                              bool left, int count)
 {
-    TCGv flags = tcg_temp_new(), bit = tcg_temp_new();
-    int top = lsb + (8 << ot) - 1;
+    const RCGGadget *g = rcg_rotflags_gadget(s->cc_op);
+    int top = lsb + (8 << ot) - 1, carry = left ? lsb : top;
+    TCGv flags, bit;
 
+    if (g) {
+        uint8_t live = cc_op_live(s->cc_op);
+        RCGInsn insn = { };
+
+        rcg_word_in(&insn, RCG_W_S, tcgv_tl_temp(reg));
+        rcg_word(&insn, RCG_W_IMM, count | carry << 8 | top << 16);
+        /* What the state does not use has been discarded. */
+        rcg_in_tl(&insn, live & USES_CC_DST ? cpu_cc_dst : NULL);
+        rcg_in_tl(&insn, live & USES_CC_SRC ? cpu_cc_src : NULL);
+        rcg_in_tl(&insn, live & USES_CC_SRC2 ? cpu_cc_src2 : NULL);
+        rcg_out_tl(&insn, cpu_cc_src);
+        rcg_gen(g, &insn, s->base.pc_next);
+        set_cc_op(s, CC_OP_EFLAGS);
+        return;
+    }
+
+    flags = tcg_temp_new();
+    bit = tcg_temp_new();
     gen_mov_eflags(s, flags);
     /*
      * CF: the bit that went round. OF: whether the top bit changed. The
@@ -611,7 +673,7 @@ static void rcg_rotate_flags(DisasContext *s, MemOp ot, TCGv reg, int lsb,
      * up to it; the register's bits above the top cannot reach it, and
      * those below lsb go no higher than lsb + count - 1, below the top.
      */
-    tcg_gen_extract_tl(bit, reg, left ? lsb : top, 1);
+    tcg_gen_extract_tl(bit, reg, carry, 1);
     tcg_gen_deposit_tl(flags, flags, bit, ctz32(CC_C), 1);
     tcg_gen_shli_tl(bit, reg, count);
     tcg_gen_xor_tl(bit, bit, reg);
