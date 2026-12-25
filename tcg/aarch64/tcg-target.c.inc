@@ -558,6 +558,18 @@ typedef enum {
     Irrrr_MADD         = 0x1b000000,
     Irrrr_MSUB         = 0x1b008000,
 
+    /* Floating-point data-processing (1, 2 and 3 source); bit 22: double */
+    Ifp_rr_FNEG        = 0x1e214000,
+    Ifp_rr_FSQRT       = 0x1e21c000,
+    Ifp_rr_FCVT_DS     = 0x1e22c000,    /* single to double */
+    Ifp_rr_FCVT_SD     = 0x1e624000,    /* double to single */
+    Ifp_rrr_FMUL       = 0x1e200800,
+    Ifp_rrr_FDIV       = 0x1e201800,
+    Ifp_rrr_FADD       = 0x1e202800,
+    Ifp_rrr_FSUB       = 0x1e203800,
+    Ifp_rrrr_FMADD     = 0x1f000000,
+    Ifp_rrrr_FNMSUB    = 0x1f208000,
+
     /* Logical shifted register instructions (without a shift).  */
     Ilogic_shift_AND   = 0x0a000000,
     Ilogic_shift_BIC   = 0x0a200000,
@@ -613,6 +625,11 @@ typedef enum {
     Isimd_rr_CMGE0    = 0x7e208800,
     Isimd_rr_CMLE0    = 0x7e209800,
     Isimd_rr_NEG      = 0x7e20b800,
+    /* ... with the element size, 32 or 64 bits, in bit 22 */
+    Isimd_rr_SCVTF    = 0x5e21d800,
+    Isimd_rr_FCVTZS   = 0x5ea1b800,
+    Isimd_rr_UCVTF    = 0x7e21d800,
+    Isimd_rr_FCVTZU   = 0x7ea1b800,
 
     /* AdvSIMD shift by immediate */
     Isimd_shift_imm_SSHR = 0x0f000400,
@@ -650,6 +667,12 @@ typedef enum {
     Iqrrr_e_UQADD     = 0x2e200c00,
     Iqrrr_e_UQSUB     = 0x2e202c00,
     Iqrrr_e_USHL      = 0x2e204400,
+    /* ... with the element size, 32 or 64 bits, in bit 22 */
+    Iqrrr_e_FMLA      = 0x0e20cc00,
+    Iqrrr_e_FADD      = 0x0e20d400,
+    Iqrrr_e_FSUB      = 0x0ea0d400,
+    Iqrrr_e_FMUL      = 0x2e20dc00,
+    Iqrrr_e_FDIV      = 0x2e20fc00,
 
     /* AdvSIMD two-reg misc.  */
     Iqrr_e_CMGT0      = 0x0e208800,
@@ -660,6 +683,13 @@ typedef enum {
     Iqrr_e_NOT        = 0x2e205800,
     Iqrr_e_ABS        = 0x0e20b800,
     Iqrr_e_NEG        = 0x2e20b800,
+    /* ... with the element size, 32 or 64 bits, in bit 22 */
+    Iqrr_e_SCVTF      = 0x0e21d800,
+    Iqrr_e_FCVTZS     = 0x0ea1b800,
+    Iqrr_e_UCVTF      = 0x2e21d800,
+    Iqrr_e_FNEG       = 0x2ea0f800,
+    Iqrr_e_FCVTZU     = 0x2ea1b800,
+    Iqrr_e_FSQRT      = 0x2ea1f800,
 
     /* System instructions.  */
     NOP               = 0xd503201f,
@@ -891,6 +921,26 @@ static void tcg_out_insn_simd_shift_imm(TCGContext *s, AArch64Insn insn, bool q,
                               TCGReg rd, TCGReg rn, unsigned immhb)
 {
     tcg_out32(s, insn | q << 30 | immhb << 16
+              | (rn & 0x1f) << 5 | (rd & 0x1f));
+}
+
+static void tcg_out_insn_fp_rr(TCGContext *s, AArch64Insn insn, bool dbl,
+                               TCGReg rd, TCGReg rn)
+{
+    tcg_out32(s, insn | dbl << 22 | (rn & 0x1f) << 5 | (rd & 0x1f));
+}
+
+static void tcg_out_insn_fp_rrr(TCGContext *s, AArch64Insn insn, bool dbl,
+                                TCGReg rd, TCGReg rn, TCGReg rm)
+{
+    tcg_out32(s, insn | dbl << 22 | (rm & 0x1f) << 16
+              | (rn & 0x1f) << 5 | (rd & 0x1f));
+}
+
+static void tcg_out_insn_fp_rrrr(TCGContext *s, AArch64Insn insn, bool dbl,
+                                 TCGReg rd, TCGReg rn, TCGReg rm, TCGReg ra)
+{
+    tcg_out32(s, insn | dbl << 22 | (rm & 0x1f) << 16 | (ra & 0x1f) << 10
               | (rn & 0x1f) << 5 | (rd & 0x1f));
 }
 
@@ -3093,6 +3143,91 @@ static const TCGOutOpLea outop_lea = {
     .out = tgen_lea,
 };
 
+static void tcg_out_fp1_vec(TCGContext *s, TCGFpOp1 op, bool is_scalar,
+                            bool is_q, bool dbl, TCGReg d, TCGReg a)
+{
+    static const struct {
+        AArch64Insn scalar, vec;
+    } insns[] = {
+        [TCG_FP_SQRT] = { Ifp_rr_FSQRT, Iqrr_e_FSQRT },
+        [TCG_FP_TO_SINT] = { Isimd_rr_FCVTZS, Iqrr_e_FCVTZS },
+        [TCG_FP_TO_UINT] = { Isimd_rr_FCVTZU, Iqrr_e_FCVTZU },
+        [TCG_FP_FROM_SINT] = { Isimd_rr_SCVTF, Iqrr_e_SCVTF },
+        [TCG_FP_FROM_UINT] = { Isimd_rr_UCVTF, Iqrr_e_UCVTF },
+    };
+
+    switch (op) {
+    case TCG_FP_F64_TO_F32:
+        tcg_debug_assert(is_scalar);
+        tcg_out_insn(s, fp_rr, FCVT_SD, 0, d, a);
+        break;
+    case TCG_FP_F32_TO_F64:
+        tcg_debug_assert(is_scalar);
+        tcg_out_insn(s, fp_rr, FCVT_DS, 0, d, a);
+        break;
+    default:
+        if (is_scalar) {
+            tcg_out_insn_fp_rr(s, insns[op].scalar, dbl, d, a);
+        } else {
+            tcg_out_insn_qrr_e(s, insns[op].vec, is_q, dbl, d, a);
+        }
+        break;
+    }
+}
+
+static void tcg_out_fp2_vec(TCGContext *s, TCGFpOp2 op, bool is_scalar,
+                            bool is_q, bool dbl, TCGReg d, TCGReg a, TCGReg b)
+{
+    static const struct {
+        AArch64Insn scalar, vec;
+    } insns[] = {
+        [TCG_FP_ADD] = { Ifp_rrr_FADD, Iqrrr_e_FADD },
+        [TCG_FP_SUB] = { Ifp_rrr_FSUB, Iqrrr_e_FSUB },
+        [TCG_FP_MUL] = { Ifp_rrr_FMUL, Iqrrr_e_FMUL },
+        [TCG_FP_DIV] = { Ifp_rrr_FDIV, Iqrrr_e_FDIV },
+    };
+
+    if (is_scalar) {
+        tcg_out_insn_fp_rrr(s, insns[op].scalar, dbl, d, a, b);
+    } else {
+        tcg_out_insn_qrrr_e(s, insns[op].vec, is_q, dbl, d, a, b);
+    }
+}
+
+/*
+ * d = a * b + c.  The scalar forms that negate the result, FNMADD and FMSUB,
+ * negate operands, which gives another zero for an exact zero sum: negate
+ * after rounding instead.
+ */
+static void tcg_out_fpmadd_vec(TCGContext *s, unsigned flags, bool is_scalar,
+                               bool is_q, bool dbl,
+                               TCGReg d, TCGReg a, TCGReg b, TCGReg c)
+{
+    if (is_scalar) {
+        tcg_out_insn_fp_rrrr(s, flags & TCG_FP_NEG_C
+                             ? Ifp_rrrr_FNMSUB : Ifp_rrrr_FMADD,
+                             dbl, d, a, b, c);
+        if (flags & TCG_FP_NEG_RESULT) {
+            tcg_out_insn(s, fp_rr, FNEG, dbl, d, d);
+        }
+    } else {
+        /* FMLA adds to its destination. */
+        TCGReg t = d == a || d == b ? TCG_VEC_TMP0 : d;
+
+        if (flags & TCG_FP_NEG_C) {
+            tcg_out_insn(s, qrr_e, FNEG, is_q, dbl, t, c);
+        } else {
+            tcg_out_mov(s, is_q ? TCG_TYPE_V128 : TCG_TYPE_V64, t, c);
+        }
+        tcg_out_insn(s, qrrr_e, FMLA, is_q, dbl, t, a, b);
+        if (flags & TCG_FP_NEG_RESULT) {
+            tcg_out_insn(s, qrr_e, FNEG, is_q, dbl, d, t);
+        } else {
+            tcg_out_mov(s, is_q ? TCG_TYPE_V128 : TCG_TYPE_V64, d, t);
+        }
+    }
+}
+
 static void tcg_out_vec_op(TCGContext *s, TCGOpcode opc,
                            unsigned vecl, unsigned vece,
                            const TCGArg args[TCG_MAX_OP_ARGS],
@@ -3417,6 +3552,18 @@ static void tcg_out_vec_op(TCGContext *s, TCGOpcode opc,
         }
         break;
 
+    case INDEX_op_fp1_vec:
+        tcg_out_fp1_vec(s, args[2], is_scalar, is_q, vece == MO_64, a0, a1);
+        break;
+    case INDEX_op_fp2_vec:
+        tcg_out_fp2_vec(s, args[3], is_scalar, is_q, vece == MO_64,
+                        a0, a1, a2);
+        break;
+    case INDEX_op_fpmadd_vec:
+        tcg_out_fpmadd_vec(s, args[4], is_scalar, is_q, vece == MO_64,
+                           a0, a1, a2, args[3]);
+        break;
+
     case INDEX_op_mov_vec:  /* Always emitted via tcg_out_mov.  */
     case INDEX_op_dup_vec:  /* Always emitted via tcg_out_dup_vec.  */
     default:
@@ -3460,6 +3607,10 @@ int tcg_can_emit_vec_op(TCGOpcode opc, TCGType type, unsigned vece)
     case INDEX_op_umax_vec:
     case INDEX_op_umin_vec:
         return vece < MO_64;
+    case INDEX_op_fp1_vec:
+    case INDEX_op_fp2_vec:
+    case INDEX_op_fpmadd_vec:
+        return vece == MO_32 || vece == MO_64;
 
     default:
         return 0;
@@ -3557,6 +3708,7 @@ tcg_target_op_def(TCGOpcode op, TCGType type, unsigned flags)
     case INDEX_op_shrv_vec:
     case INDEX_op_sarv_vec:
     case INDEX_op_aa64_sshl_vec:
+    case INDEX_op_fp2_vec:
         return C_O1_I2(w, w, w);
     case INDEX_op_not_vec:
     case INDEX_op_neg_vec:
@@ -3564,6 +3716,7 @@ tcg_target_op_def(TCGOpcode op, TCGType type, unsigned flags)
     case INDEX_op_shli_vec:
     case INDEX_op_shri_vec:
     case INDEX_op_sari_vec:
+    case INDEX_op_fp1_vec:
         return C_O1_I1(w, w);
     case INDEX_op_ld_vec:
     case INDEX_op_dupm_vec:
@@ -3581,6 +3734,7 @@ tcg_target_op_def(TCGOpcode op, TCGType type, unsigned flags)
     case INDEX_op_cmp_vec:
         return C_O1_I2(w, w, wZ);
     case INDEX_op_bitsel_vec:
+    case INDEX_op_fpmadd_vec:
         return C_O1_I3(w, w, w, w);
     case INDEX_op_aa64_sli_vec:
         return C_O1_I2(w, 0, w);
