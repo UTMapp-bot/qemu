@@ -1073,7 +1073,8 @@ static void tcg_out_dupi_vec(TCGContext *s, TCGType type, unsigned vece,
             return;
         }
     } else if (is_fimm64(v64, &cmode, &imm8)) {
-        tcg_out_insn(s, simd_imm, MOVI, q, rd, 1, cmode, imm8);
+        /* FMOV Vd.2D: there is no encoding for a single doubleword. */
+        tcg_out_insn(s, simd_imm, MOVI, 1, rd, 1, cmode, imm8);
         return;
     }
 
