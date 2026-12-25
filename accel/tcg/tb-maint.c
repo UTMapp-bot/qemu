@@ -28,6 +28,7 @@
 #include "exec/target_page.h"
 #include "accel/tcg/cpu-loop.h"
 #include "accel/tcg/cpu-ops.h"
+#include "accel/tcg/handoff.h"
 #include "tb-internal.h"
 #include "system/tcg.h"
 #include "tcg/tcg.h"
@@ -1125,13 +1126,14 @@ bool tb_invalidate_phys_page_unwind(CPUState *cpu, tb_page_addr_t addr,
  * Call with all @pages locked.
  * (@cpu, @retaddr) may be (NULL, 0) outside of a cpu context,
  * in which case precise_smc need not be detected.
+ * With @keep_clean writes to the page remain slow: see notdirty_write().
  */
 static void
 tb_invalidate_phys_page_range__locked(CPUState *cpu,
                                       struct page_collection *pages,
                                       PageDesc *p, tb_page_addr_t start,
                                       tb_page_addr_t last,
-                                      uintptr_t retaddr)
+                                      uintptr_t retaddr, bool keep_clean)
 {
     TranslationBlock *tb;
     PageForEachNext n;
@@ -1179,7 +1181,7 @@ tb_invalidate_phys_page_range__locked(CPUState *cpu,
     }
 
     /* if no code remaining, no need to continue to use slow writes */
-    if (!p->first_tb) {
+    if (!p->first_tb && !keep_clean) {
         tlb_unprotect_code(start);
     }
 
@@ -1219,7 +1221,8 @@ void tb_invalidate_phys_range(CPUState *cpu, tb_page_addr_t start,
         page_last = page_start | ~TARGET_PAGE_MASK;
         page_last = MIN(page_last, last);
         tb_invalidate_phys_page_range__locked(cpu, pages, pd,
-                                              page_start, page_last, 0);
+                                              page_start, page_last, 0,
+                                              tcg_handoff != NULL);
     }
     page_collection_unlock(pages);
 }
@@ -1230,16 +1233,21 @@ void tb_invalidate_phys_range(CPUState *cpu, tb_page_addr_t start,
  * iothread mutex not held.
  */
 void tb_invalidate_phys_range_fast(CPUState *cpu, ram_addr_t start,
-                                   unsigned len, uintptr_t ra)
+                                   unsigned len, uintptr_t ra, bool keep_clean)
 {
-    PageDesc *p = page_find(start >> TARGET_PAGE_BITS);
+    tb_page_addr_t index = start >> TARGET_PAGE_BITS;
+    /*
+     * With an engine pages without TBs are clean, too. Whether to change that
+     * can only be decided with the lock of the page.
+     */
+    PageDesc *p = page_find_alloc(index, tcg_handoff && !keep_clean);
 
     if (p) {
         ram_addr_t last = start + len - 1;
         struct page_collection *pages = page_collection_lock(start, last);
 
         tb_invalidate_phys_page_range__locked(cpu, pages, p,
-                                              start, last, ra);
+                                              start, last, ra, keep_clean);
         page_collection_unlock(pages);
     }
 }
