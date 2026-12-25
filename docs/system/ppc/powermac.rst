@@ -14,6 +14,7 @@ QEMU emulates the following PowerMac peripherals:
 
  *  UniNorth or Grackle PCI Bridge
  *  PCI VGA compatible card with VESA Bochs Extensions
+ *  ATI Radeon 9700 with 3D acceleration (``mac99`` only, see below)
  *  2 PMAC IDE interfaces with hard disk and CD-ROM support
  *  NE2000 PCI adapters
  *  Non Volatile RAM
@@ -72,3 +73,38 @@ The disc of Mac OS 9.2.1 has a driver for the card. The monitor has the size tha
 
 ``guest_hwcursor=on`` draws the cursor into the picture and not with the one
 of the display. Snapshots and migration are not supported with this model.
+
+ATI Radeon 9700
+---------------
+
+``ati-radeon-9700`` is a model of a graphics card for which Mac OS X 10.4 and
+10.5 have a driver: with it, the window system and OpenGL programs draw with
+the GPU of the host. It needs firmware that knows the card and a machine with
+an AGP bus::
+
+  qemu-system-ppc -M mac99,via=pmu,agp=on -bios openbios-ppc-r300 \
+      -vga none -device ati-radeon-9700 ...
+
+The card brings its own boot driver for Mac OS, ``qemu_vga_r300.ndrv``, which
+replaces ``qemu_vga.ndrv``.
+
+The driver ``radeon`` of Linux works as well, on any machine with a PCI bus,
+with the microcode for the card from the firmware packages of the
+distribution.
+
+The properties of the device are:
+
+``vgamem_mb``
+  Video memory in MiB: 64, 128 (the default) or 256.
+
+``renderer``
+  ``metal`` draws with the GPU and needs a Mac with Apple silicon, or an iOS
+  device. ``software`` draws with the CPU; it is slow and meant for tests.
+  Without this property the device uses the GPU if it can.
+
+``agp``
+  Whether the card has the AGP capability. It has no effect on a bus without
+  an AGP bridge.
+
+Not implemented: multisampling (the buffers have one sample per pixel), the
+second display controller, the video overlay and the video decoder.
