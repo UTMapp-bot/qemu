@@ -256,7 +256,8 @@ static bool do_tlbie(DisasContext *ctx, arg_X_tlbie *a, bool local)
         gen_helper_tlbie(tcg_env, cpu_gpr[rb]);
     }
 
-    if (local) {
+    /* The helper sees to the other CPUs for the 32-bit hash MMU. */
+    if (local || ctx->hash32) {
         return true;
     }
 

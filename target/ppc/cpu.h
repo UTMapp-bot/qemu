@@ -1402,6 +1402,14 @@ struct CPUArchState {
     uint32_t tlb_need_flush; /* Delayed flush needed */
 #define TLB_NEED_LOCAL_FLUSH   0x1
 #define TLB_NEED_GLOBAL_FLUSH  0x2
+/* 32-bit hash MMU only, see check_tlb_flush(): */
+#define TLB_NEED_SR_SWITCH     0x4 /* a segment register changed */
+#define TLB_NEED_PAGE_FLUSH    0x8 /* tlbie for the pages in tlbie_pages */
+#define PPC_TLBIE_PAGES 16
+    target_ulong tlbie_pages[PPC_TLBIE_PAGES];
+    uint32_t nb_tlbie_pages;
+    uint32_t sr_tlb[16];     /* The segment registers that the TLB is for */
+    bool sr_tlb_mixed;       /* ... and for others, too */
 #endif
 
     /* Other registers */
