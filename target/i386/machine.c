@@ -325,6 +325,12 @@ static int cpu_post_load(void *opaque, int version_id)
         return -EINVAL;
     }
 
+    if (tcg_enabled() && (env->cr[4] & cr4_reserved_bits(env))) {
+        error_report("The guest uses CPU features which are not available "
+                     "with this accelerator and its options");
+        return -EINVAL;
+    }
+
     if (env->fpregs_format_vmstate) {
         error_report("Unsupported old non-softfloat CPU state");
         return -EINVAL;

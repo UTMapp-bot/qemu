@@ -831,6 +831,8 @@ static const X86OpEntry opcodes_0F38_00toEF[240] = {
     [0x78] = X86_OP_ENTRY3(VPBROADCASTB,   V,x,  None,None, W,b,  vex6 chk(W0) cpuid(AVX2) p_66),
     [0x79] = X86_OP_ENTRY3(VPBROADCASTW,   V,x,  None,None, W,w,  vex6 chk(W0) cpuid(AVX2) p_66),
 
+    [0x82] = X86_OP_ENTRYrr(INVPCID,  G,y_d64, M,y_d64, cpuid(INVPCID) chk(cpl0) p_66),
+
     [0x8c] = X86_OP_ENTRY3(VPMASKMOV,    V,x,  H,x, WM,x, vex6 cpuid(AVX2) p_66),
     [0x8e] = X86_OP_ENTRY3(VPMASKMOV_st, M,x,  V,x, H,x,  vex6 cpuid(AVX2) p_66),
 
@@ -2159,7 +2161,7 @@ static void decode_EVEX4_FF(DisasContext *s, CPUX86State *env, X86OpEntry *entry
 }
 
 /*
- * Missing: ENQCMD, ENQCMDS, INVEPT, INVPCID, INVVPID,
+ * Missing: ENQCMD, ENQCMDS, INVEPT, INVVPID,
  * KMOVD, KMOVW, KMOVD, KMOVQ, MOVDIR64B, MOVDIRI, URDMSR,
  * UWRMSR, WRSSD, WRSSQ, WRUSSD, WRUSSQ, LDTILECFG, STTILECFG,
  * TILELOADD, TILELOADDDT1, TILESTORED.
@@ -2978,6 +2980,8 @@ static bool has_cpuid_feature(DisasContext *s, X86CPUIDFeature cpuid)
         return (s->cpuid_7_0_ebx_features & CPUID_7_0_EBX_BMI2);
     case X86_FEAT_AVX2:
         return (s->cpuid_7_0_ebx_features & CPUID_7_0_EBX_AVX2);
+    case X86_FEAT_INVPCID:
+        return (s->cpuid_7_0_ebx_features & CPUID_7_0_EBX_INVPCID);
     case X86_FEAT_CLFLUSHOPT:
         return (s->cpuid_7_0_ebx_features & CPUID_7_0_EBX_CLFLUSHOPT);
     case X86_FEAT_CLWB:

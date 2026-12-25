@@ -87,9 +87,19 @@ void HELPER(write_crN)(CPUX86State *env, int reg, target_ulong t0)
             ((env->cr[0] ^ t0) & ~(CR0_TS_MASK | CR0_MP_MASK))) {
             cpu_vmexit(env, SVM_EXIT_CR0_SEL_WRITE, 0, GETPC());
         }
+        if (!(t0 & CR0_PG_MASK) && (env->cr[4] & CR4_PCIDE_MASK)) {
+            raise_exception_ra(env, EXCP0D_GPF, GETPC());
+        }
         cpu_x86_update_cr0(env, t0);
         break;
     case 3:
+        if (env->cr[4] & CR4_PCIDE_MASK) {
+            /*
+             * Bit 63 asks to keep what the TLB has for this PCID.  There are no
+             * PCIDs in the TLB of QEMU, which is flushed each time.
+             */
+            t0 &= ~(1ULL << 63);
+        }
         if ((env->efer & MSR_EFER_LMA) &&
                 (t0 & ((~0ULL) << env_archcpu(env)->phys_bits))) {
             cpu_vmexit(env, SVM_EXIT_ERR, 0, GETPC());
@@ -105,6 +115,10 @@ void HELPER(write_crN)(CPUX86State *env, int reg, target_ulong t0)
         }
         if (((t0 ^ env->cr[4]) & CR4_LA57_MASK) &&
             (env->hflags & HF_CS64_MASK)) {
+            raise_exception_ra(env, EXCP0D_GPF, GETPC());
+        }
+        if ((t0 & ~env->cr[4] & CR4_PCIDE_MASK) &&
+            (!(env->efer & MSR_EFER_LMA) || (env->cr[3] & 0xfff))) {
             raise_exception_ra(env, EXCP0D_GPF, GETPC());
         }
         cpu_x86_update_cr4(env, t0);
@@ -505,6 +519,22 @@ void HELPER(rdmsr)(CPUX86State *env)
 void HELPER(flush_page)(CPUX86State *env, target_ulong addr)
 {
     tlb_flush_page(env_cpu(env), addr);
+}
+
+/* There are no PCIDs in the TLB of QEMU, so all types flush all of it. */
+void HELPER(invpcid)(CPUX86State *env, target_ulong type, target_ulong addr)
+{
+    uint64_t pcid = cpu_ldq_le_data_ra(env, addr, GETPC());
+    uint64_t va = cpu_ldq_le_data_ra(env, addr + 8, GETPC());
+
+    if (type > 3 ||
+        (type < 2 && ((pcid & ~0xfffULL) ||
+                      (pcid && !(env->cr[4] & CR4_PCIDE_MASK)))) ||
+        (type == 0 && (env->efer & MSR_EFER_LMA) &&
+         (int64_t)(va << 16) >> 16 != (int64_t)va)) {
+        raise_exception_ra(env, EXCP0D_GPF, GETPC());
+    }
+    tlb_flush(env_cpu(env));
 }
 
 G_NORETURN void HELPER(hlt)(CPUX86State *env)
