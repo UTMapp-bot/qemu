@@ -48,6 +48,7 @@
 
 #include "qemu/osdep.h"
 #include "qemu/error-report.h"
+#include "qemu/timer.h"
 #include "qemu/memalign.h"
 #include "qapi/error.h"
 #include "migration/blocker.h"
@@ -194,18 +195,10 @@ static void init_tsc_freq(CPUX86State *env)
 
 static void init_apic_bus_freq(CPUX86State *env)
 {
-    size_t length;
-    uint64_t bus_freq;
-
-    if (env->apic_bus_freq != 0) {
-        return;
+    if (env->apic_bus_freq == 0) {
+        /* The timer of the APIC in hw/intc/apic.c counts nanoseconds */
+        env->apic_bus_freq = NANOSECONDS_PER_SECOND;
     }
-
-    length = sizeof(uint64_t);
-    if (sysctlbyname("hw.busfrequency", &bus_freq, &length, NULL, 0)) {
-        return;
-    }
-    env->apic_bus_freq = bus_freq;
 }
 
 static inline bool tsc_is_known(CPUX86State *env)
