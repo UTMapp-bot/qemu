@@ -1579,6 +1579,28 @@ bool get_phys_addr_for_at(CPUARMState *env, vaddr address, unsigned prot_check,
                           GetPhysAddrResult *result, ARMMMUFaultInfo *fi)
     __attribute__((nonnull));
 
+/**
+ * arm_cpu_translate_for_emulation:
+ * @env: CPUARMState
+ * @address: virtual address to get physical address for
+ * @access_type: the kind of access, for the permission check
+ * @mmu_idx: MMU index indicating required translation regime
+ * @result: set on translation success.
+ * @fi: set to fault info if the translation fails
+ *
+ * Similar to get_phys_addr, but for accelerators that emulate an instruction
+ * of the guest. It does not use the TLB of TCG, and does not write to the page
+ * tables of the guest.
+ *
+ * Returns: false on translation failure, true on success.
+ */
+bool arm_cpu_translate_for_emulation(CPUARMState *env, vaddr address,
+                                     MMUAccessType access_type,
+                                     ARMMMUIdx mmu_idx,
+                                     GetPhysAddrResult *result,
+                                     ARMMMUFaultInfo *fi)
+    __attribute__((nonnull));
+
 bool pmsav8_mpu_lookup(CPUARMState *env, uint32_t address,
                        MMUAccessType access_type, unsigned prot_check,
                        ARMMMUIdx mmu_idx, bool is_secure,

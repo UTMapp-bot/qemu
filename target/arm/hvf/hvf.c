@@ -41,6 +41,7 @@
 #include "target/arm/multiprocessing.h"
 #include "target/arm/gtimer.h"
 #include "target/arm/trace.h"
+#include "emulate.h"
 #include "trace.h"
 #include "migration/vmstate.h"
 
@@ -2579,6 +2580,56 @@ static bool hvf_pmccntr_read_fast(CPUState *cpu)
     return true;
 }
 
+/* Give the guest an abort for an access that it made. */
+static void hvf_raise_abort(CPUState *cpu, uint32_t excp, vaddr addr,
+                            bool is_store, bool s1ptw, uint32_t fsc)
+{
+    CPUARMState *env = cpu_env(cpu);
+    bool ea = fsc == 0x10;
+    int cur_el, target_el;
+    uint32_t syndrome;
+
+    cpu_synchronize_state(cpu);
+    cur_el = arm_current_el(env);
+    target_el = MAX(cur_el, 1);
+    if (cur_el == 0 && (arm_hcr_el2_eff(env) & HCR_TGE)) {
+        target_el = 2;
+    }
+    if (excp == EXCP_PREFETCH_ABORT) {
+        syndrome = syn_insn_abort(cur_el == target_el, ea, s1ptw, fsc);
+    } else {
+        syndrome = syn_data_abort_no_iss(cur_el == target_el, 0, ea, 0, s1ptw,
+                                         is_store, fsc);
+    }
+    env->exception.vaddress = addr;
+    hvf_raise_exception(cpu, excp, syndrome, target_el);
+}
+
+/*
+ * Emulate the load or store that caused @excp from the instruction. When that
+ * is not possible, or not wanted, give the guest a data abort with @fsc.
+ * Returns whether the PC has to be advanced.
+ */
+static bool hvf_emulate_or_abort(CPUState *cpu, hv_vcpu_exit_exception_t *excp,
+                                 bool emulate, uint32_t fsc)
+{
+    HVFEmulationFault fault = {
+        .vaddr = excp->virtual_address,
+        .is_store = FIELD_EX32(excp->syndrome, DABORT_ISS, WNR),
+        .s1ptw = FIELD_EX32(excp->syndrome, DABORT_ISS, S1PTW),
+        .fsc = fsc,
+    };
+
+    if (emulate &&
+        hvf_emulate_load_store(cpu, &fault) == HVF_EMULATION_DONE) {
+        return true;
+    }
+
+    hvf_raise_abort(cpu, EXCP_DATA_ABORT, fault.vaddr, fault.is_store,
+                    fault.s1ptw, fault.fsc);
+    return false;
+}
+
 static int hvf_handle_exception(CPUState *cpu, hv_vcpu_exit_exception_t *excp)
 {
     CPUARMState *env = cpu_env(cpu);
@@ -2642,6 +2693,7 @@ static int hvf_handle_exception(CPUState *cpu, hv_vcpu_exit_exception_t *excp)
         uint32_t len = 1 << sas;
         uint32_t srt = FIELD_EX32(syndrome, DABORT_ISS, SRT);
         uint32_t cm = FIELD_EX32(syndrome, DABORT_ISS, CM);
+        uint32_t dfsc = FIELD_EX32(syndrome, DABORT_ISS, DFSC);
         uint64_t val = 0;
         uint64_t ipa = excp->physical_address;
         AddressSpace *as = cpu_get_address_space(cpu, ARMASIdx_NS);
@@ -2652,6 +2704,17 @@ static int hvf_handle_exception(CPUState *cpu, hv_vcpu_exit_exception_t *excp)
         if (cm) {
             /* We don't cache MMIO regions */
             advance_pc = true;
+            break;
+        }
+
+        if (dfsc >= 0x10 && !s1ptw) {
+            /*
+             * Not a fault of the translation, so there is no physical address.
+             * This is an unaligned access or DC ZVA to device memory that is
+             * mapped into the guest, or an access of a kind that this memory
+             * does not support.
+             */
+            advance_pc = hvf_emulate_or_abort(cpu, excp, dfsc == 0x21, dfsc);
             break;
         }
 
@@ -2684,25 +2747,11 @@ static int hvf_handle_exception(CPUState *cpu, hv_vcpu_exit_exception_t *excp)
 
         if (!isv || s1ptw) {
             /*
-             * Without a syndrome (a store pair, SIMD or SVE access) the
-             * access cannot be emulated, and page tables outside of RAM
-             * are an error of the guest. Report a synchronous external
-             * abort, as KVM does.
+             * Page tables outside of RAM are an error of the guest, and so is
+             * an access that cannot be emulated without a syndrome. Report a
+             * synchronous external abort, as KVM does.
              */
-            int cur_el, target_el;
-
-            cpu_synchronize_state(cpu);
-            cur_el = arm_current_el(env);
-            target_el = MAX(cur_el, 1);
-            if (cur_el == 0 && (arm_hcr_el2_eff(env) & HCR_TGE)) {
-                target_el = 2;
-            }
-            env->exception.vaddress = excp->virtual_address;
-            hvf_raise_exception(cpu, EXCP_DATA_ABORT,
-                                syn_data_abort_no_iss(cur_el == target_el, 0,
-                                                      1, 0, s1ptw, iswrite,
-                                                      0x10),
-                                target_el);
+            advance_pc = hvf_emulate_or_abort(cpu, excp, !s1ptw, 0x10);
             break;
         }
 
