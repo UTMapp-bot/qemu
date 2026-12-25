@@ -95,11 +95,8 @@ _exit:	/* output any non-zero result in eax to isa-debug-exit device */
         /* Output a single character to serial port */
         .global __sys_outc
 __sys_outc:
-        pushl %ebp
-        movl %esp, %ebp
-        out %al,$0xE9
-        movl %ebp, %esp
-        popl %ebp
+        movl 4(%esp), %eax
+        out %al, $0xE9
         ret
 
 

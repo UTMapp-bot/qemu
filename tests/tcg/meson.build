@@ -17,6 +17,7 @@ tcg_tests = {}
 #   'name_of_target': {
 #     'cc': 'cross_compiler',
 #     'cc_alt': ['list of alternative cross compilers', ...]
+#     'cc_arch': 'whose compiler options to use, if not those of the target',
 #     'cc_dockerfile': 'name_of_dockerfile',
 #     'cc_feat_cflags': {
 #       'name': ['feature cflags'],
@@ -201,7 +202,8 @@ foreach target, plan: tcg_tests
     continue
   endif
 
-  cc_arch = target.replace('-linux-user', '').replace('-softmmu', '')
+  cc_arch = plan.get('cc_arch',
+                     target.replace('-linux-user', '').replace('-softmmu', ''))
 
   # Detect duplicated executables/tests, and report an error to force user to
   # choose how to deal with it.
@@ -211,7 +213,7 @@ foreach target, plan: tcg_tests
 
   # return a clear error if user misspell a target entry
   foreach key, _ : plan
-    allowed = ['cc', 'cc_alt', 'cc_dockerfile', 'cc_feat_cflags',
+    allowed = ['cc', 'cc_alt', 'cc_arch', 'cc_dockerfile', 'cc_feat_cflags',
                'folder', 'gdb_arch', 'gdb_feat_version', 'qemu', 'tests']
     if key not in allowed
       error('unknown tcg test plan entry \'' + key + '\' for target ' + target +

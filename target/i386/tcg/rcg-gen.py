@@ -3704,14 +3704,15 @@ class Case:
     32-byte one for a 32-byte access, for rcg-faults. store_offset is the
     byte of XMM2 where a store starts, for rcg-faults to compare memory
     with: 8 for MOVHPS and MOVHPD. ymm says that it uses YMM0 to YMM3,
-    whose upper halves the tests then compare too.
+    whose upper halves the tests then compare too. first, for rcg-faults, is
+    the first of two instructions that insn is, if either may fault.
     """
 
     def __init__(self, insn, width, a=-1, b=-1, mem=False, base=-1,
                  index=-1, base_value=0, index_value=0, stack=False,
                  writes=False, operand=OPERAND, rsp=STACK, moved=-1,
                  target=-1, xmm=False, aligned=False, store_offset=0,
-                 ymm=False):
+                 ymm=False, first=None):
         self.insn = insn
         self.width = width
         self.a = a
@@ -3731,6 +3732,7 @@ class Case:
         self.aligned = aligned
         self.store_offset = store_offset
         self.ymm = ymm
+        self.first = first
 
 
 # A case's xmm for floating-point values, doubles or floats: rcg-test.h's
@@ -5917,19 +5919,25 @@ def write_cases(cases, out, prefix, faults=False):
         if faults:
             yield "RCG_ADC_CASE" + args
             yield "RCG_STC_CASE" + args
+        if c.first:
+            yield (f'RCG_CASE({name}_first, "{assembly(c.first)}", '
+                   f'{int(c.xmm)}, {int(c.ymm)})')
+
     def entry(c, name):
         if faults:
             fn_more = (f"{name}_adc, {name}_adc_insn, {name}_adc_end, "
                        f"{name}_stc, {name}_stc_insn, {name}_stc_end")
         else:
             fn_more = "NULL, NULL, NULL, NULL, NULL, NULL"
+        first = (f"{name}_first, {name}_first_insn, {name}_first_end"
+                 if c.first else "NULL, NULL, NULL")
         return (f'"{c.insn}", {name}, {name}_insn, {name}_end, '
                 f'{name}_sub, {name}_sub_insn, {name}_sub_end, {fn_more}, '
                 f'{c.width}, {c.a}, {c.b}, {int(c.mem)}, {c.base}, '
                 f'{c.index}, {c.base_value:#x}, {c.index_value}, '
                 f'{int(c.stack)}, {int(c.writes)}, {c.operand:#x}, '
                 f'{c.rsp:#x}, {c.moved}, {c.target}, {int(c.xmm)}, '
-                f'{int(c.aligned)}, {c.store_offset}, {int(c.ymm)}')
+                f'{int(c.aligned)}, {c.store_offset}, {int(c.ymm)}, {first}')
 
     rcg.write_cases(cases, out, prefix, macros, entry)
 
@@ -5947,12 +5955,208 @@ def jcc_fault_cases():
             if re.search(r"(^|; )j[a-z]+ 1f; mov ecx, 1; 1:$", c.insn))
 
 
+#
+# The cases of 32-bit code.
+#
+
+# What there is only in 64-bit code; and VEX encodings, which have no gadgets in
+# the i386 target.
+ONLY_64 = re.compile(r"\br(8|9|1[0-5])[dwb]?\b|\brip\+rcg_mem|(^|; |\} )v[a-z]|"
+                     r"\b(sil|dil|bpl|spl|wrmsr|movabs|movsxd|movsq|stosq|"
+                     r"cdqe|cqo|"
+                     r"xmm(8|9|1[0-5])|ymm\d+)\b|0x(4[0-9a-f], 0x0f|c[45], )|"
+                     r"\bmovq\b[^\[]*\br[a-z]{2}\b")
+
+
+def case32(c):
+    """ The case of 32-bit code that c, one of 64-bit code, is with 32-bit
+    registers and addresses, or None if there is none. """
+    # upper() is about the YMM registers, which 32-bit code has no gadgets
+    # for.
+    insn = re.sub(r"^vinsertf128 [^;]*; (.*); vextractf128 [^;]*$", r"\1",
+                  c.insn)
+    if ONLY_64.search(insn) or max(c.a, c.b, c.base, c.index) > 7:
+        return None
+    insn = re.sub(r"lea (\w+), \[rip\+(\d[bf])\]", r"lea \1, [\2]", insn)
+    # The slots of the stack, and the memory that has an address, are half as
+    # large.
+    insn = re.sub(r"\[rsp-(\d+)\]", lambda m: f"[rsp-{int(m[1]) - 4}]", insn)
+    if not c.xmm:
+        insn = insn.replace("qword ptr", "dword ptr")
+    insn = insn.replace("addr32 ", "")
+    insn = re.sub(r"\br([a-d]x|[sd]i|[sb]p)\b", r"e\1", insn)
+
+    def low(addr):
+        """ The address below 4 GiB of what addr reaches. """
+        if RCG_HI <= addr < RCG_HI + 0x200000:
+            addr += RCG_MEM - RCG_HI
+        return addr & 0xffffffff
+
+    def wrapped(value):
+        """ A base or index, which may go out of that by a displacement. """
+        return low(value + 0x1000) - 0x1000 & 0xffffffff
+
+    c = copy.copy(c)
+    c.insn = insn
+    c.base_value = wrapped(c.base_value)
+    if c.index >= 0 and c.base < 0:
+        # The index is all of the address but the displacement.
+        m = re.search(r"\*(\d)\+(0x[0-9a-f]+)", insn)
+        scale, disp = int(m[1]), int(m[2], 16)
+        seg = {"fs": RCG_FS_BASE, "gs": RCG_GS_BASE}.get(
+            (re.search(r"(fs|gs):", insn) or [None, None])[1], 0)
+        at = low(c.index_value * scale + disp + seg) - seg
+        c.index_value = (at - 8) // scale
+        disp = at - c.index_value * scale
+        c.insn = insn.replace(m[0], f"*{scale}+{disp:#x}")
+    c.operand, c.rsp = low(c.operand), low(c.rsp)
+    if not c.xmm:
+        c.width = min(c.width, 32)
+    return c
+
+
+def more_cases32():
+    """ Cases that 64-bit code does not have: segment overrides that add a
+    base there, the encodings of INC and DEC of a register that are REX
+    prefixes there, and 16-bit addresses, which are TCG's. """
+    for shape in ("b", "bi2", "i1", "d"):
+        text, base, index, bv, iv = memory_operand(32, shape, None)
+        for seg in ("cs", "ds", "es", "ss"):
+            c = case32(Case(f"mov eax, {text}", 32, a=0, mem=True, base=base,
+                            index=index, base_value=bv, index_value=iv))
+            c.insn = c.insn.replace("ptr [", f"ptr {seg}:[")
+            yield c
+    for n in range(8):
+        yield Case(f".byte {0x40 + n:#x}", 32, a=n if n != R_ESP else -1)
+        yield Case(f".byte {0x48 + n:#x}", 32, a=n if n != R_ESP else -1)
+    yield Case("lea eax, [bx+8]", 32, a=0, base=3, base_value=0x1fffc)
+    yield Case("cmp eax, ebx; lea eax, [bx+si+8]; setl cl", 32, a=0,
+               b=3)
+    # A base in ES, FS's.
+    for insn in ("movsb", "movsd", "stosb", "stosd"):
+        yield Case(f"push es; push fs; pop es; mov esi, {RCG_MEM + 1:#x}; "
+                   f"mov edi, {RCG_STACK - 19 - RCG_FS_BASE:#x}; mov ecx, 10; "
+                   f"rep {insn}; pop es", 32, a=0, mem=True)
+    for insn in ("aaa", "aas", "daa", "das", "aad", "aam", "salc", "cdq",
+                 "bound eax, qword ptr [ebx]", "pushad; popad"):
+        if "bound" not in insn:
+            yield Case(insn, 32, a=0, b=3, stack="push" in insn)
+
+
+# The instructions of PAIRS_32 for the tests: as the first of two, and as the
+# second, which reads or writes what the first does or something else. The
+# memory operand is at EBX + 8, and the stack at ESP.
+PAIR_FIRST = {
+    "mov_rm_32_b": "mov eax, dword ptr [ebx+8]",
+    "mov_mr_32_b": "mov dword ptr [ebx+8], eax",
+    "mov_rr_32": "mov eax, ecx",
+    "lea_rm_32_b": "lea eax, [ebx+0x7f]",
+    "push_r_32": "push eax",
+    "pop_r_32": "pop eax",
+    "leave_r_32": "leave",
+}
+PAIR_SECOND = {
+    "mov_rm_32_b": ("mov edx, dword ptr [ebx+8]", "mov eax, dword ptr [ebx+9]",
+                    "mov ebx, dword ptr [ebx+15]",
+                    "mov edx, dword ptr [esp+4]"),
+    "mov_mr_32_b": ("mov dword ptr [ebx+8], eax", "mov dword ptr [ebx+9], edx",
+                    "mov dword ptr [ebx+15], edx",
+                    "mov dword ptr [esp+4], eax"),
+    "mov_rr_32": ("mov edx, eax", "mov eax, edx", "mov ecx, ebx",
+                  "mov edx, esp"),
+    "push_r_32": ("push edx", "push eax"),
+    "pop_r_32": ("pop edx", "pop eax"),
+}
+
+
+def pair_cases32():
+    """ The pairs of PAIRS_32: each second with its first, over the values
+    and with ESP on and off the boundaries of 16 bytes; then the same with
+    the memory's address coming from the first. """
+    text, base, _, bv, _ = memory_operand(32, "b", None)
+    assert text == "dword ptr [rbx+8]", text
+    mem = dict(a=0, mem=True, base=base, base_value=bv & 0xffffffff)
+    for first, second in PAIRS_32:
+        stacks = [RCG_STACK]
+        if "p" in first + second:
+            stacks += [RCG_STACK + n for n in (4, 8, 12, 1, 5, 10, 15)]
+        for rsp in stacks:
+            for insn in PAIR_SECOND.get(second, ()):
+                yield Case(f"{PAIR_FIRST[first]}; {insn}", 32, stack=True,
+                           rsp=rsp, **mem)
+            if second == "ret_i_32":
+                setup = "mov ebp, esp; " if first == "leave_r_32" else ""
+                for ret in ("ret", "ret 4"):
+                    yield Case(f"call 1f; jmp 2f; 1: push ecx; {setup}"
+                               f"{PAIR_FIRST[first]}; {ret}; 2:", 32,
+                               stack=True, rsp=rsp, **mem)
+    for insn in ("mov eax, dword ptr [ecx+8]", "mov dword ptr [ecx+12], eax"):
+        yield Case(f"mov dword ptr [ebx+8], ebx; mov ecx, ebx; {insn}", 32,
+                   **mem)
+        yield Case(f"mov dword ptr [ebx+8], ebx; mov edx, 1; "
+                   f"mov ecx, dword ptr [ebx+8]; {insn}", 32, **mem)
+
+
+def pair_fault_cases32():
+    """ rcg-faults' cases for PAIRS_32: with the access of the first moved
+    across the boundary, with that of the second, and with the stack's. """
+    for first, second in PAIRS_32:
+        a = PAIR_FIRST[first].replace("[ebx+8]", "[ebx]")
+        for insn in PAIR_SECOND.get(second, ()):
+            if "[ebx]" in a and "[ebx" not in insn:
+                yield Case(f"{a}; {insn}", 32, a=0, mem=True, base=3, moved=3,
+                           writes=a.startswith("mov dword"), first=a)
+            if "[ebx+8]" in insn and "[ebx]" not in a:
+                b = insn.replace("[ebx+8]", "[ebx]")
+                yield Case(f"{a}; {b}", 32, a=0, mem=True, base=3, moved=3,
+                           writes=b.startswith("mov dword"), first=a)
+            if "[ebx+8]" in insn and "[ebx]" in a:
+                a2 = a.replace("[ebx]", "[esp+4]")
+                b = insn.replace("[ebx+8]", "[ebx]")
+                yield Case(f"{a2}; {b}", 32, a=0, mem=True, base=3, moved=3,
+                           writes=b.startswith("mov dword"), first=a2)
+        if first == "push_r_32" == second or second == "push_r_32":
+            yield Case(f"{a}; push edx", 32, a=0, moved=R_ESP, writes=True,
+                       first=a)
+        elif first == "push_r_32":
+            yield Case(f"{a}; mov edx, eax", 32, a=0, moved=R_ESP,
+                       writes=True, first=a)
+        elif first == "pop_r_32" == second:
+            yield Case(f"{a}; pop edx", 64, a=0, moved=R_ESP, first=a)
+        elif first == "pop_r_32":
+            yield Case(f"{a}; ret", 64, a=0, moved=R_ESP, first=a,
+                       target=RCG_TARGET_STACK)
+
+
+def cases32(cases, more=()):
+    """ The cases of 32-bit code for those of 64-bit code, each once. """
+    seen = set()
+    for c in (*filter(None, map(case32, cases)), *more):
+        key = tuple(vars(c).values())
+        if key not in seen:
+            seen.add(key)
+            yield c
+
+
 X86_64.tests = {
     "insns": lambda out: write_cases(insn_cases(), out, "rcg_insn_"),
     "jcc": lambda out: write_cases(jcc_cases(), out, "rcg_insn_"),
     "faults": lambda out: write_cases(fault_cases(), out, "rcg_fault_",
                                       faults=True),
     "faults-jcc": lambda out: write_cases(jcc_fault_cases(), out,
+                                          "rcg_fault_", faults=True),
+}
+
+I386.tests = {
+    "insns": lambda out: write_cases(cases32(insn_cases(),
+                                             (*more_cases32(),
+                                              *pair_cases32())),
+                                     out, "rcg_insn_"),
+    "jcc": lambda out: write_cases(cases32(jcc_cases()), out, "rcg_insn_"),
+    "faults": lambda out: write_cases(cases32(fault_cases(),
+                                              pair_fault_cases32()), out,
+                                      "rcg_fault_", faults=True),
+    "faults-jcc": lambda out: write_cases(cases32(jcc_fault_cases()), out,
                                           "rcg_fault_", faults=True),
 }
 
