@@ -62,7 +62,11 @@ hvdbt_translator = files(
   'decode.c',
   'emit-int.c',
   'emit-sse.c',
+  'emit-system.c',
   'emit-x87.c',
+  'translate.c',
 )
 
-static_library('hvdbt-translator', hvdbt_translator)
+hvdbt = declare_dependency(
+  sources: [hvdbt_translator, hvdbt_images],
+  dependencies: hvdbt_framework)
