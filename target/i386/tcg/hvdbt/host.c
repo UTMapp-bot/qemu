@@ -19,6 +19,7 @@
 #include "qemu/guest-random.h"
 #include "qemu/host-utils.h"
 #include "qemu/lockable.h"
+#include "qemu/processor.h"
 #include "qemu/thread.h"
 #include "qemu/timer.h"
 #include "qemu/units.h"
@@ -30,6 +31,7 @@
 #include "abi.h"
 #include "host.h"
 #include "translator.h"
+#include "../../trace.h"
 
 #define HIGH_RAM            (4 * GiB)
 #define PAGE_SIZE_2M        (2 * MiB)
@@ -81,6 +83,7 @@ typedef struct FrameDrops {
 } FrameDrops;
 #define FRAME_DROPS_MAX     16
 #define DROPS_NS            NANOSECONDS_PER_SECOND
+#define CODE_SPIN_NS        (100 * SCALE_US)
 
 struct HvdbtVcpu {
     uint32_t index;
@@ -286,6 +289,29 @@ static Block *block_get(uint32_t offset, uint32_t frame0, uint32_t frame1,
     return NULL;
 }
 
+/*
+ * The lock is held for some microseconds, but when programs start all vCPUs
+ * want it all the time.  Sleeping and waking takes much longer than to wait.
+ */
+static void code_lock(void)
+{
+    uint64_t end = 0;
+
+    while (qemu_mutex_trylock(&vm.code_lock)) {
+        uint64_t now = mach_absolute_time();
+
+        if (!end) {
+            end = now + NS_TO_TICKS(CODE_SPIN_NS);
+        } else if (now >= end) {
+            qemu_mutex_lock(&vm.code_lock);
+            return;
+        }
+        for (int i = 0; i < 16; i++) {
+            cpu_relax();
+        }
+    }
+}
+
 static uint32_t insn_branch(uint32_t site, const Block *to)
 {
     return 0x14000000 | ((to->code - site) & 0x3ffffff);
@@ -444,7 +470,7 @@ static uint32_t call_write_code(uint32_t frame)
 {
     uint32_t result = 0;
 
-    qemu_mutex_lock(&vm.code_lock);
+    code_lock();
     if (vm.frame_blocks[frame]) {
         if (frame_drops_count(frame)) {
             result = WRITE_BY_TCG;
@@ -473,7 +499,7 @@ bool hvdbt_written(uint64_t gpa, uint64_t size)
                    qatomic_load_acquire(&vm.translating[1]) == frame + 1;
 
         if (now || qatomic_read(&vm.frame_blocks[frame])) {
-            qemu_mutex_lock(&vm.code_lock);
+            code_lock();
             frame_drop(frame, at < gpa ? gpa - at : 0,
                        MIN(end - at, 4 * KiB));
             qemu_mutex_unlock(&vm.code_lock);
@@ -566,7 +592,7 @@ static void code_reset(HvdbtVcpu *v)
         }
         qemu_cond_timedwait(&vm.cond, &vm.lock, 1);
     }
-    qemu_mutex_lock(&vm.code_lock);
+    code_lock();
     if (code_full()) {
         code_clear();
     }
@@ -699,7 +725,7 @@ static bool call_translate(HvdbtVcpu *v, uint64_t *arg)
         return false;
     }
     for (;;) {
-        qemu_mutex_lock(&vm.code_lock);
+        code_lock();
         if (!code_full()) {
             break;
         }
@@ -718,7 +744,7 @@ void hvdbt_forget_all(void)
         return;
     }
     qemu_mutex_lock(&vm.lock);
-    qemu_mutex_lock(&vm.code_lock);
+    code_lock();
     code_clear();
     qemu_mutex_unlock(&vm.code_lock);
     for (int i = 0; i < HVDBT_MAX_CPUS; i++) {
@@ -1515,6 +1541,7 @@ static bool el0_undefined(HvdbtVcpu *v, uint64_t syndrome)
         va = v->exit->exception.virtual_address;
         pa = v->exit->exception.physical_address;
     }
+    trace_hvdbt_undefined(v->index, v->exit->reason, syndrome, pc, va, pa);
     warn_report_once("hvdbt: exit %u at EL0 becomes a #UD of the guest: esr 0x%"
                      PRIx64 " pc 0x%" PRIx64 " va 0x%" PRIx64 " pa 0x%" PRIx64,
                      v->exit->reason, syndrome, pc, va, pa);
