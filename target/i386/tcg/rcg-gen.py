@@ -858,6 +858,46 @@ def cond_specs(target):
         yield CondSpec("jcc", *DYNAMIC, cond)
 
 
+class RotateFlagsSpec(rcg.Gadget):
+    """ The flags of a ROL or ROR by an immediate count, for a gadget after
+    the one that rotates, which TCG drops if they are set again before
+    anything reads them. They are the flags of the state cls at width from
+    before the instruction, with CF and OF from the rotated register, to
+    cc_src: TCG's CC_OP_EFLAGS. cls is "eflags" for any state that has its
+    flags in cc_src, and "logic" for any that has them only in cc_dst.
+
+    The words are the register's env offset, and what rcg_rotate_flags()
+    packs in one: the count, which is not 0 if CF and OF are right, the bit
+    of the register that is CF, and the bit that is its top. """
+
+    kind = "rotflags"
+    pure = True
+    shape = None
+    has_mem = code32 = False
+    words = ["s", "imm"]
+
+    def __init__(self, cls, cc_width):
+        self.cls = cls
+        self.cc_width = cc_width
+
+    @property
+    def name(self):
+        return f"rotflags_{cc_name(self.cls, self.cc_width)}"
+
+
+# The states that RotateFlagsSpec reads.
+ROTATE_CLASSES = ("add", "adc", "sub", "sbb", "logic", "inc", "dec")
+
+
+def rotate_flags_specs(target):
+    """ Every RotateFlagsSpec, in the order of rcg_rotflags. """
+    yield RotateFlagsSpec("eflags", None)
+    for cls in ROTATE_CLASSES:
+        for width in WIDTHS:
+            if width <= target.slot:
+                yield RotateFlagsSpec(cls, width)
+
+
 class FusedSpec(rcg.Gadget):
     """ A CMP or TEST (fused_setters()) and the Jcc right after it, in one
     gadget. setter is the CMP's or TEST's Spec, and cond the Jcc's condition.
@@ -2912,6 +2952,60 @@ def fused_body(g, spec):
     g.branch(g.cond(spec.cls, spec.setter.width, spec.cond, fused=True))
 
 
+def rotflags_body(g, spec):
+    # What rcg_rotate_flags() computes in TCG ops for any other state, with
+    # helper_cc_compute_all()'s flags of the state before.
+    env, r, cls = g.env, g.r, spec.cls
+    flags, reg, imm = "x9", "x10", g.word("imm")
+    g.emit(f"ldr {r(reg)}, [{env}, {g.word('s')}]",
+           f"ldp {r(A)}, {r(B)}, [{env}, %[cc_dst]]")
+    if cls == "eflags":
+        g.emit(f"mov {T}, %[eflags_not_co]",
+               f"and {flags}, {B}, {T}")
+    else:
+        # PF: whether the low byte of the result has an even number of ones.
+        g.emit(f"eor {w(T)}, {w(A)}, {w(A)}, lsr #4",
+               f"and {w(T)}, {w(T)}, #15",
+               f"mov {w(R)}, #0x9669",
+               f"lsr {w(R)}, {w(R)}, {w(T)}",
+               f"ubfiz {flags}, {R}, #2, #1")
+        # AF: whether bit 4 of the result differs from that of the operands'
+        # XOR.
+        if cls in ("add", "sub", "adc", "sbb"):
+            undo = "sub" if cls in ("add", "adc") else "add"
+            g.emit(f"{undo} {R}, {A}, {B}")
+            if cls in ("adc", "sbb"):
+                g.emit(f"ldr {r(T)}, [{env}, %[cc_src2]]",
+                       f"{undo} {R}, {R}, {T}")
+            g.emit(f"eor {R}, {R}, {B}")
+        elif cls in ("inc", "dec"):
+            g.emit(f"{'sub' if cls == 'inc' else 'add'} {R}, {A}, #1")
+        if cls != "logic":
+            g.emit(f"eor {R}, {R}, {A}",
+                   f"and {R}, {R}, #0x10",
+                   f"orr {flags}, {flags}, {R}")
+        # ZF and SF.
+        if spec.cc_width < 64:
+            g.emit(f"lsl {A}, {A}, #{64 - spec.cc_width}")
+        g.emit(f"cmp {A}, #0",
+               f"cset {w(R)}, eq",
+               f"orr {flags}, {flags}, {R}, lsl #6",
+               f"cset {w(R)}, mi",
+               f"orr {flags}, {flags}, {R}, lsl #7")
+    # The word: the count in bits 0 to 7, CF's bit in 8 to 15, the top one
+    # from 16 on. OF: whether the top bit changed. The old top bit is the
+    # result's bit top - count.
+    g.emit(f"ubfx {T}, {imm}, #8, #8",
+           f"lsr {T}, {reg}, {T}",
+           f"bfi {flags}, {T}, #0, #1",
+           f"lsl {T}, {reg}, {imm}",
+           f"eor {T}, {T}, {reg}",
+           f"lsr {R}, {imm}, #16",
+           f"lsr {T}, {T}, {R}",
+           f"bfi {flags}, {T}, #11, #1",
+           f"str {r(flags)}, [{env}, %[cc_src]]")
+
+
 def setcc_body(g, spec):
     # gen_SETcc to a register.
     arm = g.cond(spec.cls, spec.cc_width, spec.cond)
@@ -2939,6 +3033,7 @@ BODIES = {
     "vtbl": vtbl_body,
     "vcomi": vcomi_body,
     "fjcc": fused_body,
+    "rotflags": rotflags_body,
     "setcc": setcc_body,
     "cmov": cmov_body,
     "mul": mul_body,
@@ -3021,6 +3116,7 @@ ASSUMPTIONS = (
     "offsetof(CPUX86State, xmm_t0) > 4095",
     # vcomi_body() builds cc_src from CF in bit 0 and ZF in bit 6.
     "CC_C != 1 || CC_Z != 1 << 6",
+    # So does rotflags_body(), with the others.
     "CC_P != 1 << 2 || CC_A != 1 << 4 || CC_S != 1 << 7 || CC_O != 1 << 11",
     # clear_upper() clears bits 128 to 255 of an XMM register 16 bytes in.
     "offsetof(ZMMReg, ZMM_X(1)) != 16",
@@ -3071,6 +3167,8 @@ def gadget_file(spec):
         return "fused"
     if isinstance(spec, CondSpec):
         return spec.kind
+    if isinstance(spec, RotateFlagsSpec):
+        return "shift"
     name = op_name(spec)
     if spec.kind in ("shift", "mul", "bt"):
         return spec.kind
@@ -3136,6 +3234,24 @@ def write_fused_table(target, fused, out):
     for spec in fused:
         p(f"    [{index[spec.setter.name]}][{spec.cond}] = "
           f"{target.table_entry(spec)},")
+    p("};\n")
+
+
+def write_rotate_flags_table(target, conds, out):
+    """ The gadgets for the flags of a rotate, by the state before it: for
+    CC_OP_EFLAGS, then for each of ROTATE_CLASSES by the width's MemOp. """
+    p = lambda *a: print(*a, file=out)
+    p("enum {")
+    for i, cls in enumerate(ROTATE_CLASSES):
+        p(f"    RCG_ROTFLAGS_{cls.upper()} = {1 + 4 * i},")
+    p("};\n")
+    p(f"static const RCGGadget rcg_rotflags[{1 + 4 * len(ROTATE_CLASSES)}] "
+      "= {")
+    for spec in conds:
+        i = (0 if spec.cls == "eflags" else
+             1 + 4 * ROTATE_CLASSES.index(spec.cls) +
+             WIDTHS.index(spec.cc_width))
+        p(f"    [{i}] = {target.table_entry(spec)},")
     p("};\n")
 
 
@@ -3322,6 +3438,7 @@ class X86_64(rcg.Target):
         yield from specs(self)
         yield from cond_specs(self)
         yield from fused_specs(self)
+        yield from rotate_flags_specs(self)
 
     def has(self, spec):
         """ Whether the target has the gadget for spec, a Spec: outside 64-bit
@@ -3349,6 +3466,7 @@ class X86_64(rcg.Target):
         write_table(self, list(specs(self)), out)
         write_cond_table(self, list(cond_specs(self)), out)
         write_fused_table(self, list(fused_specs(self)), out)
+        write_rotate_flags_table(self, list(rotate_flags_specs(self)), out)
 
     def check_picked(self, picked):
         """ Checks that a Jcc right after a setter it can join took a fused
@@ -4377,8 +4495,13 @@ def rotate_cases(width):
             for cond in range(16):
                 yield Case(f"{name} ah, 1; j{CONDS[cond]} 1f; mov ecx, 1; "
                            "1:", 8, a=0)
-        for setters in flag_setters(width).values():
-            yield Case(f"{setters[0]}; {name} {reg}, 5", width, a=0, b=3)
+        # SAHF and the first rotate leave the flags themselves.
+        for setter in (*(s[0] for s in flag_setters(width).values()),
+                       f"adc {reg}, {reg_name(3, width)}",
+                       f"sbb {reg}, {reg_name(3, width)}",
+                       f"shl {reg}, 1", f"ror {reg}, 1",
+                       "mov ah, 0xd5; sahf"):
+            yield Case(f"{setter}; {name} {reg}, 5", width, a=0, b=3)
         for cond in range(16):
             yield Case(f"{name} {reg}, 1; j{CONDS[cond]} 1f; mov ecx, 1; 1:",
                        width, a=0)
