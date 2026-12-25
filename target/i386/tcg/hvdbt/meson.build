@@ -1,8 +1,8 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 #
-# A program with helpers of translated code runs in the virtual machine, at EL0.
-# It is linked on its own, for the address that it has there, and becomes data in
-# QEMU.
+# Two programs run in the virtual machine: the monitor at EL1, and helpers of
+# translated code at EL0.  Each is linked on its own, for the address that it
+# has there, and becomes data in QEMU.
 hvdbt_guest_cflags = [
   '-O2', '-std=gnu11', '-arch', 'arm64', '-march=armv8.5-a',
   '-ffreestanding', '-fno-builtin',
@@ -15,6 +15,13 @@ hvdbt_guest_cflags = [
 
 # The addresses are those in abi.h.
 hvdbt_programs = {
+  'monitor': {
+    'sources': files('monitor/entry.S', 'monitor/main.c', 'monitor/mmu.c',
+                     'monitor/code.c', 'monitor/event.c', 'monitor/system.c'),
+    'link_args': ['-Wl,-e,_monitor_restart',
+                  '-Wl,-segaddr,__TEXT,0xF00000000000',
+                  '-Wl,-segaddr,__DATA,0xF00000400000'],
+  },
   'runtime': {
     'sources': files('runtime/stubs.S', 'runtime/helpers.c', 'runtime/x87.c'),
     'link_args': ['-Wl,-e,_stubs',
