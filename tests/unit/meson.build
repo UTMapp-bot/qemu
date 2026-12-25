@@ -163,6 +163,13 @@ if have_system
     }
   endif
 
+  r300_test = files('../../hw/display/r300/r300_draw.c',
+                    '../../hw/display/r300/r300_pvs.c',
+                    '../../hw/display/r300/r300_soft.c',
+                    '../../hw/display/r300/r300_tex.c',
+                    '../../hw/display/r300/r300_us.c')
+  tests += {'test-r300': r300_test}
+
   # Some tests: test-char, test-qdev-global-props, and test-qga,
   # are not runnable under TSan due to a known issue.
   # https://github.com/google/sanitizers/issues/1116
@@ -192,6 +199,7 @@ test_env.set('G_TEST_BUILDDIR', meson.current_build_dir())
 slow_tests = {
   'test-aio-multithread' : 120,
   'test-bufferiszero': 60,
+  'test-r300': 120,
   'test-crypto-block' : 300,
   'test-crypto-tlscredsx509': 90,
   'test-crypto-tlssession': 90,
