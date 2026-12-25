@@ -46,6 +46,7 @@
 #include "accel/accel-ops.h"
 #include "accel/accel-cpu-ops.h"
 #include "accel/tcg/cpu-ops.h"
+#include "accel/tcg/handoff.h"
 #include "internal-common.h"
 
 
@@ -54,6 +55,7 @@ struct TCGState {
 
     OnOffAuto mttcg_enabled;
     bool one_insn_per_tb;
+    bool hybrid;
     int splitwx_enabled;
     unsigned long tb_size;
 #ifdef TCG_HAVE_RCG
@@ -100,6 +102,34 @@ static void tcg_accel_instance_init(Object *obj)
 bool one_insn_per_tb;
 
 #ifndef CONFIG_USER_ONLY
+const TcgHandoffOps *tcg_handoff;
+
+static const TcgHandoffOps *tcg_handoff_registered;
+
+void tcg_handoff_register(const TcgHandoffOps *ops)
+{
+    tcg_handoff_registered = ops;
+}
+
+/* All that hybrid=on changes is the speed, so go on without it if need be. */
+static void tcg_init_handoff(TCGState *s, MachineState *ms)
+{
+    const char *why = NULL;
+
+    if (!s->hybrid) {
+        return;
+    }
+    if (!tcg_handoff_registered) {
+        why = "not available for this target on this host";
+    } else if (s->mttcg_enabled != ON_OFF_AUTO_ON) {
+        why = "it needs thread=multi";
+    } else if (tcg_handoff_registered->init(ms, &why)) {
+        tcg_handoff = tcg_handoff_registered;
+        return;
+    }
+    warn_report("hybrid=on has no effect: %s", why);
+}
+
 static void tcg_vm_change_state(void *opaque, bool running, RunState state)
 {
     if (state == RUN_STATE_RESTORE_VM) {
@@ -160,6 +190,7 @@ static int tcg_init_machine(AccelState *as, MachineState *ms)
     }
 
     qemu_add_vm_change_state_handler(tcg_vm_change_state, NULL);
+    tcg_init_handoff(s, ms);
 #endif
 
     tcg_allowed = true;
@@ -291,6 +322,20 @@ static void tcg_set_tcti_ordered(Object *obj, bool value, Error **errp)
 }
 #endif
 
+#ifndef CONFIG_USER_ONLY
+static bool tcg_get_hybrid(Object *obj, Error **errp)
+{
+    TCGState *s = TCG_STATE(obj);
+    return s->hybrid;
+}
+
+static void tcg_set_hybrid(Object *obj, bool value, Error **errp)
+{
+    TCGState *s = TCG_STATE(obj);
+    s->hybrid = value;
+}
+#endif
+
 static bool tcg_get_one_insn_per_tb(Object *obj, Error **errp)
 {
     TCGState *s = TCG_STATE(obj);
@@ -342,6 +387,13 @@ static void tcg_accel_class_init(ObjectClass *oc, const void *data)
     object_class_property_set_description(oc, "tcti-ordered",
         "Order guest accesses with LDAPR and STLR where the host has them, "
         "rather than with barriers");
+#endif
+
+#ifndef CONFIG_USER_ONLY
+    object_class_property_add_bool(oc, "hybrid",
+        tcg_get_hybrid, tcg_set_hybrid);
+    object_class_property_set_description(oc, "hybrid",
+        "Run guest code in a virtual machine of the host where possible");
 #endif
 
     object_class_property_add_bool(oc, "one-insn-per-tb",

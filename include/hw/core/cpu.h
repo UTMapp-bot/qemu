@@ -328,6 +328,7 @@ typedef struct CPUTLBCommon {
     size_t full_flush_count;
     size_t part_flush_count;
     size_t elide_flush_count;
+    size_t page_flush_count;
 } CPUTLBCommon;
 
 /*
@@ -1135,6 +1136,14 @@ void process_queued_cpu_work(CPUState *cpu);
  * cpu_exit.
  */
 void cpu_exec_start(CPUState *cpu);
+
+/**
+ * cpu_exclusive_pending:
+ *
+ * Whether somebody waits in start_exclusive() for the CPUs that are between
+ * cpu_exec_start() and cpu_exec_end().
+ */
+bool cpu_exclusive_pending(void);
 
 /**
  * cpu_exec_end:
