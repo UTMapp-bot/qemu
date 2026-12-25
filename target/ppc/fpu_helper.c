@@ -352,11 +352,14 @@ static inline void float_inexact_excp(CPUPPCState *env)
         cs->exception_index = POWERPC_EXCP_PROGRAM;
         env->error_code = POWERPC_EXCP_FP | POWERPC_EXCP_FP_XX;
     }
+    ppc_update_fp_host(env);
 }
 
 void HELPER(fpscr_clrbit)(CPUPPCState *env, uint32_t bit)
 {
     uint32_t mask = 1u << bit;
+
+    ppc_fpscr_sync(env);
     if (env->fpscr & mask) {
         ppc_store_fpscr(env, env->fpscr & ~(target_ulong)mask);
     }
@@ -365,6 +368,8 @@ void HELPER(fpscr_clrbit)(CPUPPCState *env, uint32_t bit)
 void HELPER(fpscr_setbit)(CPUPPCState *env, uint32_t bit)
 {
     uint32_t mask = 1u << bit;
+
+    ppc_fpscr_sync(env);
     if (!(env->fpscr & mask)) {
         ppc_store_fpscr(env, env->fpscr | mask);
     }
@@ -375,6 +380,7 @@ void HELPER(store_fpscr)(CPUPPCState *env, uint64_t val, uint32_t nibbles)
     target_ulong mask = 0;
     int i;
 
+    ppc_fpscr_sync(env);
     /* TODO: push this extension back to translation time */
     for (i = 0; i < sizeof(target_ulong) * 2; i++) {
         if (nibbles & (1 << i)) {
@@ -475,6 +481,7 @@ void HELPER(float_check_status)(CPUPPCState *env)
 
 void HELPER(reset_fpstatus)(CPUPPCState *env)
 {
+    ppc_fpscr_sync(env);
     set_float_exception_flags(0, &env->fp_status);
 }
 
@@ -803,6 +810,91 @@ uint64_t HELPER(FSEL)(uint64_t a, uint64_t b, uint64_t c)
         return b;
     }
 }
+
+#ifndef CONFIG_USER_ONLY
+/*
+ * Run an instruction by its helper, with the FP status reset: up to where TCG
+ * would write the result to the FPR.
+ */
+static uint64_t run_fp_op(CPUPPCState *env, int op, uint64_t a, uint64_t b,
+                          uint64_t c, uintptr_t ra)
+{
+    static const uint8_t madd_flags[] = {
+        MADD_FLGS, MSUB_FLGS, NMADD_FLGS, NMSUB_FLGS,
+    };
+
+    set_float_exception_flags(0, &env->fp_status);
+    switch (op) {
+    case PPC_FP_FADD:
+        return HELPER(FADD)(env, a, b);
+    case PPC_FP_FSUB:
+        return HELPER(FSUB)(env, a, b);
+    case PPC_FP_FMUL:
+        return HELPER(FMUL)(env, a, b);
+    case PPC_FP_FDIV:
+        return HELPER(FDIV)(env, a, b);
+    case PPC_FP_FMADD ... PPC_FP_FNMSUB:
+        return do_fmadd(env, a, b, c, madd_flags[op - PPC_FP_FMADD], ra);
+    case PPC_FP_FADDS:
+        return HELPER(FADDS)(env, a, b);
+    case PPC_FP_FSUBS:
+        return HELPER(FSUBS)(env, a, b);
+    case PPC_FP_FMULS:
+        return HELPER(FMULS)(env, a, b);
+    case PPC_FP_FDIVS:
+        return HELPER(FDIVS)(env, a, b);
+    case PPC_FP_FMADDS ... PPC_FP_FNMSUBS:
+        return do_fmadds(env, a, b, c, madd_flags[op - PPC_FP_FMADDS], ra);
+    case PPC_FP_FRSP:
+        return do_frsp(env, a, ra);
+    case PPC_FP_FRES:
+        return HELPER(FRES)(env, a);
+    case PPC_FP_FRSQRTE:
+        return HELPER(FRSQRTE)(env, a);
+    case PPC_FP_FSQRT:
+        return HELPER(FSQRT)(env, a);
+    case PPC_FP_FSQRTS:
+        return HELPER(FSQRTS)(env, a);
+    case PPC_FP_FCFID:
+        return HELPER(FCFID)(env, a);
+    case PPC_FP_FCTIW:
+        return HELPER(FCTIW)(env, a);
+    case PPC_FP_FCTIWZ:
+        return HELPER(FCTIWZ)(env, a);
+    case PPC_FP_FCTID:
+        return HELPER(FCTID)(env, a);
+    case PPC_FP_FCTIDZ:
+        return HELPER(FCTIDZ)(env, a);
+    default:
+        g_assert_not_reached();
+    }
+}
+
+void ppc_fpscr_sync_slow(CPUPPCState *env)
+{
+    if (env->fp_deferred.op) {
+        /* No exception is enabled while instructions are recorded there. */
+        uint64_t ret = run_fp_op(env, env->fp_deferred.op, env->fp_deferred.a,
+                                 env->fp_deferred.b, env->fp_deferred.c, 0);
+
+        HELPER(compute_fprf_float64)(env, ret);
+        do_float_check_status(env, true, 0);
+    }
+    if (env->fp_deferred.fpcc) {
+        env->fpscr &= ~FP_FPCC;
+        env->fpscr |= (env->fp_deferred.fpcc & ~PPC_FP_VALID) << FPSCR_FPCC;
+    }
+    if (env->fp_deferred.fi) {
+        bool fi = env->fp_deferred.fi & ~PPC_FP_VALID;
+
+        env->fpscr = FIELD_DP64(env->fpscr, FPSCR, FI, fi);
+        /* Some helpers count what the instruction before them has left. */
+        set_float_exception_flags(fi ? float_flag_inexact : 0,
+                                  &env->fp_status);
+    }
+    env->fp_deferred.word = 0;
+}
+#endif /* !CONFIG_USER_ONLY */
 
 uint32_t HELPER(FTDIV)(uint64_t fra, uint64_t frb)
 {
@@ -2172,6 +2264,7 @@ void HELPER(xscmpexpdp)(CPUPPCState *env, uint32_t opcode,
     int64_t exp_a, exp_b;
     uint32_t cc;
 
+    ppc_fpscr_sync(env);
     exp_a = extract64(xa->VsrD(0), 52, 11);
     exp_b = extract64(xb->VsrD(0), 52, 11);
 
@@ -2201,6 +2294,7 @@ void HELPER(xscmpexpqp)(CPUPPCState *env, uint32_t opcode,
     int64_t exp_a, exp_b;
     uint32_t cc;
 
+    ppc_fpscr_sync(env);
     exp_a = extract64(xa->VsrD(0), 48, 15);
     exp_b = extract64(xb->VsrD(0), 48, 15);
 
@@ -2369,6 +2463,7 @@ void HELPER(name)(CPUPPCState *env, ppc_vsr_t *xt,                            \
     ppc_vsr_t t = { };                                                        \
     int i;                                                                    \
                                                                               \
+    ppc_fpscr_sync(env);                                                      \
     for (i = 0; i < nels; i++) {                                              \
         t.fld = tp##_##op(xa->fld, xb->fld, &env->fp_status);                 \
         if (unlikely(tp##_is_signaling_nan(xa->fld, &env->fp_status) ||       \
@@ -2427,6 +2522,7 @@ void HELPER(name)(CPUPPCState *env,                                           \
     ppc_vsr_t t = { };                                                        \
     bool vxsnan_flag = false, vex_flag = false;                               \
                                                                               \
+    ppc_fpscr_sync(env);                                                      \
     if (unlikely(float64_is_any_nan(xa->VsrD(0)))) {                          \
         if (float64_is_signaling_nan(xa->VsrD(0), &env->fp_status)) {         \
             vxsnan_flag = true;                                               \
@@ -2960,6 +3056,7 @@ void HELPER(op)(CPUPPCState *env, ppc_vsr_t *xt, ppc_vsr_t *xb)         \
     ppc_vsr_t t = { };                                                  \
     int i;                                                              \
                                                                         \
+    ppc_fpscr_sync(env);                                                \
     for (i = 0; i < 2; i++) {                                           \
         t.VsrW(2 * i) = stp##_to_##ttp(xb->VsrD(i), &env->fp_status);   \
         t.VsrW(2 * i + 1) = t.VsrW(2 * i);                              \
@@ -3166,6 +3263,8 @@ static bool not_SP_value(float64 val)
                        uint32_t dcmx, ppc_vsr_t *b)                         \
     {                                                                       \
         uint32_t cc, match, sign = TP##_is_neg(b->FLD);                     \
+                                                                            \
+        ppc_fpscr_sync(env);                                                \
         match = TP##_tstdc(b->FLD, dcmx);                                   \
         cc = sign << CRF_LT_BIT | match << CRF_EQ_BIT;                      \
         env->fpscr &= ~FP_FPCC;                                             \
@@ -3183,6 +3282,8 @@ void HELPER(XSTSTDCSP)(CPUPPCState *env, uint32_t bf,
     uint32_t cc, match, sign = float64_is_neg(b->VsrD(0));
     uint32_t exp = (b->VsrD(0) >> 52) & 0x7FF;
     int not_sp = (int)not_SP_value(b->VsrD(0));
+
+    ppc_fpscr_sync(env);
     match = float64_tstdc(b->VsrD(0), dcmx) || (exp > 0 && exp < 0x381);
     cc = sign << CRF_LT_BIT | match << CRF_EQ_BIT | not_sp << CRF_SO_BIT;
     env->fpscr &= ~FP_FPCC;
@@ -3397,6 +3498,8 @@ static void vsxger16(CPUPPCState *env, ppc_vsr_t *a, ppc_vsr_t *b,
             xmsk = FIELD_EX32(mask, GER_MSK, XMSK),
             ymsk = FIELD_EX32(mask, GER_MSK, YMSK);
     float_status *excp_ptr = &env->fp_status;
+
+    ppc_fpscr_sync(env);
     for (i = 0, xmsk_bit = 1 << 3; i < 4; i++, xmsk_bit >>= 1) {
         for (j = 0, ymsk_bit = 1 << 3; j < 4; j++, ymsk_bit >>= 1) {
             if ((xmsk_bit & xmsk) && (ymsk_bit & ymsk)) {
