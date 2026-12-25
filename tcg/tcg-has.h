@@ -44,6 +44,9 @@
 #ifndef TCG_TARGET_HAS_ordered_ldst
 #define TCG_TARGET_HAS_ordered_ldst     0
 #endif
+#ifndef TCG_TARGET_HAS_fp_vec
+#define TCG_TARGET_HAS_fp_vec           0
+#endif
 #ifndef TCG_TARGET_HAS_v64
 #define TCG_TARGET_HAS_v64              0
 #endif
