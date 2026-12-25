@@ -932,6 +932,15 @@ specifies the length of the element (if applicable) in log2 8-bit units.
               v0[i] = (c1[i] cond c2[i]) ? v3[i] : v4[i].
           }
 
+   * - fp1_vec *v0*, *v1*, *op*
+
+       fp2_vec *v0*, *v1*, *v2*, *op*
+
+       fpmadd_vec *v0*, *v1*, *v2*, *v3*, *flags*
+
+     - | IEEE floating point by element, rounded to nearest even: see
+         ``TCGFpOp1``, ``TCGFpOp2`` and ``TCGFpMaddFlags``.  These are optional.
+
 **Note 1**: Some shortcuts are defined when the last operand is known to be
 a constant (e.g. addi for add, movi for mov).
 

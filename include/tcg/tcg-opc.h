@@ -186,6 +186,10 @@ DEF(cmp_vec, 1, 2, 1, TCG_OPF_VECTOR)
 DEF(bitsel_vec, 1, 3, 0, TCG_OPF_VECTOR)
 DEF(cmpsel_vec, 1, 4, 1, TCG_OPF_VECTOR)
 
+DEF(fp1_vec, 1, 1, 1, TCG_OPF_VECTOR)
+DEF(fp2_vec, 1, 2, 1, TCG_OPF_VECTOR)
+DEF(fpmadd_vec, 1, 3, 1, TCG_OPF_VECTOR)
+
 DEF(last_generic, 0, 0, 0, TCG_OPF_NOT_PRESENT)
 
 #include "tcg-target-opc.h.inc"
