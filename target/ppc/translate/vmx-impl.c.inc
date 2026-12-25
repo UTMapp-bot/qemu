@@ -40,6 +40,9 @@ static bool trans_LVX(DisasContext *ctx, arg_X *a)
     TCGv_i128 avr;
     REQUIRE_INSNS_FLAGS(ctx, ALTIVEC);
     REQUIRE_VECTOR(ctx);
+    if (rcg_vector_load_store(ctx, false, a->rt, a->ra, a->rb)) {
+        return true;
+    }
     gen_set_access_type(ctx, ACCESS_INT);
     avr = tcg_temp_new_i128();
     EA = do_ea_calc(ctx, a->ra, cpu_gpr[a->rb]);
@@ -63,6 +66,9 @@ static bool trans_STVX(DisasContext *ctx, arg_STVX *a)
     TCGv_i128 avr;
     REQUIRE_INSNS_FLAGS(ctx, ALTIVEC);
     REQUIRE_VECTOR(ctx);
+    if (rcg_vector_load_store(ctx, true, a->rt, a->ra, a->rb)) {
+        return true;
+    }
     gen_set_access_type(ctx, ACCESS_INT);
     avr = tcg_temp_new_i128();
     EA = do_ea_calc(ctx, a->ra, cpu_gpr[a->rb]);
@@ -318,7 +324,7 @@ static bool do_vmrg(DisasContext *ctx, arg_VX *a,
                     void (*helper)(TCGv_ptr, TCGv_ptr, TCGv_ptr))
 {
     TCGv_ptr ra, rb, rd;
-    REQUIRE_VECTOR(ctx);
+    REQUIRE_VECTOR_OR_RCG(ctx);
     ra = gen_avr_ptr(a->vra);
     rb = gen_avr_ptr(a->vrb);
     rd = gen_avr_ptr(a->vrt);
@@ -337,7 +343,7 @@ static bool do_vx_vaddsubm(DisasContext *ctx, arg_VX *a, MemOp vece,
                            void (*gen_op)(unsigned, uint32_t, uint32_t,
                                           uint32_t, uint32_t, uint32_t))
 {
-    REQUIRE_VECTOR(ctx);
+    REQUIRE_VECTOR_OR_RCG(ctx);
 
     gen_op(vece,
            avr_full_offset(a->vrt),
@@ -422,6 +428,10 @@ static bool trans_LVSL(DisasContext *ctx, arg_LVSL *a)
     REQUIRE_INSNS_FLAGS(ctx, ALTIVEC);
     REQUIRE_VECTOR(ctx);
 
+    if (rcg_shift_control(ctx, false, a->rt, a->ra, a->rb)) {
+        return true;
+    }
+
     /* Get sh(from description) by anding EA with 0xf. */
     EA = do_ea_calc(ctx, a->ra, cpu_gpr[a->rb]);
     tcg_gen_extu_tl_i64(sh, EA);
@@ -458,6 +468,10 @@ static bool trans_LVSR(DisasContext *ctx, arg_LVSR *a)
 
     REQUIRE_INSNS_FLAGS(ctx, ALTIVEC);
     REQUIRE_VECTOR(ctx);
+
+    if (rcg_shift_control(ctx, true, a->rt, a->ra, a->rb)) {
+        return true;
+    }
 
     /* Get sh(from description) by anding EA with 0xf. */
     EA = do_ea_calc(ctx, a->ra, cpu_gpr[a->rb]);
@@ -688,7 +702,7 @@ static bool do_vector_gvec3_VX(DisasContext *ctx, arg_VX *a, int vece,
                                void (*gen_gvec)(unsigned, uint32_t, uint32_t,
                                                 uint32_t, uint32_t, uint32_t))
 {
-    REQUIRE_VECTOR(ctx);
+    REQUIRE_VECTOR_OR_RCG(ctx);
 
     gen_gvec(vece, avr_full_offset(a->vrt), avr_full_offset(a->vra),
              avr_full_offset(a->vrb), 16, 16);
@@ -1069,7 +1083,7 @@ static bool do_vpk_env(DisasContext *ctx, arg_VX *a,
                                           TCGv_ptr, TCGv_ptr))
 {
     TCGv_ptr ra, rb, rd;
-    REQUIRE_VECTOR(ctx);
+    REQUIRE_VECTOR_OR_RCG(ctx);
     ra = gen_avr_ptr(a->vra);
     rb = gen_avr_ptr(a->vrb);
     rd = gen_avr_ptr(a->vrt);
@@ -1194,7 +1208,7 @@ static void do_vcmp_rc(int vrt)
 
 static bool do_vcmp(DisasContext *ctx, arg_VC *a, TCGCond cond, int vece)
 {
-    REQUIRE_VECTOR(ctx);
+    REQUIRE_VECTOR_OR_RCG(ctx);
 
     tcg_gen_gvec_cmp(cond, vece, avr_full_offset(a->vrt),
                      avr_full_offset(a->vra), avr_full_offset(a->vrb), 16, 16);
@@ -2320,7 +2334,7 @@ static bool do_va_helper(DisasContext *ctx, arg_VA *a,
     void (*gen_helper)(TCGv_ptr, TCGv_ptr, TCGv_ptr, TCGv_ptr))
 {
     TCGv_ptr vrt, vra, vrb, vrc;
-    REQUIRE_VECTOR(ctx);
+    REQUIRE_VECTOR_OR_RCG(ctx);
 
     vrt = gen_avr_ptr(a->vrt);
     vra = gen_avr_ptr(a->vra);
@@ -2360,7 +2374,7 @@ static bool trans_VMLADDUHM(DisasContext *ctx, arg_VA *a)
     };
 
     REQUIRE_INSNS_FLAGS(ctx, ALTIVEC);
-    REQUIRE_VECTOR(ctx);
+    REQUIRE_VECTOR_OR_RCG(ctx);
 
     tcg_gen_gvec_4(avr_full_offset(a->vrt), avr_full_offset(a->vra),
                    avr_full_offset(a->vrb), avr_full_offset(a->rc),
@@ -2372,7 +2386,7 @@ static bool trans_VMLADDUHM(DisasContext *ctx, arg_VA *a)
 static bool trans_VSEL(DisasContext *ctx, arg_VA *a)
 {
     REQUIRE_INSNS_FLAGS(ctx, ALTIVEC);
-    REQUIRE_VECTOR(ctx);
+    REQUIRE_VECTOR_OR_RCG(ctx);
 
     tcg_gen_gvec_bitsel(MO_64, avr_full_offset(a->vrt), avr_full_offset(a->rc),
                         avr_full_offset(a->vrb), avr_full_offset(a->vra),
@@ -2390,7 +2404,7 @@ static bool do_va_env_helper(DisasContext *ctx, arg_VA *a,
     void (*gen_helper)(TCGv_ptr, TCGv_ptr, TCGv_ptr, TCGv_ptr, TCGv_ptr))
 {
     TCGv_ptr vrt, vra, vrb, vrc;
-    REQUIRE_VECTOR(ctx);
+    REQUIRE_VECTOR_OR_RCG(ctx);
 
     vrt = gen_avr_ptr(a->vrt);
     vra = gen_avr_ptr(a->vra);
@@ -2806,7 +2820,7 @@ static bool do_vx_helper(DisasContext *ctx, arg_VX *a,
                          void (*gen_helper)(TCGv_ptr, TCGv_ptr, TCGv_ptr))
 {
     TCGv_ptr ra, rb, rd;
-    REQUIRE_VECTOR(ctx);
+    REQUIRE_VECTOR_OR_RCG(ctx);
 
     ra = gen_avr_ptr(a->vra);
     rb = gen_avr_ptr(a->vrb);
@@ -2869,7 +2883,7 @@ static bool do_vx_vaddsubcuw(DisasContext *ctx, arg_VX *a, int add)
     };
 
     REQUIRE_INSNS_FLAGS(ctx, ALTIVEC);
-    REQUIRE_VECTOR(ctx);
+    REQUIRE_VECTOR_OR_RCG(ctx);
 
     tcg_gen_gvec_3(avr_full_offset(a->vrt), avr_full_offset(a->vra),
                    avr_full_offset(a->vrb), 16, 16, &op[add]);
@@ -3033,7 +3047,7 @@ static const GVecGen4 op_vaddsws = {
 
 static bool do_vx_vadd_vsub_sat(DisasContext *ctx, arg_VX *a, const GVecGen4 *op)
 {
-    REQUIRE_VECTOR(ctx);
+    REQUIRE_VECTOR_OR_RCG(ctx);
     tcg_gen_gvec_4(avr_full_offset(a->vrt), offsetof(CPUPPCState, vscr_sat),
                    avr_full_offset(a->vra), avr_full_offset(a->vrb),
                    16, 16, op);
@@ -3249,7 +3263,7 @@ static bool do_vx_vavg(DisasContext *ctx, arg_VX *a, int sign, int vece)
         },
     };
 
-    REQUIRE_VECTOR(ctx);
+    REQUIRE_VECTOR_OR_RCG(ctx);
 
     tcg_gen_gvec_3(avr_full_offset(a->vrt), avr_full_offset(a->vra),
                    avr_full_offset(a->vrb), 16, 16, &op[sign][vece]);

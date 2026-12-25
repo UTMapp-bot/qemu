@@ -1007,13 +1007,436 @@ def store_fp(width, bswap, as_integer=False):
     return body
 
 
+# AltiVec
+#
+# A vector register is 16 bytes of env, one 128-bit number of the host's: the
+# guest's element i of n is lane n - 1 - i. What treats all elements alike is
+# the host's instruction. A pair of registers with vA on the left is {vB, vA}
+# for a lookup, and vB comes first where the host interleaves or narrows two.
+
+VX = ["vd", "v1", "v2"]
+VA = ["vd", "v1", "v2", "v3"]
+VB = ["vd", "v2"]
+ARRANGE = {8: "16b", 16: "8h", 32: "4s"}
+
+
+def vec(insn, bits, dest="v3", *args):
+    """ An instruction on whole vectors with lanes of bits. """
+    a = ARRANGE[bits]
+    return f"{insn} " + ", ".join(f"{x}.{a}" for x in
+                                  (dest, *(args or ("v0", "v1"))))
+
+
+def logic(insn, *args):
+    return f"{insn} " + ", ".join(f"{x}.16b" for x in args)
+
+
+def changed(bits, wrapped):
+    """ v4 has ones if v3 is not wrapped, the result without saturation. """
+    return [*wrapped, logic("eor", "v4", "v4", "v3")]
+
+
+def shift(insn, bits, right):
+    return [f"movi v2.{ARRANGE[bits]}, #{bits - 1}",
+            logic("and", "v1", "v1", "v2"),
+            *([vec("neg", bits, "v1", "v1")] if right else []),
+            vec(insn, bits)]
+
+
+def rotate(bits):
+    return [f"movi v2.{ARRANGE[bits]}, #{bits - 1}",
+            logic("and", "v1", "v1", "v2"),
+            vec("ushl", bits, "v3", "v0", "v1"),
+            f"movi v2.{ARRANGE[bits]}, #{bits}", vec("sub", bits, "v1", "v1",
+                                                     "v2"),
+            vec("ushl", bits, "v0", "v0", "v1"),
+            logic("orr", "v3", "v3", "v0")]
+
+
+def pack_saturating(bits, signed_from, signed_to):
+    """ Both of twice the bits, vB below, to bits. """
+    insn = {(0, 0): "uqxtn", (1, 0): "sqxtun", (1, 1): "sqxtn"}[signed_from,
+                                                               signed_to]
+    half = {8: "8b", 16: "4h"}[bits]
+    n, wide = ARRANGE[bits], ARRANGE[bits * 2]
+    lines = [f"{insn} v3.{half}, v1.{wide}", f"{insn}2 v3.{n}, v0.{wide}",
+             # The upper halves, which are 0 or the sign if nothing is lost.
+             f"uzp2 v4.{n}, v1.{n}, v0.{n}"]
+    if signed_to:
+        lines += [f"uzp1 v5.{n}, v1.{n}, v0.{n}",
+                  logic("eor", "v5", "v5", "v3"),
+                  f"sshr v2.{n}, v3.{n}, #{bits - 1}",
+                  logic("eor", "v4", "v4", "v2"),
+                  logic("orr", "v4", "v4", "v5")]
+    return lines
+
+
+def multiply(bits, signed, even):
+    n = ARRANGE[bits]
+    half = {8: "8b", 16: "4h"}[bits]
+    pick = "uzp2" if even else "uzp1"
+    return [f"{pick} v0.{n}, v0.{n}, v0.{n}", f"{pick} v1.{n}, v1.{n}, v1.{n}",
+            f"{'s' if signed else 'u'}mull v3.{ARRANGE[bits * 2]}, "
+            f"v0.{half}, v1.{half}"]
+
+
+MSUM_UBM = ["umull v4.8h, v0.8b, v1.8b", "umull2 v5.8h, v0.16b, v1.16b",
+            "uaddlp v4.4s, v4.8h", "uaddlp v5.4s, v5.8h",
+            "addp v4.4s, v4.4s, v5.4s", "add v3.4s, v4.4s, v2.4s"]
+MSUM_MBM = ["sxtl v4.8h, v0.8b", "sxtl2 v5.8h, v0.16b", "uxtl v6.8h, v1.8b",
+            "uxtl2 v7.8h, v1.16b", "mul v4.8h, v4.8h, v6.8h",
+            "mul v5.8h, v5.8h, v7.8h", "saddlp v4.4s, v4.8h",
+            "saddlp v5.4s, v5.8h", "addp v4.4s, v4.4s, v5.4s",
+            "add v3.4s, v4.4s, v2.4s"]
+
+
+def msum_half(s):
+    return [f"{s}mull v4.4s, v0.4h, v1.4h", f"{s}mull2 v5.4s, v0.8h, v1.8h"]
+
+
+def msum_half_saturating(s):
+    return [*msum_half(s), f"{s}addlp v4.2d, v4.4s", f"{s}addlp v5.2d, v5.4s",
+            f"{s}addw v4.2d, v4.2d, v2.2s", f"{s}addw2 v5.2d, v5.2d, v2.4s",
+            f"{s}qxtn v3.2s, v4.2d", f"{s}qxtn2 v3.4s, v5.2d",
+            # Both halves differ from what the result extends to.
+            "uzp2 v6.4s, v4.4s, v5.4s", "uzp1 v4.4s, v4.4s, v5.4s",
+            logic("eor", "v4", "v4", "v3"),
+            *(["sshr v5.4s, v3.4s, #31", logic("eor", "v6", "v6", "v5")]
+              if s == "s" else []),
+            logic("orr", "v4", "v4", "v6")]
+
+
+def mul_high_add(insn):
+    return ["smull v4.4s, v0.4h, v1.4h", "smull2 v5.4s, v0.8h, v1.8h",
+            f"{insn} v4.4s, v4.4s, #15", f"{insn} v5.4s, v5.4s, #15",
+            "saddw v4.4s, v4.4s, v2.4h", "saddw2 v5.4s, v5.4s, v2.8h",
+            "sqxtn v3.4h, v4.4s", "sqxtn2 v3.8h, v5.4s",
+            "uzp1 v4.8h, v4.8h, v5.8h", logic("eor", "v4", "v4", "v3")]
+
+
+# By the instruction's name: the low 11 bits of the opcode, or 6 for a VA one;
+# the words; and the lines, which make v3 of vA in v0, vB in v1 and vC in v2.
+# A third element says that v4 is not 0 if it saturated.
+VEC_OPS = {
+    "vsel": (42, VA, [logic("bsl", "v2", "v1", "v0"),
+                      logic("mov", "v3", "v2")]),
+    "vmladduhm": (34, VA, ["mla v2.8h, v0.8h, v1.8h",
+                           logic("mov", "v3", "v2")]),
+    "vmsumubm": (36, VA, MSUM_UBM),
+    "vmsummbm": (37, VA, MSUM_MBM),
+    "vmsumuhm": (38, VA, [*msum_half("u"), "addp v4.4s, v4.4s, v5.4s",
+                          "add v3.4s, v4.4s, v2.4s"]),
+    "vmsumshm": (40, VA, [*msum_half("s"), "addp v4.4s, v4.4s, v5.4s",
+                          "add v3.4s, v4.4s, v2.4s"]),
+    "vmsumuhs": (39, VA, msum_half_saturating("u"), True),
+    "vmsumshs": (41, VA, msum_half_saturating("s"), True),
+    "vmhaddshs": (32, VA, mul_high_add("sshr"), True),
+    "vmhraddshs": (33, VA, mul_high_add("srshr"), True),
+    # The index counts from the other end.
+    "vperm": (43, VA, ["movi v3.16b, #31", logic("bic", "v3", "v3", "v2"),
+                       logic("mov", "v2", "v0"),
+                       "tbl v3.16b, {v1.16b, v2.16b}, v3.16b"]),
+    "vaddcuw": (384, VX, ["add v2.4s, v0.4s, v1.4s",
+                          "cmhi v3.4s, v0.4s, v2.4s",
+                          "ushr v3.4s, v3.4s, #31"]),
+    "vsubcuw": (1408, VX, ["cmhs v3.4s, v0.4s, v1.4s",
+                           "ushr v3.4s, v3.4s, #31"]),
+    "vand": (1028, VX, [logic("and", "v3", "v0", "v1")]),
+    "vandc": (1092, VX, [logic("bic", "v3", "v0", "v1")]),
+    "vor": (1156, VX, [logic("orr", "v3", "v0", "v1")]),
+    "vxor": (1220, VX, [logic("eor", "v3", "v0", "v1")]),
+    "vnor": (1284, VX, [logic("orr", "v3", "v0", "v1"),
+                        logic("mvn", "v3", "v3")]),
+    "vpkuhum": (14, VX, ["uzp1 v3.16b, v1.16b, v0.16b"]),
+    "vpkuwum": (78, VX, ["uzp1 v3.8h, v1.8h, v0.8h"]),
+    "vpkuhus": (142, VX, pack_saturating(8, False, False), True),
+    "vpkuwus": (206, VX, pack_saturating(16, False, False), True),
+    "vpkshus": (270, VX, pack_saturating(8, True, False), True),
+    "vpkswus": (334, VX, pack_saturating(16, True, False), True),
+    "vpkshss": (398, VX, pack_saturating(8, True, True), True),
+    "vpkswss": (462, VX, pack_saturating(16, True, True), True),
+    "vupkhsb": (526, VB, ["sxtl2 v3.8h, v1.16b"]),
+    "vupkhsh": (590, VB, ["sxtl2 v3.4s, v1.8h"]),
+    "vupklsb": (654, VB, ["sxtl v3.8h, v1.8b"]),
+    "vupklsh": (718, VB, ["sxtl v3.4s, v1.4h"]),
+    # The sums across keep their results in the lowest lanes of what they sum.
+    "vsum4ubs": (1544, VX, ["uaddlp v0.8h, v0.16b", "uaddlp v0.4s, v0.8h",
+                            "uqadd v3.4s, v0.4s, v1.4s",
+                            *changed(32, ["add v4.4s, v0.4s, v1.4s"])], True),
+    "vsum4sbs": (1800, VX, ["saddlp v0.8h, v0.16b", "saddlp v0.4s, v0.8h",
+                            "sqadd v3.4s, v0.4s, v1.4s",
+                            *changed(32, ["add v4.4s, v0.4s, v1.4s"])], True),
+    "vsum4shs": (1608, VX, ["saddlp v0.4s, v0.8h",
+                            "sqadd v3.4s, v0.4s, v1.4s",
+                            *changed(32, ["add v4.4s, v0.4s, v1.4s"])], True),
+    "vsum2sws": (1672, VX, ["saddlp v0.2d, v0.4s", "xtn v1.2s, v1.2d",
+                            "saddw v0.2d, v0.2d, v1.2s", "sqxtn v3.2s, v0.2d",
+                            "sxtl v4.2d, v3.2s",
+                            logic("eor", "v4", "v4", "v0"),
+                            "uxtl v3.2d, v3.2s"], True),
+    "vsumsws": (1928, VX, ["saddlv d0, v0.4s", "sxtl v1.2d, v1.2s",
+                           "add d0, d0, d1", "sqxtn s3, d0",
+                           "sxtl v4.2d, v3.2s", "eor v4.8b, v4.8b, v0.8b"],
+                True),
+}
+for bits, i in ((8, 0), (16, 64), (32, 128)):
+    s = {8: "b", 16: "h", 32: "w"}[bits]
+    VEC_OPS |= {
+        f"vaddu{s}m": (0 + i, VX, [vec("add", bits)]),
+        f"vsubu{s}m": (1024 + i, VX, [vec("sub", bits)]),
+        **{f"v{op}{sign}{s}s":
+           (base + i, VX, [vec(insn, bits),
+                           *changed(bits, [vec(op, bits, "v4", "v0", "v1")])],
+            True)
+           for op, sign, base, insn in (("add", "u", 512, "uqadd"),
+                                        ("add", "s", 768, "sqadd"),
+                                        ("sub", "u", 1536, "uqsub"),
+                                        ("sub", "s", 1792, "sqsub"))},
+        f"vavgu{s}": (1026 + i, VX, [vec("urhadd", bits)]),
+        f"vavgs{s}": (1282 + i, VX, [vec("srhadd", bits)]),
+        f"vmaxu{s}": (2 + i, VX, [vec("umax", bits)]),
+        f"vmaxs{s}": (258 + i, VX, [vec("smax", bits)]),
+        f"vminu{s}": (514 + i, VX, [vec("umin", bits)]),
+        f"vmins{s}": (770 + i, VX, [vec("smin", bits)]),
+        f"vrl{s}": (4 + i, VX, rotate(bits)),
+        f"vsl{s}": (260 + i, VX, shift("ushl", bits, False)),
+        f"vsr{s}": (516 + i, VX, shift("ushl", bits, True)),
+        f"vsra{s}": (772 + i, VX, shift("sshl", bits, True)),
+        f"vmrgh{s}": (12 + i, VX, [vec("zip2", bits, "v3", "v1", "v0")]),
+        f"vmrgl{s}": (268 + i, VX, [vec("zip1", bits, "v3", "v1", "v0")]),
+        f"vcmpequ{s}": (6 + i, VX, [vec("cmeq", bits)]),
+        f"vcmpgtu{s}": (518 + i, VX, [vec("cmhi", bits)]),
+        f"vcmpgts{s}": (774 + i, VX, [vec("cmgt", bits)]),
+    }
+    if bits < 32:
+        VEC_OPS |= {
+            f"vmulou{s}": (8 + i, VX, multiply(bits, False, False)),
+            f"vmulos{s}": (264 + i, VX, multiply(bits, True, False)),
+            f"vmuleu{s}": (520 + i, VX, multiply(bits, False, True)),
+            f"vmules{s}": (776 + i, VX, multiply(bits, True, True)),
+        }
+
+# Floating point, whose helpers take env, vD and the operands. The host's
+# result is softfloat's, with VSCR[NJ] or without, if every operand is 0,
+# normal or an infinity, and so is the result, but for the smallest normal
+# number, which may have been less before it was rounded. As above, with the
+# registers that the operands and a result to check are in.
+VEC_FP_OPS = {
+    "vmaddfp": (46, VA, "012", True, ["fmla v1.4s, v0.4s, v2.4s",
+                                      logic("mov", "v3", "v1")]),
+    "vnmsubfp": (47, VA, "012", True, ["fneg v1.4s, v1.4s",
+                                       "fmla v1.4s, v0.4s, v2.4s",
+                                       "fneg v3.4s, v1.4s"]),
+    "vaddfp": (10, VX, "01", True, [vec("fadd", 32)]),
+    "vsubfp": (74, VX, "01", True, [vec("fsub", 32)]),
+    "vmaxfp": (1034, VX, "01", False, [vec("fmax", 32)]),
+    "vminfp": (1098, VX, "01", False, [vec("fmin", 32)]),
+    "vrefp": (266, VB, "1", True, ["fmov v3.4s, #1.0",
+                                   vec("fdiv", 32, "v3", "v3", "v1")]),
+    "vrsqrtefp": (330, VB, "1", True, ["fsqrt v2.4s, v1.4s",
+                                       "fmov v3.4s, #1.0",
+                                       vec("fdiv", 32, "v3", "v3", "v2")]),
+    "vrfin": (522, VB, "1", False, ["frintn v3.4s, v1.4s"]),
+    "vrfiz": (586, VB, "1", False, ["frintz v3.4s, v1.4s"]),
+    "vrfip": (650, VB, "1", False, ["frintp v3.4s, v1.4s"]),
+    "vrfim": (714, VB, "1", False, ["frintm v3.4s, v1.4s"]),
+    "vcmpeqfp": (198, VX, "01", False, [vec("fcmeq", 32)]),
+    "vcmpgefp": (454, VX, "01", False, [vec("fcmge", 32)]),
+    "vcmpgtfp": (710, VX, "01", False, [vec("fcmgt", 32)]),
+}
+
+
+def load_vectors(g):
+    for word, reg in (("v1", "q0"), ("v2", "q1"), ("v3", "q2")):
+        if word in g.spec.words:
+            g.emit(f"ldr {reg}, [{g.env}, {g.word(word)}]")
+
+
+def store_vector(g):
+    g.emit(f"str q3, [{g.env}, {g.word('vd')}]")
+
+
+def saturated(g):
+    """ VSCR[SAT] gathers v4. """
+    g.emit(f"add {T}, {g.env}, %[vscr_sat]", f"ldr q5, [{T}]",
+           logic("orr", "v5", "v5", "v4"), f"str q5, [{T}]")
+
+
+def record_vector(g):
+    """ CR6 = whether all lanes of v3 are true, and whether none is. """
+    g.emit("umaxv s4, v3.4s", "uminv s5, v3.4s", f"fmov {w(A)}, s4",
+           f"fmov {w(B)}, s5", f"cmn {w(B)}, #1", f"cset {w(R)}, eq",
+           f"cmp {w(A)}, #0", f"cset {w(T)}, eq", f"lsl {w(T)}, {w(T)}, #1",
+           f"orr {w(R)}, {w(T)}, {w(R)}, lsl #3")
+    g.put32(R, "%[crf6]")
+
+
+def vector(lines, sat=False, record=False):
+    def body(g):
+        load_vectors(g)
+        g.emit(*lines)
+        store_vector(g)
+        if sat:
+            saturated(g)
+        if record:
+            record_vector(g)
+    return body
+
+
+def vector_fp(name, lines, operands, result, record=False):
+    def body(g):
+        slow, join = g._labels()
+        load_vectors(g)
+        # v7 has ones in the lanes where all is well.
+        g.emit("movi v16.4s, #0x80, lsl #16")
+        for i, op in enumerate(operands):
+            to = "v7" if i == 0 else "v6"
+            g.emit(f"facge {to}.4s, v{op}.4s, v16.4s",
+                   f"fcmeq v5.4s, v{op}.4s, #0.0", logic("orr", to, to, "v5"))
+            if i:
+                g.emit(logic("and", "v7", "v7", "v6"))
+        g.emit(*lines)
+        if result:
+            g.emit("facgt v6.4s, v3.4s, v16.4s", "fcmeq v5.4s, v3.4s, #0.0",
+                   logic("orr", "v6", "v6", "v5"),
+                   logic("and", "v7", "v7", "v6"))
+        g.emit("uminv s7, v7.4s", f"fmov {w(T)}, s7", f"cbz {w(T)}, {slow}f")
+        store_vector(g)
+        if record:
+            record_vector(g)
+        g.emit(f"{join}:")
+        g.call_helper(slow, join, name + ("_dot" if record else ""),
+                      [f"add x{i + 1}, x14, {g.word(word)}"
+                       for i, word in enumerate(g.spec.words)])
+    return body
+
+
+def to_float(insn):
+    """ Scales what it converts by the power of 2 in the low half of "imm",
+    which is exact. """
+    def body(g):
+        load_vectors(g)
+        g.emit(f"dup v2.4s, {w(g.word('imm'))}", f"{insn} v3.4s, v1.4s",
+               "fmul v3.4s, v3.4s, v2.4s")
+        store_vector(g)
+    return body
+
+
+def from_float(signed):
+    """ The host saturates, and gives 0 for a NaN. What is not less than -1
+    is 0 as an unsigned number, and not out of its range. """
+    def body(g):
+        load_vectors(g)
+        g.emit(f"dup v2.4s, {w(g.word('imm'))}", "fmul v1.4s, v1.4s, v2.4s",
+               f"{'fcvtzs' if signed else 'fcvtzu'} v3.4s, v1.4s",
+               "movi v4.4s, #0x4f, lsl #24",             # 2^31
+               *(["fcmge v5.4s, v1.4s, v4.4s", "fneg v4.4s, v4.4s",
+                  "fcmgt v4.4s, v4.4s, v1.4s"] if signed else
+                 ["fadd v4.4s, v4.4s, v4.4s", "fcmge v5.4s, v1.4s, v4.4s",
+                  "fmov v4.4s, #-1.0", "fcmge v4.4s, v4.4s, v1.4s"]),
+               logic("orr", "v4", "v4", "v5"))
+        store_vector(g)
+        saturated(g)
+    return body
+
+
+def splat(bits):
+    """ Of a lane, whose offset is "v2". """
+    def body(g):
+        g.emit(f"add {T}, {g.env}, {g.word('v2')}",
+               f"ld1r {{v3.{ARRANGE[bits]}}}, [{T}]")
+        store_vector(g)
+    return body
+
+
+def splat_imm(g):
+    g.emit(f"dup v3.2d, {g.word('imm')}")
+    store_vector(g)
+
+
+def vsldoi(g):
+    """ The bytes of {vB, vA} that the table says. """
+    g.load_table("q2")
+    g.emit(f"ldr q0, [{g.env}, {g.word('v2')}]",
+           f"ldr q1, [{g.env}, {g.word('v1')}]",
+           "tbl v3.16b, {v0.16b, v1.16b}, v2.16b")
+    store_vector(g)
+
+
+def shift_bytes(left):
+    """ vslo and vsro: the table is the lanes' own numbers. """
+    def body(g):
+        g.load_table("q2")
+        g.emit(f"ldr q0, [{g.env}, {g.word('v1')}]",
+               f"ldr {B}, [{g.env}, {g.word('v2')}]",
+               f"ubfx {w(B)}, {w(B)}, #3, #4", f"dup v1.16b, {w(B)}",
+               vec("sub" if left else "add", 8, "v2", "v2", "v1"),
+               "tbl v3.16b, {v0.16b}, v2.16b")
+        store_vector(g)
+    return body
+
+
+def shift_bits(left):
+    """ vsl and vsr, by the low three bits of vB. """
+    def body(g):
+        g.emit(f"ldr {T}, [{g.env}, {g.word('v2')}]",
+               f"add {R}, {g.env}, {g.word('v1')}", f"ldp {A}, {B}, [{R}]",
+               f"and {T}, {T}, #7", f"mov {R}, #63", f"sub {R}, {R}, {T}")
+        if left:
+            g.emit(f"lsr {ADDR}, {A}, #1", f"lsr {ADDR}, {ADDR}, {R}",
+                   f"lsl {A}, {A}, {T}", f"lsl {B}, {B}, {T}",
+                   f"orr {B}, {B}, {ADDR}")
+        else:
+            g.emit(f"lsl {ADDR}, {B}, #1", f"lsl {ADDR}, {ADDR}, {R}",
+                   f"lsr {A}, {A}, {T}", f"lsr {B}, {B}, {T}",
+                   f"orr {A}, {A}, {ADDR}")
+        g.emit(f"add {R}, {g.env}, {g.word('vd')}", f"stp {A}, {B}, [{R}]")
+    return body
+
+
+def shift_control(g):
+    """ lvsl and lvsr: "mask" is the low half of the bytes for an address that
+    is aligned, "imm" the upper one, and "sh" what a byte more adds. """
+    g.address()
+    g.emit(f"and {ADDR}, {ADDR}, #15", f"mul {T}, {ADDR}, {g.word('sh')}",
+           f"add {A}, {g.word('mask')}, {T}", f"add {B}, {g.word('imm')}, {T}",
+           f"add {R}, {g.env}, {g.word('vd')}", f"stp {A}, {B}, [{R}]")
+
+
+def load_vector(bswap):
+    def body(g):
+        g.address()
+        g.emit(f"and {ADDR}, {ADDR}, #~15")
+        g.load128(A, B, ADDR, False)
+        g.emit(f"add {R}, {g.env}, {g.word('vd')}")
+        if bswap:
+            g.emit(f"rev {A}, {A}", f"rev {B}, {B}", f"stp {B}, {A}, [{R}]")
+        else:
+            g.emit(f"stp {A}, {B}, [{R}]")
+    return body
+
+
+def store_vector_mem(bswap):
+    def body(g):
+        g.emit(f"add {R}, {g.env}, {g.word('v3')}", f"ldp {A}, {B}, [{R}]")
+        lo, hi = A, B
+        if bswap:
+            g.emit(f"rev {A}, {A}", f"rev {B}, {B}")
+            lo, hi = B, A
+        g.define(A, B)
+        g.address()
+        g.emit(f"and {ADDR}, {ADDR}, #~15")
+        g.store128(lo, hi, ADDR, False)
+    return body
+
+
 class PPC(rcg.Target):
     """ The gadgets of 32-bit guests, and what 64-bit ones share. """
 
     bits = 32
     table = "rcg-table-ppc.c.inc"
-    files = ("ppc_int", "ppc_mem", "ppc_fp")
-    narrow = ("d", "fd", "a", "s1", "s2", "s3", "disp",
+    files = ("ppc_int", "ppc_mem", "ppc_fp", "ppc_vec")
+    narrow = ("d", "fd", "vd", "v1", "v2", "v3", "a", "s1", "s2", "s3", "disp",
               "crd", "crs", "crs2")
     word_names = (*narrow, "imm", "sh", "mask", "bit", "bit2", "cfar",
                   *rcg.LOOKUP_WORDS)
@@ -1025,6 +1448,7 @@ class PPC(rcg.Target):
         "hflags": "offsetof(CPUPPCState, hflags)",
         "access_int": "ACCESS_INT",
         "access_float": "ACCESS_FLOAT",
+        "vscr_sat": "offsetof(CPUPPCState, vscr_sat)",
         "fp_host": "offsetof(CPUPPCState, fp_host)",
         "fp_deferred": "offsetof(CPUPPCState, fp_deferred)",
         **{f"deferred_{x}": f"offsetof(PPCDeferredFp, {x})"
@@ -1068,6 +1492,7 @@ class PPC(rcg.Target):
         yield from self.branches()
         yield from self.memory()
         yield from self.fp()
+        yield from self.altivec()
 
     def integer(self):
         ops = {**INT_OPS, **OVERFLOW_OPS}
@@ -1229,9 +1654,46 @@ class PPC(rcg.Target):
                         store_fp(32, bswap, True),
                         stores=True, access="access_float")
 
+    def altivec(self):
+        for name, (_, words, lines, *sat) in VEC_OPS.items():
+            yield Gadget(name, words, vector(lines, bool(sat)))
+            if name.startswith("vcmp"):
+                yield Gadget(f"{name}_rc", words, vector(lines, record=True))
+        for name, (_, words, operands, result, lines) in VEC_FP_OPS.items():
+            yield Gadget(name, words,
+                         vector_fp(name, lines, operands, result))
+            if name.startswith("vcmp"):
+                yield Gadget(f"{name}_rc", words,
+                             vector_fp(name, lines, operands, result, True))
+        for name, body in {
+            "vcfsx": to_float("scvtf"), "vcfux": to_float("ucvtf"),
+            "vctsxs": from_float(True), "vctuxs": from_float(False),
+        }.items():
+            yield Gadget(name, ["vd", "v2", "imm"], body)
+        for bits, s in ((8, "b"), (16, "h"), (32, "w")):
+            yield Gadget(f"vsplt{s}", ["vd", "v2"], splat(bits))
+        yield Gadget("vsplti", ["vd", "imm"], splat_imm)
+        yield Gadget("vsldoi", VX, vsldoi, has_table=True)
+        yield Gadget("vslo", VX, shift_bytes(True), has_table=True)
+        yield Gadget("vsro", VX, shift_bytes(False), has_table=True)
+        yield Gadget("vsl", VX, shift_bits(True))
+        yield Gadget("vsr", VX, shift_bits(False))
+        yield from self.modes("lvs", ["vd", "s1", "s2", "sh", "mask", "imm"],
+                              shift_control)
+        for order in ("be", "le") if self.bits == 64 else ("be",):
+            words = ["s1", "s2", "oi", "tlb"]
+            yield from self.modes(f"lvx_{order}", ["vd", *words],
+                                  load_vector(order == "be"),
+                                  loads=True, access="access_int")
+            yield from self.modes(f"stvx_{order}", ["v3", *words],
+                                  store_vector_mem(order == "be"),
+                                  stores=True, access="access_int")
+
     def file(self, spec):
         name = spec.name
-        if name[0] == "f" or re.match("(lf|stf)[sdi]", name):
+        if name[0] == "v" or name[:3] in ("lvs", "lvx", "stv"):
+            kind = "vec"
+        elif name[0] == "f" or re.match("(lf|stf)[sdi]", name):
             kind = "fp"
         else:
             kind = "mem" if spec.accesses_memory else "int"
@@ -1299,6 +1761,7 @@ static const struct {
         p("};\n")
         self.write_accesses(p, index)
         self.write_fp_ops(p, index)
+        self.write_altivec_ops(p)
 
     # Each of these writes a table with p, which prints a line of it. index has
     # the gadgets' places in rcg_gadgets[] by their names.
@@ -1344,13 +1807,26 @@ static const struct {
                   f"RCG_G_{name.upper()},")
         p("};\n")
 
+    @staticmethod
+    def write_altivec_ops(p):
+        p("/* The AltiVec instructions of VX, VXR and VA form that take only "
+          "registers, by\n * the low 11 bits of the opcode; of a VA one, the "
+          "upper five are vC. */")
+        p("static const uint16_t rcg_altivec_ops[2048] = {")
+        for name, (xo, words, *_) in {**VEC_OPS, **VEC_FP_OPS}.items():
+            for i in range(32 if words is VA else 1):
+                p(f"    [{xo + i * 64}] = RCG_G_{name.upper()},")
+            if name.startswith("vcmp"):
+                p(f"    [{xo + 1024}] = RCG_G_{name.upper()}_RC,")
+        p("};")
+
 
 class PPC64(PPC):
     """ The gadgets of 64-bit guests. """
 
     bits = 64
     table = "rcg-table-ppc64.c.inc"
-    files = ("ppc64_int", "ppc64_mem", "ppc64_fp")
+    files = ("ppc64_int", "ppc64_mem", "ppc64_fp", "ppc64_vec")
     operands = {**PPC.operands, "cfar": "offsetof(CPUPPCState, cfar)"}
 
     class body_class(Body):
