@@ -47,7 +47,7 @@
  */
 #define REGION 0x3800000ul
 #define BOUNDARY (REGION + 2 * PAGE)
-_Static_assert((REGION & 0x1fffff) == 0, "REGION is not 2 MiB aligned");
+_Static_assert((REGION & 0x3fffff) == 0, "REGION is not 4 MiB aligned");
 _Static_assert(REGION >= RCG_MEM + 0x200000,
                "REGION is not above RCG_MEM's 2 MiB");
 
@@ -106,7 +106,14 @@ _Static_assert(FLAGS_IN & 0x1, "STC would change the flags POPF loads");
  */
 #define VALUE_FP 0x7f
 
-static uint64_t region_pt[512] __attribute__((aligned(PAGE)));
+#ifdef __i386__
+typedef uint32_t pte_t;
+#else
+typedef uint64_t pte_t;
+#endif
+#define NB_PTES (PAGE / sizeof(pte_t))
+
+static pte_t region_pt[NB_PTES] __attribute__((aligned(PAGE)));
 
 /* The upper page's entry, which the fault handler maps fully. */
 #define UPPER_PTE region_pt[(BOUNDARY - REGION) / PAGE]
@@ -114,7 +121,7 @@ static uint64_t region_pt[512] __attribute__((aligned(PAGE)));
 /* What the handler finds at a fault, for check_fault() to check. */
 static int faults;
 static uint64_t fault_rip, fault_rflags, fault_rsp, fault_cr2;
-static uint64_t fault_r[15];
+static rcg_reg fault_r[RCG_NB_REGS - 1];
 static uint64_t fault_x[4][2], fault_y[4][2];
 static uint32_t fault_mxcsr;
 static uint64_t fault_vector;
@@ -126,9 +133,9 @@ static uint64_t gp_resume;
 /* The window as the run started, for check_fault() to compare with. */
 static uint8_t start_window[2 * WINDOW];
 
-static uint64_t read_cr(int n)
+static unsigned long read_cr(int n)
 {
-    uint64_t v = 0;
+    unsigned long v = 0;
 
     switch (n) {
     case 0:
@@ -146,7 +153,7 @@ static uint64_t read_cr(int n)
 
 static void invlpg(uint64_t addr)
 {
-    asm volatile("invlpg (%0)" : : "r"(addr) : "memory");
+    asm volatile("invlpg (%0)" : : "r"((uintptr_t)addr) : "memory");
 }
 
 bool rcg_exception(struct rcg_frame *f)
@@ -160,18 +167,20 @@ bool rcg_exception(struct rcg_frame *f)
                  "movups %%xmm2, %2\n\tmovups %%xmm3, %3"
                  : "=m"(fault_x[0]), "=m"(fault_x[1]), "=m"(fault_x[2]),
                    "=m"(fault_x[3]));
+#ifndef __i386__
     asm volatile("vextractf128 $1, %%ymm0, %0\n\t"
                  "vextractf128 $1, %%ymm1, %1\n\t"
                  "vextractf128 $1, %%ymm2, %2\n\t"
                  "vextractf128 $1, %%ymm3, %3"
                  : "=m"(fault_y[0]), "=m"(fault_y[1]), "=m"(fault_y[2]),
                    "=m"(fault_y[3]));
+#endif
     asm volatile("stmxcsr %0" : "=m"(fault_mxcsr));
     fault_rip = f->rip;
     fault_rflags = f->rflags;
     fault_rsp = f->rsp;
     fault_cr2 = read_cr(2);
-    for (int i = 0; i < 15; i++) {
+    for (int i = 0; i < RCG_NB_REGS - 1; i++) {
         fault_r[i] = f->r[i];
     }
     if (f->vector == 13) {
@@ -186,6 +195,27 @@ bool rcg_exception(struct rcg_frame *f)
     return true;
 }
 
+#ifdef __i386__
+/* Turns paging on, with REGION in 4K pages and the first 1 GiB in 4M ones. */
+static void map_region(void)
+{
+    static pte_t pd[NB_PTES] __attribute__((aligned(PAGE)));
+    uint32_t cr;
+
+    for (int i = 0; i < NB_PTES; i++) {
+        region_pt[i] = (REGION + i * PAGE) | PTE_P | PTE_W | PTE_A | PTE_D;
+    }
+    for (int i = 0; i < 256; i++) {
+        pd[i] = i << 22 | 0x80 | PTE_P | PTE_W | PTE_A | PTE_D;
+    }
+    pd[REGION >> 22] = (uint32_t)region_pt | PTE_P | PTE_W | PTE_A;
+    rcg_set_task_cr3((uint32_t)pd);
+    asm volatile("mov %%cr4, %0" : "=r"(cr));
+    asm volatile("mov %0, %%cr4" : : "r"(cr | 0x10));
+    asm volatile("mov %0, %%cr3" : : "r"(pd) : "memory");
+    asm volatile("mov %0, %%cr0" : : "r"(read_cr(0) | 1u << 31) : "memory");
+}
+#else
 /* Maps REGION with 4K pages, through boot.S's page tables. */
 static void map_region(void)
 {
@@ -193,12 +223,13 @@ static void map_region(void)
     uint64_t *pdp = (uint64_t *)(pml4[(REGION >> 39) & 511] & ~0xfffull);
     uint64_t *pd = (uint64_t *)(pdp[(REGION >> 30) & 511] & ~0xfffull);
 
-    for (int i = 0; i < 512; i++) {
+    for (int i = 0; i < NB_PTES; i++) {
         region_pt[i] = (REGION + i * PAGE) | PTE_P | PTE_W | PTE_A | PTE_D;
     }
     pd[(REGION >> 21) & 511] = (uint64_t)region_pt | PTE_P | PTE_W | PTE_A;
     asm volatile("mov %0, %%cr3" : : "r"(read_cr(3)) : "memory");
 }
+#endif
 
 /* The upper page's entry: mapped fully, not present, or read-only. */
 enum upper { MAPPED, ABSENT, READ_ONLY };
@@ -213,20 +244,20 @@ static void set_upper(enum upper how)
 /* The flags a CMP of v with 1 leaves, as the starts' CMP does. */
 static uint64_t sub_flags(uint64_t v)
 {
-    uint64_t flags;
+    rcg_reg flags;
 
-    asm volatile("cmpq $1, %1\n\tpushfq\n\tpopq %0"
-                 : "=r"(flags) : "r"(v) : "cc");
+    asm volatile("cmp $1, %1\n\tpushf\n\tpop %0"
+                 : "=r"(flags) : "r"((rcg_reg)v) : "cc");
     return flags;
 }
 
 /* The flags an ADC of 1 to v leaves with CF set, as the ADC start's does. */
 static uint64_t adc_flags(uint64_t v)
 {
-    uint64_t flags;
+    rcg_reg flags, r = v;
 
-    asm volatile("stc\n\tadcq $1, %1\n\tpushfq\n\tpopq %0"
-                 : "=r"(flags), "+r"(v) : : "cc");
+    asm volatile("stc\n\tadc $1, %1\n\tpushf\n\tpop %0"
+                 : "=r"(flags), "+r"(r) : : "cc");
     return flags;
 }
 
@@ -245,13 +276,18 @@ static uint64_t run(const struct rcg_case *c, const struct rcg_start *s,
                     uint64_t addr, enum upper how, struct result *r)
 {
     uint64_t rsp, end = rcg_insn_end(c, s);
+#ifdef RCG_SEGMENTS
+    const uint32_t ss = RCG_SS_BASE;
+#else
+    const uint32_t ss = 0;
+#endif
 
     rcg_setup(c, VALUE_A, VALUE_B, s);
     if (c->moved == R_ESP) {
-        /* PUSH writes the 8 bytes below RSP; POP reads the 8 above. */
-        rcg_in.r[R_ESP] = c->writes ? addr + 8 : addr;
+        /* PUSH writes the slot below RSP; POP reads the one above. */
+        rcg_in.r[R_ESP] = (c->writes ? addr + sizeof(rcg_reg) : addr) - ss;
     } else {
-        rcg_in.r[c->moved] = addr;
+        rcg_in.r[c->moved] = addr - (c->moved == R_EBP ? ss : 0);
     }
     rsp = rcg_in.r[R_ESP];
     rcg_fill(WINDOW_START, 2 * WINDOW, WINDOW_SEED);
@@ -261,7 +297,8 @@ static uint64_t run(const struct rcg_case *c, const struct rcg_start *s,
     if (c->target == RCG_TARGET_MEM) {
         rcg_store64(c->moved == R_ESP ? c->operand : addr, end);
     } else if (c->target == RCG_TARGET_STACK) {
-        rcg_store64(rsp, end);
+        /* In 32-bit code, both of the slots, for a RET after a POP. */
+        rcg_store64(rsp + ss, sizeof(rcg_reg) == 4 ? end | end << 32 : end);
     } else if (c->target >= 0) {
         rcg_in.r[c->target] = end;
     }
@@ -325,23 +362,35 @@ static bool low_half_stored(int off)
     return true;
 }
 
-/* Checks what the handler found at a fault against how the run started. */
+/*
+ * Checks what the handler found at a fault against how the run started; or for
+ * a case of two instructions of which the second faulted, against what the
+ * first leaves. That changes neither the flags nor the window.
+ */
 static void check_fault(const struct rcg_case *c, const struct rcg_start *s,
                         int below, enum upper how, uint64_t rsp)
 {
+    const rcg_reg *r = rcg_in.r;
+    uint64_t rip = rcg_insn_addr(c, s);
     uint64_t flags_in = s->adc ? adc_flags(s->sub_in) :
                         s->sub ? sub_flags(s->sub_in) : FLAGS_IN;
     bool same = true;
 
-    check(fault_rip == rcg_insn_addr(c, s), c, s, below, how,
+    if (c->fn_first && fault_rip != rip) {
+        rip += c->end_first - c->insn_first;
+        c->fn_first();
+        r = rcg_out.r;
+        rsp = r[R_ESP];
+    }
+    check(fault_rip == rip, c, s, below, how,
           "RIP at the fault is not the instruction's");
     check((fault_rflags & RCG_FLAGS) == (flags_in & RCG_FLAGS), c, s, below,
           how, "flags changed before the fault");
     check(fault_rsp == rsp, c, s, below, how, "RSP changed before the fault");
 
     /* The frame has RAX to R15 without RSP. */
-    for (int i = 0; i < 15; i++) {
-        same &= fault_r[i] == rcg_in.r[i < R_ESP ? i : i + 1];
+    for (int i = 0; i < RCG_NB_REGS - 1; i++) {
+        same &= fault_r[i] == r[i < R_ESP ? i : i + 1];
     }
     check(same, c, s, below, how, "registers changed before the fault");
     same = true;
@@ -466,7 +515,7 @@ static void run_at(const struct rcg_case *c, const struct rcg_start *s,
             check_fault(c, s, below, how, rsp);
         }
 
-        for (int r = 0; r < 16; r++) {
+        for (int r = 0; r < RCG_NB_REGS; r++) {
             same &= got.out.r[r] == want.out.r[r];
         }
         check(same && got.out.flags == want.out.flags, c, s, below, how,
@@ -538,7 +587,7 @@ static void run_aligned(const struct rcg_case *c, const struct rcg_start *s,
 
 int main(void)
 {
-    uint64_t cr0 = read_cr(0);
+    unsigned long cr0 = read_cr(0);
 
     /* Make ring 0's writes to read-only pages fault too. */
     asm volatile("mov %0, %%cr0" : : "r"(cr0 | (1 << 16)));
@@ -547,7 +596,8 @@ int main(void)
 
     for (int i = 0; i < NB_CASES; i++) {
         const struct rcg_case *c = &rcg_fault_cases[i];
-        int size = c->moved == R_ESP ? 8 : c->width / 8;
+        int size = c->moved == R_ESP && !c->fn_first ? sizeof(rcg_reg)
+                                                     : c->width / 8;
         int align = size > 16 ? size : 16;
 
         for (int s = 0; s < NB_STARTS; s++) {
