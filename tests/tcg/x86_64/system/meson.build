@@ -52,6 +52,27 @@ tests += {
   }
 }
 
+tests += {
+  'paging.c': {
+    'cflags': cflags + ['-mno-sse', '-mno-red-zone', '-fno-pie', '-no-pie'],
+    # With one CPU TCG does atomic accesses as a read and a write.
+    'qemu_args': ['-cpu', 'max', '-smp', '2'] + qemu_def_args,
+  }
+}
+if hvdbt.found()
+  # The engine has other code for one CPU than for several.
+  foreach cpus: ['1', '2']
+    tests += {
+      'paging.c': {
+        'test_name': 'paging-hybrid-' + cpus,
+        'qemu_args': ['-accel', 'tcg,hybrid=on', '-cpu', 'max',
+                      '-smp', cpus] + qemu_def_args,
+        'wrapper': [prog_run_or_skip, 'hybrid=on has no effect'],
+      }
+    }
+  endforeach
+endif
+
 # RCG runs x86 instructions as gadgets under TCTI, so these tests need a build
 # with it. Their cases come from the tables its gadgets are made from, and
 # what the gadgets do must be what TCG does without them.
