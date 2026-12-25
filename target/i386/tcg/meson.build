@@ -12,6 +12,10 @@ i386_ss.add(when: 'CONFIG_TCG', if_true: files(
   'tcg-cpu.c',
   'translate.c'), if_false: files('tcg-stub.c'))
 
+if hvdbt_framework.found()
+  subdir('hvdbt')
+endif
+
 subdir('system')
 subdir('user')
 
