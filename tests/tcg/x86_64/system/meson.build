@@ -54,19 +54,20 @@ tests += {
 if get_option('tcg_threaded_interpreter')
   rcg_gen = files('../../../../target/i386/tcg/rcg-gen.py')
   rcg_deps = [files('rcg-test.h'),
-              files('../../../../tcg/aarch64-tcti/tcti_memory.py')]
+              rcg_modules]
   rcg_cases = {}
-  foreach name, arg : {'rcg-insns': '--insn-tests',
-                       'rcg-random': '--insn-tests',
-                       'rcg-jcc': '--jcc-tests',
-                       'rcg-faults': '--fault-tests',
-                       'rcg-faults-jcc': '--jcc-fault-tests'}
+  foreach name, cases : {'rcg-insns': 'insns',
+                         'rcg-random': 'insns',
+                         'rcg-jcc': 'jcc',
+                         'rcg-faults': 'faults',
+                         'rcg-faults-jcc': 'faults-jcc'}
     rcg_cases += {name: custom_target(name + '.h',
                                       input: rcg_gen,
                                       output: name + '.h',
                                       depend_files: rcg_deps,
                                       command: [python, '@INPUT@', '--check',
-                                                arg, '@OUTPUT@'])}
+                                                '--tests', cases,
+                                                '@OUTPUT@'])}
   endforeach
 
   # The linker defines rcg_mem, as rcg-test.h's RCG_MEM explains. Most of the
