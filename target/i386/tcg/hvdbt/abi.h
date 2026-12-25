@@ -355,7 +355,8 @@ typedef struct InsnEntry {
 
 /*
  * Finds a block.  An entry is written once between two resets of the cache,
- * @code last, and only @code changes after that, to HASH_DEAD.
+ * @code last.  Only @code changes after that: to HASH_DEAD, and from that to
+ * another block for the same @offset and @key.
  */
 typedef struct HashEntry {
     uint64_t offset;            /* in the page */
