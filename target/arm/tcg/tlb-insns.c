@@ -236,11 +236,7 @@ static int vae1_tlbmask(CPUARMState *env)
                ARMMMUIdxBit_E20_0_GCS;
     } else {
         /* This is AArch64 only, so we don't need to touch the EL30_x TLBs */
-        mask = ARMMMUIdxBit_E10_1 |
-               ARMMMUIdxBit_E10_1_PAN |
-               ARMMMUIdxBit_E10_1_GCS |
-               ARMMMUIdxBit_E10_0 |
-               ARMMMUIdxBit_E10_0_GCS;
+        mask = ARM_E10_IDXMAP;
     }
     return mask;
 }
@@ -333,6 +329,37 @@ static void tlbi_aa64_vmalle1_write(CPUARMState *env, const ARMCPRegInfo *ri,
         tlb_flush_by_mmuidx_all_cpus_synced(cs, mask);
     } else {
         tlb_flush_by_mmuidx(cs, mask);
+    }
+}
+
+/* Whether TLBI ASIDE1 can spare the entries of other ASIDs. */
+static bool tlbi_by_asid(CPUARMState *env)
+{
+    /* With ASIDs of 8 bits, the upper half of the operand is ignored. */
+    return vae1_tlbmask(env) == ARM_E10_IDXMAP &&
+           extract64(env->cp15.tcr_el[1], 36, 1);
+}
+
+static void tlbi_aa64_aside1is_write(CPUARMState *env, const ARMCPRegInfo *ri,
+                                     uint64_t value)
+{
+    if (tlbi_by_asid(env)) {
+        tlb_flush_asid_all_cpus_synced(env_cpu(env), ARM_E10_IDXMAP,
+                                       extract64(value, 48, 16));
+    } else {
+        tlbi_aa64_vmalle1is_write(env, ri, value);
+    }
+}
+
+static void tlbi_aa64_aside1_write(CPUARMState *env, const ARMCPRegInfo *ri,
+                                   uint64_t value)
+{
+    if (tlb_force_broadcast(env)) {
+        tlbi_aa64_aside1is_write(env, ri, value);
+    } else if (tlbi_by_asid(env)) {
+        tlb_flush_asid(env_cpu(env), ARM_E10_IDXMAP, extract64(value, 48, 16));
+    } else {
+        tlbi_aa64_vmalle1_write(env, ri, value);
     }
 }
 
@@ -648,7 +675,7 @@ static const ARMCPRegInfo tlbi_v8_cp_reginfo[] = {
       .access = PL1_W, .accessfn = access_ttlbis,
       .type = ARM_CP_NO_RAW | ARM_CP_ADD_TLBI_NXS,
       .fgt = FGT_TLBIASIDE1IS,
-      .writefn = tlbi_aa64_vmalle1is_write },
+      .writefn = tlbi_aa64_aside1is_write },
     { .name = "TLBI_VAAE1IS", .state = ARM_CP_STATE_AA64,
       .opc0 = 1, .opc1 = 0, .crn = 8, .crm = 3, .opc2 = 3,
       .access = PL1_W, .accessfn = access_ttlbis,
@@ -684,7 +711,7 @@ static const ARMCPRegInfo tlbi_v8_cp_reginfo[] = {
       .access = PL1_W, .accessfn = access_ttlb,
       .type = ARM_CP_NO_RAW | ARM_CP_ADD_TLBI_NXS,
       .fgt = FGT_TLBIASIDE1,
-      .writefn = tlbi_aa64_vmalle1_write },
+      .writefn = tlbi_aa64_aside1_write },
     { .name = "TLBI_VAAE1", .state = ARM_CP_STATE_AA64,
       .opc0 = 1, .opc1 = 0, .crn = 8, .crm = 7, .opc2 = 3,
       .access = PL1_W, .accessfn = access_ttlb,
@@ -1174,7 +1201,7 @@ static const ARMCPRegInfo tlbios_reginfo[] = {
       .access = PL1_W, .accessfn = access_ttlbos,
       .type = ARM_CP_NO_RAW | ARM_CP_ADD_TLBI_NXS,
       .fgt = FGT_TLBIASIDE1OS,
-      .writefn = tlbi_aa64_vmalle1is_write },
+      .writefn = tlbi_aa64_aside1is_write },
     { .name = "TLBI_VAAE1OS", .state = ARM_CP_STATE_AA64,
       .opc0 = 1, .opc1 = 0, .crn = 8, .crm = 1, .opc2 = 3,
       .access = PL1_W, .accessfn = access_ttlbos,

@@ -2975,14 +2975,36 @@ static void vmsa_tcr_el12_write(CPUARMState *env, const ARMCPRegInfo *ri,
     raw_write(env, ri, value);
 }
 
+/*
+ * The ASIDs of TTBR0_EL1 and TTBR1_EL1, for tlb_switch_asid(): both, so that it
+ * does not matter which of them TCR_EL1.A1 selects, or whether both are used
+ * (FEAT_ASID2).
+ */
+static uint32_t arm_el1_asids(CPUARMState *env)
+{
+    return extract64(env->cp15.ttbr0_el[1], 48, 16) |
+           extract64(env->cp15.ttbr1_el[1], 48, 16) << 16;
+}
+
 static void vmsa_ttbr_write(CPUARMState *env, const ARMCPRegInfo *ri,
                             uint64_t value)
 {
-    /* If the ASID changes (with a 64-bit write), we must flush the TLB.  */
+    /*
+     * If the ASID changes (with a 64-bit write), the TLB, whose entries are
+     * not tagged with it, must not be used any longer.
+     */
     if (cpreg_field_type(ri) == MO_64 &&
         extract64(raw_read(env, ri) ^ value, 48, 16) != 0) {
-        ARMCPU *cpu = env_archcpu(env);
-        tlb_flush(CPU(cpu));
+        CPUState *cs = env_cpu(env);
+
+        if (arm_el_is_aa64(env, 1) && arm_current_el(env) == 1) {
+            uint32_t old = arm_el1_asids(env);
+
+            raw_write(env, ri, value);
+            tlb_switch_asid(cs, ARM_E10_IDXMAP, old, arm_el1_asids(env));
+            return;
+        }
+        tlb_flush(cs);
     }
     raw_write(env, ri, value);
 }
