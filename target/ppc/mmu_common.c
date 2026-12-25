@@ -238,6 +238,10 @@ static int get_bat_6xx_tlb(CPUPPCState *env, hwaddr *raddr, int *prot,
                     (eaddr & 0x0001F000);
                 /* Compute access rights */
                 *prot = ppc_hash32_bat_prot(*BATu, *BATl);
+                if (!ifetch) {
+                    /* No code is fetched through a DBAT. */
+                    *prot &= ~PAGE_EXEC;
+                }
                 if (check_prot_access_type(*prot, access_type)) {
                     qemu_log_mask(CPU_LOG_MMU, "BAT %d match: r " HWADDR_FMT_plx
                                   " prot=%c%c\n", i, *raddr,

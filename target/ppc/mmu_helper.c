@@ -145,29 +145,30 @@ static void booke206_flush_tlb(CPUPPCState *env, int flags,
 
 /*****************************************************************************/
 /* BATs management */
-#if !defined(FLUSH_ALL_TLBS)
-static inline void do_invalidate_BAT(CPUPPCState *env, target_ulong BATu,
-                                     target_ulong mask)
-{
-    CPUState *cs = env_cpu(env);
-    target_ulong base, end, page;
 
-    base = BATu & ~0x0001FFFF;
-    end = base + mask + 0x00020000;
-    if (((end - base) >> TARGET_PAGE_BITS) > 1024) {
-        /* Flushing 1024 4K pages is slower than a complete flush */
-        qemu_log_mask(CPU_LOG_MMU, "Flush all BATs\n");
-        tlb_flush(cs);
-        qemu_log_mask(CPU_LOG_MMU, "Flush done\n");
+#if !defined(FLUSH_ALL_TLBS)
+/*
+ * Drop the TLB entries which a BAT can affect: what it translated, and what
+ * the page table translated while the BAT did not hide that.
+ */
+static void do_invalidate_BAT(CPUPPCState *env, target_ulong BATu, bool data)
+{
+    target_ulong base = BATu & ~0x0001FFFF;
+    target_ulong len = ((BATu << 15) & 0x0FFE0000UL) + 0x00020000;
+
+    /* Without Vs and Vp it matches nothing. */
+    if (!(BATu & 0x3)) {
         return;
     }
     qemu_log_mask(CPU_LOG_MMU, "Flush BAT from " TARGET_FMT_lx
-                  " to " TARGET_FMT_lx " (" TARGET_FMT_lx ")\n",
-                  base, end, mask);
-    for (page = base; page != end; page += TARGET_PAGE_SIZE) {
-        tlb_flush_page(cs, page);
+                  " length " TARGET_FMT_lx "\n", base, len);
+    if (data) {
+        tlb_flush_data_range_by_mmuidx(env_cpu(env), base, len,
+                                       PPC_TRANSLATED_MMUIDX_BITS, 32);
+    } else {
+        tlb_flush_range_by_mmuidx(env_cpu(env), base, len,
+                                  PPC_TRANSLATED_MMUIDX_BITS, 32);
     }
-    qemu_log_mask(CPU_LOG_MMU, "Flush done\n");
 }
 #endif
 
@@ -179,70 +180,63 @@ static inline void dump_store_bat(CPUPPCState *env, char ID, int ul, int nr,
                   value, env->nip);
 }
 
+static void store_batu(CPUPPCState *env, target_ulong BAT[2][8], uint32_t nr,
+                       target_ulong value, bool data)
+{
+    target_ulong mask = (value << 15) & 0x0FFE0000UL;
+
+    if (BAT[0][nr] == value) {
+        return;
+    }
+#if !defined(FLUSH_ALL_TLBS)
+    do_invalidate_BAT(env, BAT[0][nr], data);
+#endif
+    /* When storing upper BAT, mask BEPI and BRPN */
+    BAT[0][nr] = (value & 0x00001FFFUL) | (value & ~0x0001FFFFUL & ~mask);
+    BAT[1][nr] = (BAT[1][nr] & 0x0000007B) | (BAT[1][nr] & ~0x0001FFFF & ~mask);
+#if !defined(FLUSH_ALL_TLBS)
+    do_invalidate_BAT(env, BAT[0][nr], data);
+#else
+    tlb_flush(env_cpu(env));
+#endif
+}
+
+static void store_batl(CPUPPCState *env, target_ulong BAT[2][8], uint32_t nr,
+                       target_ulong value, bool data)
+{
+    if (BAT[1][nr] == value) {
+        return;
+    }
+    BAT[1][nr] = value;
+#if !defined(FLUSH_ALL_TLBS)
+    do_invalidate_BAT(env, BAT[0][nr], data);
+#else
+    tlb_flush(env_cpu(env));
+#endif
+}
+
 void HELPER(store_ibatu)(CPUPPCState *env, uint32_t nr, target_ulong value)
 {
-    target_ulong mask;
-
     dump_store_bat(env, 'I', 0, nr, value);
-    if (env->IBAT[0][nr] != value) {
-        mask = (value << 15) & 0x0FFE0000UL;
-#if !defined(FLUSH_ALL_TLBS)
-        do_invalidate_BAT(env, env->IBAT[0][nr], mask);
-#endif
-        /*
-         * When storing valid upper BAT, mask BEPI and BRPN and
-         * invalidate all TLBs covered by this BAT
-         */
-        mask = (value << 15) & 0x0FFE0000UL;
-        env->IBAT[0][nr] = (value & 0x00001FFFUL) |
-            (value & ~0x0001FFFFUL & ~mask);
-        env->IBAT[1][nr] = (env->IBAT[1][nr] & 0x0000007B) |
-            (env->IBAT[1][nr] & ~0x0001FFFF & ~mask);
-#if !defined(FLUSH_ALL_TLBS)
-        do_invalidate_BAT(env, env->IBAT[0][nr], mask);
-#else
-        tlb_flush(env_cpu(env));
-#endif
-    }
+    store_batu(env, env->IBAT, nr, value, false);
 }
 
 void HELPER(store_ibatl)(CPUPPCState *env, uint32_t nr, target_ulong value)
 {
     dump_store_bat(env, 'I', 1, nr, value);
-    env->IBAT[1][nr] = value;
+    store_batl(env, env->IBAT, nr, value, false);
 }
 
 void HELPER(store_dbatu)(CPUPPCState *env, uint32_t nr, target_ulong value)
 {
-    target_ulong mask;
-
     dump_store_bat(env, 'D', 0, nr, value);
-    if (env->DBAT[0][nr] != value) {
-        /*
-         * When storing valid upper BAT, mask BEPI and BRPN and
-         * invalidate all TLBs covered by this BAT
-         */
-        mask = (value << 15) & 0x0FFE0000UL;
-#if !defined(FLUSH_ALL_TLBS)
-        do_invalidate_BAT(env, env->DBAT[0][nr], mask);
-#endif
-        mask = (value << 15) & 0x0FFE0000UL;
-        env->DBAT[0][nr] = (value & 0x00001FFFUL) |
-            (value & ~0x0001FFFFUL & ~mask);
-        env->DBAT[1][nr] = (env->DBAT[1][nr] & 0x0000007B) |
-            (env->DBAT[1][nr] & ~0x0001FFFF & ~mask);
-#if !defined(FLUSH_ALL_TLBS)
-        do_invalidate_BAT(env, env->DBAT[0][nr], mask);
-#else
-        tlb_flush(env_cpu(env));
-#endif
-    }
+    store_batu(env, env->DBAT, nr, value, true);
 }
 
 void HELPER(store_dbatl)(CPUPPCState *env, uint32_t nr, target_ulong value)
 {
     dump_store_bat(env, 'D', 1, nr, value);
-    env->DBAT[1][nr] = value;
+    store_batl(env, env->DBAT, nr, value, true);
 }
 
 /*****************************************************************************/
