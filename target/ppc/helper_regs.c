@@ -418,22 +418,103 @@ void store_40x_sler(CPUPPCState *env, uint32_t val)
     env->spr[SPR_405_SLER] = val;
 }
 
+static void do_tlbie_pages(CPUState *cs, run_on_cpu_data data)
+{
+    g_autofree target_ulong *pages = data.host_ptr;
+
+    for (int i = 0; i < PPC_TLBIE_PAGES && pages[i] != -1; i++) {
+        tlb_flush_page_bits_by_mmuidx(cs, pages[i],
+                                      PPC_TRANSLATED_MMUIDX_BITS, 28);
+    }
+}
+
+static void do_tlbie_wait(CPUState *cs, run_on_cpu_data data)
+{
+}
+
+/*
+ * The TLB of a 32-bit hash MMU is tagged with VSIDs: a write to a segment
+ * register invalidates nothing, and an OS may change them whenever it enters
+ * or leaves the kernel.  QEMU's TLB has one entry for an effective address, and
+ * so it keeps one for each of the last few sets of segment registers.
+ *
+ * Until the switch, at the next context synchronizing event, new entries get
+ * into the old TLB.  If one is for a segment register which has changed, this
+ * TLB belongs to no set, and is not kept.
+ */
+static void hash32_switch_srs(CPUPPCState *env)
+{
+    uint32_t sr[16];
+
+    QEMU_BUILD_BUG_ON(sizeof(sr) > TLB_CONTEXT_KEY_SIZE);
+    for (int i = 0; i < 16; i++) {
+        sr[i] = env->sr[i];
+    }
+    if (env->sr_tlb_mixed || memcmp(sr, env->sr_tlb, sizeof(sr))) {
+        tlb_switch_context(env_cpu(env), PPC_TRANSLATED_MMUIDX_BITS,
+                           env->sr_tlb_mixed ? NULL : env->sr_tlb,
+                           sr, sizeof(sr));
+        memcpy(env->sr_tlb, sr, sizeof(sr));
+    }
+    env->sr_tlb_mixed = false;
+}
+
+/* After a flush: what gets into the TLB from now on belongs to these. */
+static void hash32_srs_flushed(CPUPPCState *env)
+{
+    env->tlb_need_flush &= ~TLB_NEED_SR_SWITCH;
+    env->tlbie_sets = 0;
+    for (int i = 0; i < 16; i++) {
+        env->sr_tlb[i] = env->sr[i];
+    }
+    env->sr_tlb_mixed = false;
+}
+
 void check_tlb_flush(CPUPPCState *env, bool global)
 {
     CPUState *cs = env_cpu(env);
 
     /* Handle global flushes first */
-    if (global && (env->tlb_need_flush & TLB_NEED_GLOBAL_FLUSH)) {
-        env->tlb_need_flush &= ~TLB_NEED_GLOBAL_FLUSH;
-        env->tlb_need_flush &= ~TLB_NEED_LOCAL_FLUSH;
-        tlb_flush_all_cpus_synced(cs);
-        return;
+    if (global) {
+        bool flush = env->tlb_need_flush & TLB_NEED_GLOBAL_FLUSH;
+        bool pages = env->tlb_need_flush & TLB_NEED_PAGE_FLUSH;
+        CPUState *other;
+
+        env->tlb_need_flush &= ~(TLB_NEED_GLOBAL_FLUSH | TLB_NEED_PAGE_FLUSH);
+        if (flush) {
+            env->nb_tlbie_pages = 0;
+            env->tlb_need_flush &= ~TLB_NEED_LOCAL_FLUSH;
+            tlb_flush_all_cpus_synced(cs);
+            hash32_srs_flushed(env);
+            return;
+        }
+        if (pages && CPU_NEXT(first_cpu)) {
+            CPU_FOREACH(other) {
+                target_ulong *p;
+
+                if (other == cs) {
+                    continue;
+                }
+                p = g_new(target_ulong, PPC_TLBIE_PAGES);
+                memset(p, -1, sizeof(*p) * PPC_TLBIE_PAGES);
+                memcpy(p, env->tlbie_pages,
+                       sizeof(*p) * env->nb_tlbie_pages);
+                async_run_on_cpu(other, do_tlbie_pages, RUN_ON_CPU_HOST_PTR(p));
+            }
+            /* Go on when they are done. */
+            async_safe_run_on_cpu(cs, do_tlbie_wait, RUN_ON_CPU_NULL);
+        }
+        env->nb_tlbie_pages = 0;
     }
 
     /* Then handle local ones */
     if (env->tlb_need_flush & TLB_NEED_LOCAL_FLUSH) {
         env->tlb_need_flush &= ~TLB_NEED_LOCAL_FLUSH;
         tlb_flush(cs);
+        hash32_srs_flushed(env);
+    } else if (env->tlb_need_flush & TLB_NEED_SR_SWITCH) {
+        env->tlb_need_flush &= ~TLB_NEED_SR_SWITCH;
+        hash32_switch_srs(env);
     }
 }
 #endif /* !CONFIG_USER_ONLY */
