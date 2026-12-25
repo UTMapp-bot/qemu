@@ -137,10 +137,6 @@ static void tb_jmp_cache_clear_page(CPUJumpCache *jc, vaddr page_addr)
 {
     int i, i0;
 
-    if (unlikely(!jc)) {
-        return;
-    }
-
     i0 = tb_jmp_cache_hash_page(page_addr);
     for (i = 0; i < TB_JMP_PAGE_SIZE; i++) {
         qatomic_set(&jc->array[i0 + i].tb, NULL);
@@ -638,19 +634,26 @@ static bool tlb_flush_page_locked(CPUTLBDesc *d, CPUTLBDescFast *f, vaddr page)
 /*
  * Discard jump cache entries for any tb which might potentially overlap the
  * flushed pages, which includes the previous; or all, if the entire tlb was
- * flushed, or that takes less time than to clear each entry.
+ * flushed. The pages are those that equal one of the n from addr on in the bits
+ * of mask, which has to have all that tb_jmp_cache_hash_page() depends on.
  */
 static void tb_jmp_cache_flush_pages(CPUJumpCache *jc, vaddr addr, vaddr n,
-                                     bool all)
+                                     vaddr mask, bool all)
 {
-    if (all || n >= TB_JMP_CACHE_SIZE / TB_JMP_PAGE_SIZE) {
-        if (jc) {
-            tb_jmp_cache_clear(jc);
-        }
+    if (unlikely(!jc)) {
         return;
     }
-    for (vaddr i = 0; i <= n; i++) {
-        tb_jmp_cache_clear_page(jc, addr + (i - 1) * TARGET_PAGE_SIZE);
+    addr -= TARGET_PAGE_SIZE;
+    n++;
+    if (all) {
+        tb_jmp_cache_clear(jc);
+    } else if (n > TB_JMP_CACHE_SIZE / TB_JMP_PAGE_SIZE) {
+        /* It takes less time to look at all of them. */
+        tb_jmp_cache_clear_range(jc, addr, n * TARGET_PAGE_SIZE, mask);
+    } else {
+        for (vaddr i = 0; i < n; i++) {
+            tb_jmp_cache_clear_page(jc, addr + i * TARGET_PAGE_SIZE);
+        }
     }
 }
 
@@ -691,7 +694,7 @@ static void tlb_flush_page_by_mmuidx_async_0(CPUState *cpu,
     }
     qemu_spin_unlock(&cpu->neg.tlb.c.lock);
 
-    tb_jmp_cache_flush_pages(cpu->tb_jmp_cache, addr, 1, flush_all);
+    tb_jmp_cache_flush_pages(cpu->tb_jmp_cache, addr, 1, -1, flush_all);
 }
 
 /**
@@ -797,6 +800,30 @@ void tlb_flush_page_all_cpus_synced(CPUState *src, vaddr addr)
     tlb_flush_page_by_mmuidx_all_cpus_synced(src, addr, ALL_MMUIDX_BITS);
 }
 
+/* Whether tlb_mmu_resize_locked() would make it larger. */
+static bool tlb_too_full(const CPUTLBDesc *desc, CPUTLBDescFast *fast)
+{
+    size_t n = tlb_n_entries(fast);
+
+    return desc->n_used_entries > n / 4 * 3 && n < 1 << CPU_TLB_DYN_MAX_BITS;
+}
+
+/* Whether the page of an entry is in a range, as far as the bits of mask go. */
+static bool tlb_entry_in_range(const CPUTLBEntry *te, vaddr addr, vaddr len,
+                               vaddr mask)
+{
+    vaddr page = te->addr_read;
+
+    if (page == -1) {
+        page = tlb_addr_write(te);
+    }
+    if (page == -1) {
+        page = te->addr_code;
+    }
+    return page != -1 &&
+           (((page & TARGET_PAGE_MASK) - addr) & mask) < len;
+}
+
 /* Return true if the entire tlb was flushed. */
 static bool tlb_flush_range_locked(CPUTLBDesc *d, CPUTLBDescFast *f,
                                    vaddr addr, vaddr len,
@@ -805,21 +832,9 @@ static bool tlb_flush_range_locked(CPUTLBDesc *d, CPUTLBDescFast *f,
     vaddr mask = MAKE_64BIT_MASK(0, bits);
     vaddr lp_addr = d->large_page_addr;
     vaddr lp_last = ~d->large_page_mask;
-
-    /*
-     * If @bits is smaller than the tlb size, there may be multiple entries
-     * within the TLB; otherwise all addresses that match under @mask hit
-     * the same TLB entry.
-     * TODO: Perhaps allow bits to be a few bits less than the size.
-     * For now, just flush the entire TLB.
-     *
-     * If @len is larger than the tlb size, then it will take longer to
-     * test all of the entries in the TLB than it will to flush it all.
-     */
-    if (mask < f->mask || len > f->mask) {
-        tlb_resize_and_flush_locked(d, f, get_clock_realtime());
-        return true;
-    }
+    size_t n = tlb_n_entries(f);
+    /* With @bits few, more than one entry can match a page: every step-th. */
+    size_t step = MIN(mask >> TARGET_PAGE_BITS, n - 1) + 1;
 
     /*
      * Check if we need to flush due to large pages: if the range starts in
@@ -832,12 +847,39 @@ static bool tlb_flush_range_locked(CPUTLBDesc *d, CPUTLBDescFast *f,
         return true;
     }
 
+    /*
+     * This is also the time to make it larger: a guest that only flushes
+     * ranges would keep one that is too small.
+     */
+    if (tlb_too_full(d, f)) {
+        tlb_resize_and_flush_locked(d, f, get_clock_realtime());
+        return true;
+    }
+
+    /* With more pages than entries, it takes less time to look at them all. */
+    if (len >> TARGET_PAGE_BITS >= step) {
+        for (size_t i = 0; i < n; i++) {
+            if (tlb_entry_in_range(&f->table[i], addr, len, mask)) {
+                memset(&f->table[i], -1, sizeof(f->table[i]));
+                d->n_used_entries--;
+            }
+        }
+        for (size_t i = 0; i < CPU_VTLB_SIZE; i++) {
+            if (tlb_entry_in_range(&d->vtable[i], addr, len, mask)) {
+                memset(&d->vtable[i], -1, sizeof(d->vtable[i]));
+            }
+        }
+        return false;
+    }
+
     for (vaddr i = 0; i < len; i += TARGET_PAGE_SIZE) {
         vaddr page = addr + i;
-        CPUTLBEntry *entry = tlb_fast_entry(f, page);
 
-        if (tlb_flush_entry_mask_locked(entry, page, mask)) {
-            d->n_used_entries--;
+        for (size_t j = (page >> TARGET_PAGE_BITS) & (step - 1); j < n;
+             j += step) {
+            if (tlb_flush_entry_mask_locked(&f->table[j], page, mask)) {
+                d->n_used_entries--;
+            }
         }
         tlb_flush_vtlb_page_mask_locked(d, page, mask);
     }
@@ -870,7 +912,8 @@ static void tlb_flush_range_by_mmuidx_async_0(CPUState *cpu,
     qemu_spin_unlock(&cpu->neg.tlb.c.lock);
 
     tb_jmp_cache_flush_pages(cpu->tb_jmp_cache, d.addr,
-                             d.len / TARGET_PAGE_SIZE, flush_all);
+                             d.len / TARGET_PAGE_SIZE,
+                             MAKE_64BIT_MASK(0, d.bits), flush_all);
 }
 
 static void tlb_flush_range_by_mmuidx_async_1(CPUState *cpu,
@@ -1124,7 +1167,8 @@ static bool tlb_context_catch_up_locked(CPUTLBContexts *c, CPUTLBContext *ctx)
             }
         }
         tb_jmp_cache_flush_pages(ctx->jc, flush->addr,
-                                 flush->len / TARGET_PAGE_SIZE, all);
+                                 flush->len / TARGET_PAGE_SIZE,
+                                 MAKE_64BIT_MASK(0, flush->bits), all);
     }
     if (ctx->clean_start != ctx->clean_end) {
         for (MMUIdxMap work = ctx->dirty; work; work &= work - 1) {
@@ -1135,14 +1179,6 @@ static bool tlb_context_catch_up_locked(CPUTLBContexts *c, CPUTLBContext *ctx)
         }
     }
     return true;
-}
-
-/* Whether tlb_mmu_resize_locked() would make it larger. */
-static bool tlb_too_full(const CPUTLBDesc *desc, CPUTLBDescFast *fast)
-{
-    size_t n = tlb_n_entries(fast);
-
-    return desc->n_used_entries > n / 4 * 3 && n < 1 << CPU_TLB_DYN_MAX_BITS;
 }
 
 void tlb_switch_asid(CPUState *cpu, MMUIdxMap idxmap, uint32_t old,

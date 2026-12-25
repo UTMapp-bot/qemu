@@ -89,6 +89,26 @@ static inline void tb_jmp_cache_insert(CPUJumpCache *jc, uint32_t h,
     qatomic_set(&jc->array[h].tb, tb);
 }
 
+/*
+ * Remove what is for a pc that equals one of the @len bytes from @addr on in
+ * the bits of @mask.
+ */
+static inline void tb_jmp_cache_clear_range(CPUJumpCache *jc, vaddr addr,
+                                            vaddr len, vaddr mask)
+{
+    for (int w = 0; w < ARRAY_SIZE(jc->used); w++) {
+        for (uint64_t used = jc->used[w]; used; used &= used - 1) {
+            int first = (w * 64 + ctz64(used)) * TB_JMP_CACHE_GROUP;
+
+            for (int i = first; i < first + TB_JMP_CACHE_GROUP; i++) {
+                if (((jc->array[i].pc - addr) & mask) < len) {
+                    qatomic_set(&jc->array[i].tb, NULL);
+                }
+            }
+        }
+    }
+}
+
 /* Remove everything. */
 static inline void tb_jmp_cache_clear(CPUJumpCache *jc)
 {
