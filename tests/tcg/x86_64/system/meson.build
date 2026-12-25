@@ -54,7 +54,7 @@ tests += {
 if get_option('tcg_threaded_interpreter')
   rcg_gen = files('../../../../target/i386/tcg/rcg-gen.py')
   rcg_deps = [files('rcg-test.h'),
-              rcg_modules]
+              files('../../multiarch/system/rcg-common.h'), rcg_modules]
   rcg_cases = {}
   foreach name, cases : {'rcg-insns': 'insns',
                          'rcg-random': 'insns',
@@ -79,7 +79,7 @@ if get_option('tcg_threaded_interpreter')
   # CR4.OSXSAVE.
   rcg_cpu = ['-cpu', 'qemu64,+xsave,+xsaveopt,+avx,+ssse3,+sse4.1,+avx2,' +
                      '+adx,+bmi1,+bmi2,+abm,+fma,+movbe']
-  prog_rcg_diff = find_program('./rcg-diff.sh')
+  prog_rcg_diff = find_program('../../scripts/rcg-diff.sh')
 
   # Each also runs with the gadgets for hosts without LRCPC or LSE2.
   foreach suffix, accel : {'': 'tcg', '-plain': 'tcg,tcti-ordered=off'}
