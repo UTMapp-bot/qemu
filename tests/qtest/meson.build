@@ -387,6 +387,9 @@ endif
 if host_os != 'windows'
   qos_test_ss.add(files('e1000e-test.c'))
 endif
+if host_os == 'darwin'
+  qos_test_ss.add(files('virtio-fs-test.c'))
+endif
 if have_virtfs
   qos_test_ss.add(files('virtio-9p-test.c'))
   qos_test_ss.add(files('virtio-9p-race-test.c'))
