@@ -306,6 +306,67 @@ static inline void rcg_gen_join(TCGOp *prev, const RCGGadget *g,
     trace_rcg_insn(pc, g->gadget);
 }
 
+/* Two gadgets, and the one that does what both do: see Pair in rcg.py. */
+typedef struct RCGPair {
+    const void *first, *second, *both;
+} RCGPair;
+
+static inline guint rcg_pair_hash(gconstpointer p)
+{
+    const RCGPair *pair = p;
+
+    return ((uintptr_t)pair->first >> 2) * 31 + ((uintptr_t)pair->second >> 2);
+}
+
+static inline gboolean rcg_pair_equal(gconstpointer a, gconstpointer b)
+{
+    const RCGPair *x = a, *y = b;
+
+    return x->first == y->first && x->second == y->second;
+}
+
+/* What rcg_gen_pair() finds the @nb pairs of @table, rcg_pairs[], in. */
+static inline GHashTable *rcg_pairs_init(const RCGPair *table, unsigned nb)
+{
+    GHashTable *pairs = g_hash_table_new(rcg_pair_hash, rcg_pair_equal);
+
+    for (unsigned i = 0; i < nb; i++) {
+        g_hash_table_add(pairs, (gpointer)&table[i]);
+    }
+    return pairs;
+}
+
+/*
+ * As rcg_gen_ordered(), for the instruction that starts at @insn_start. If
+ * one of @pairs is the gadget before it and @g, that takes the place of both.
+ */
+static inline void rcg_gen_pair(GHashTable *pairs, TCGOp *insn_start,
+                                const RCGGadget *g, const RCGInsn *r, vaddr pc)
+{
+    TCGOp *prev = rcg_prev_op(insn_start);
+    const RCGPair *pair = NULL;
+
+    if (prev) {
+        RCGPair key = { tcg_rich_gadget(prev), g->gadget };
+
+        pair = g_hash_table_lookup(pairs, &key);
+    }
+    if (pair) {
+        uint64_t words[RCG_MAX_WORDS];
+        unsigned nb = rcg_pack_words(g, r, words);
+
+        g_assert(!r->raises && !r->has_table);
+        tcg_gen_rich_pair(prev, insn_start, pair->both, words, nb,
+                          g->access & (RCG_LOAD | RCG_STORE)
+                          ? TCG_RICH_MAY_FAULT : 0,
+                          (TCGTemp **)r->outs, r->nb_outs,
+                          (TCGTemp **)r->ins, r->nb_ins);
+        trace_rcg_insn(pc, pair->both);
+    } else {
+        rcg_gen_ordered(g, r, pc);
+    }
+}
+
 /* The same if the second instruction branches, as for rcg_gen_br(). */
 static inline void rcg_gen_br_join(TCGOp *prev, const RCGGadget *g,
                                    const RCGInsn *r, TCGLabel *label,
