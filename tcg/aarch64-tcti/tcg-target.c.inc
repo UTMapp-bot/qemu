@@ -202,12 +202,38 @@ static void tcg_out_immediate(TCGContext *s, tcg_target_ulong v)
     tcg_out64(s, v);
 }
 
+/*
+ * Where a goto_tb to the stream at addr continues: past the exit check a TB
+ * starts with, if it has one, as the goto_tb gadgets make the check
+ * themselves. The check is two stream words: a tb_exit_check gadget and its
+ * branch target. Anything else, such as a TB without the check or a jump's
+ * exit_tb, runs from the start.
+ */
+static uintptr_t tcti_goto_tb_entry(uintptr_t addr)
+{
+    const uint64_t *stream = (const uint64_t *)addr;
+
+    if (stream[0] == (uintptr_t)gadget_tb_exit_check) {
+        return addr + TCTI_EXIT_CHECK_SIZE;
+    }
+    return addr;
+}
+
+/*
+ * Whether the TB being translated starts with tb_exit_check: whether it
+ * makes gen_tb_start()'s exit check and counts no instructions.
+ */
+static bool tcti_tb_has_exit_check(TCGContext *s)
+{
+    return s->exitreq_label && !(s->gen_tb->cflags & CF_USE_ICOUNT);
+}
+
 void tb_target_set_jmp_target(const TranslationBlock *tb, int n,
                               uintptr_t jmp_rx, uintptr_t jmp_rw)
 {
     /* Get a pointer to our immediate, which exists after a single pointer. */
     uintptr_t immediate_addr = jmp_rw;
-    uintptr_t addr = tb->jmp_target_addr[n];
+    uintptr_t addr = tcti_goto_tb_entry(tb->jmp_target_addr[n]);
 
     /* Patch it to be match our target address. */
     qatomic_set((uint64_t *)immediate_addr, addr);
@@ -343,6 +369,27 @@ static void tcg_out_movr(TCGContext *s, TCGType ext, TCGReg rd, TCGReg rm)
 }
 
 
+static void tcti_note_env_arg(TCGContext *s, tcg_insn_unit *start,
+                              TCGReg reg, intptr_t offset);
+static void tcti_rewind(TCGContext *s, tcg_insn_unit *to);
+
+/*
+ * Whether a label is bound in (start, end]: a fusion that rewinds to start
+ * would leave a branch to it pointing into the fused gadget's stream.
+ */
+static bool tcti_label_within(TCGContext *s, const tcg_insn_unit *start,
+                              const tcg_insn_unit *end)
+{
+    TCGLabel *l;
+
+    QSIMPLEQ_FOREACH(l, &s->labels, next) {
+        if (l->has_value && l->u.value_ptr > start && l->u.value_ptr <= end) {
+            return true;
+        }
+    }
+    return false;
+}
+
 static bool tcg_out_mov(TCGContext *s, TCGType type, TCGReg ret, TCGReg arg)
 {
     TCGReg w_ret = (ret - TCG_REG_V16);
@@ -358,7 +405,12 @@ static bool tcg_out_mov(TCGContext *s, TCGType type, TCGReg ret, TCGReg arg)
 
         // If this is a GP to GP register mov, issue our standard MOV.
         if (ret < 32 && arg < 32) {
+            tcg_insn_unit *start = s->code_ptr;
+
             tcg_out_movr(s, type, ret, arg);
+            if (type == TCG_TYPE_I64 && arg == TCG_AREG0) {
+                tcti_note_env_arg(s, start, ret, 0);
+            }
             break;
         } 
         // If this is a vector register to GP, issue a UMOV.
@@ -394,7 +446,33 @@ static bool tcg_out_mov(TCGContext *s, TCGType type, TCGReg ret, TCGReg arg)
 
 
 
+/*
+ * The last 32-bit constant put in a register, so that a store of it to env
+ * straight after can join it in an sti32_env gadget. Per thread, as
+ * translation is.
+ */
+static __thread struct {
+    tcg_insn_unit *start, *end;
+    TCGReg reg;
+    uint32_t value;
+} tcti_last_movi32;
+
+static void tcg_out_movi_i32_gadget(TCGContext *s, TCGReg t0,
+                                    tcg_target_long arg);
+
 static void tcg_out_movi_i32(TCGContext *s, TCGReg t0, tcg_target_long arg)
+{
+    tcg_insn_unit *start = s->code_ptr;
+
+    tcg_out_movi_i32_gadget(s, t0, arg);
+    tcti_last_movi32.start = start;
+    tcti_last_movi32.end = s->code_ptr;
+    tcti_last_movi32.reg = t0;
+    tcti_last_movi32.value = arg;
+}
+
+static void tcg_out_movi_i32_gadget(TCGContext *s, TCGReg t0,
+                                    tcg_target_long arg)
 {
     bool is_negative = (arg < 0);
 
@@ -515,12 +593,58 @@ static void tcg_out_addi_ptr(TCGContext *s, TCGReg rd, TCGReg rs,
     g_assert_not_reached();
 }
 
+/*
+ * The gadgets just emitted that set an argument register to env plus a
+ * constant (a mov from env, or an addi to it), for tcg_out_call() to fold
+ * into a call_envN gadget. Each entry is contiguous with the one before;
+ * anything else emitted in between restarts the log. Per thread, as
+ * translation is.
+ */
+#define TCTI_ENV_ARGS 8
+
+static __thread struct {
+    int n;
+    struct {
+        tcg_insn_unit *start, *end;
+        TCGReg reg;
+        intptr_t offset;
+    } e[TCTI_ENV_ARGS];
+} tcti_env_args;
+
+static void tcti_note_env_arg(TCGContext *s, tcg_insn_unit *start,
+                              TCGReg reg, intptr_t offset)
+{
+    int n = tcti_env_args.n;
+
+    if (reg >= TCTI_ENV_ARGS) {
+        tcti_env_args.n = 0;
+        return;
+    }
+    if (n == 0 || tcti_env_args.e[n - 1].end != start || n == TCTI_ENV_ARGS) {
+        n = 0;
+    }
+    tcti_env_args.e[n].start = start;
+    tcti_env_args.e[n].end = s->code_ptr;
+    tcti_env_args.e[n].reg = reg;
+    tcti_env_args.e[n].offset = offset;
+    tcti_env_args.n = n + 1;
+}
+
+static const void *const tcti_call_env[TCTI_ENV_ARGS] = {
+    gadget_call_env0, gadget_call_env1, gadget_call_env2, gadget_call_env3,
+    gadget_call_env4, gadget_call_env5, gadget_call_env6, gadget_call_env7,
+};
+
 /**
  * Generate a CALL.
  */
 static void tcg_out_call(TCGContext *s, const tcg_insn_unit *func,
                          const TCGHelperInfo *info)
 {
+    int n = tcti_env_args.n, first = -1, top = -1;
+    intptr_t offset[TCTI_ENV_ARGS];
+    unsigned seen = 0;
+
     /*
      * The gadget calls the helper on the host stack, so it would not find
      * arguments that TCG puts on ours.
@@ -530,8 +654,250 @@ static void tcg_out_call(TCGContext *s, const tcg_insn_unit *func,
                          ARRAY_SIZE(tcg_target_call_iarg_regs));
     }
 
+    /*
+     * Walk back over the env-argument gadgets directly before this call,
+     * for the longest run that sets exactly R0..Rtop, each once. The fused
+     * gadget does the same writes, so folding them changes nothing else.
+     */
+    if (n && tcti_env_args.e[n - 1].end == s->code_ptr) {
+        for (int i = n - 1; i >= 0; i--) {
+            unsigned bit = 1u << tcti_env_args.e[i].reg;
+
+            if ((seen & bit) ||
+                (i < n - 1 &&
+                 tcti_env_args.e[i].end != tcti_env_args.e[i + 1].start)) {
+                break;
+            }
+            seen |= bit;
+            offset[tcti_env_args.e[i].reg] = tcti_env_args.e[i].offset;
+            if ((seen & (seen + 1)) == 0) {
+                first = i;
+                top = ctz32(~seen) - 1;
+            }
+        }
+    }
+    tcti_env_args.n = 0;
+
+    if (first >= 0 &&
+        tcti_label_within(s, tcti_env_args.e[first].start, s->code_ptr)) {
+        first = -1;
+    }
+
+    if (first >= 0) {
+        tcti_rewind(s, tcti_env_args.e[first].start);
+        tcg_out_gadget(s, tcti_call_env[top]);
+        tcg_out64(s, (uintptr_t)func);
+        for (int r = 0; r <= top; r++) {
+            tcg_out64(s, offset[r]);
+        }
+        return;
+    }
+
     tcg_out_gadget(s, gadget_call);
     tcg_out64(s, (uintptr_t)func);
+}
+
+/*
+ * The last 64-bit load or store between a register and env emitted, so that
+ * the next one, to the slot beside it, can join it in an ldp_env or stp_env
+ * gadget: guest registers are adjacent in env, and are synced and reloaded
+ * in runs. Per thread, as translation is.
+ */
+static __thread struct {
+    tcg_insn_unit *start, *end;
+    TCGReg reg;
+    intptr_t offset;
+    bool is_st;
+} tcti_last_env_ldst64;
+
+/*
+ * A 64-bit load from env that an add or and of an immediate directly
+ * followed: if the result is stored straight back to the same slot, the
+ * three become one addi_env or andi_env gadget. Per thread, as translation is.
+ */
+static __thread struct {
+    tcg_insn_unit *start, *end;
+    const void *(*gadgets)[TCG_TARGET_GP_REGS];
+    TCGReg dst, src;
+    intptr_t offset;
+    tcg_target_long imm;
+} tcti_env_rmw;
+
+/*
+ * Called after an i64 op dst = src op imm, emitted from start. The load just
+ * before it, if any, joins it at once, as an ld_addi_env or ld_andi_env; a
+ * store back to the same slot can then join both (tcti_out_env_ldst64()).
+ */
+static void tcti_note_env_rmw(TCGContext *s, tcg_insn_unit *start,
+                              const void *(*gadgets)[TCG_TARGET_GP_REGS],
+                              TCGReg dst, TCGReg src, tcg_target_long imm)
+{
+    typeof(tcti_last_env_ldst64) *ld = &tcti_last_env_ldst64;
+
+    tcti_env_rmw.end = NULL;
+    if (ld->end == start && !ld->is_st && ld->reg == src) {
+        tcg_insn_unit *ld_start = ld->start;
+        intptr_t offset = ld->offset;
+        const void *(*ld_op)[TCG_TARGET_GP_REGS] = gadget_ld_andi_env;
+
+        if (gadgets == gadget_addi_env) {
+            ld_op = gadget_ld_addi_env;
+        }
+        if (!tcti_label_within(s, ld_start, start)) {
+            tcti_rewind(s, ld_start);
+            tcg_out_gadget(s, ld_op[dst][src]);
+            tcg_out64(s, offset);
+            tcg_out64(s, imm);
+        }
+        tcti_env_rmw.start = ld_start;
+        tcti_env_rmw.end = s->code_ptr;
+        tcti_env_rmw.gadgets = gadgets;
+        tcti_env_rmw.dst = dst;
+        tcti_env_rmw.src = src;
+        tcti_env_rmw.offset = offset;
+        tcti_env_rmw.imm = imm;
+    }
+}
+
+/* The last zero put in a whole vector register, for tcg_out_vec_op(). */
+static __thread struct {
+    tcg_insn_unit *start, *end;
+    TCGReg reg;
+} tcti_last_zero_q;
+
+static void set_temp_val_nonreg(TCGContext *s, TCGTemp *ts, TCGTempVal type);
+
+/*
+ * Whether a store may go without the zero just put in reg: TCG has freed reg
+ * (the zero dies at the store), or reg holds TCG's zero constant, which goes
+ * back to being a constant, put in a register again where next used.
+ */
+static bool tcti_drop_zero_q(TCGContext *s, TCGReg reg)
+{
+    TCGTemp *ts = s->reg_to_temp[reg];
+
+    if (ts == NULL) {
+        return true;
+    }
+    if (ts->kind == TEMP_CONST && ts->val == 0) {
+        set_temp_val_nonreg(s, ts, TEMP_VAL_CONST);
+        return true;
+    }
+    return false;
+}
+
+/* The last addi_env emitted, for tcg_out_goto_tb() to join. */
+static __thread struct {
+    tcg_insn_unit *start, *end;
+    intptr_t offset;
+    tcg_target_long imm;
+} tcti_last_addi_env;
+
+/*
+ * The last 32-bit constant stored to env, x86's cc_op as a TB leaves, for
+ * tcg_out_goto_tb() to join with an addi_env after it. word is sti32_env's
+ * stream word.
+ */
+static __thread struct {
+    tcg_insn_unit *start, *end;
+    uint64_t word;
+} tcti_last_sti32;
+
+/* Forget all of the above but tcti_last_sti32, so that nothing joins them. */
+static void tcti_forget_notes(void)
+{
+    tcti_env_args.n = 0;
+    tcti_last_env_ldst64.end = NULL;
+    tcti_env_rmw.end = NULL;
+    tcti_last_movi32.end = NULL;
+    tcti_last_addi_env.end = NULL;
+    tcti_last_zero_q.end = NULL;
+}
+
+/*
+ * Every fusion moves code_ptr back to the start of what it replaces. A note
+ * of something emitted before could then match code_ptr by chance, so each
+ * rewind forgets them all; fusing is never needed for correctness. A 32-bit
+ * constant stored just before the rewound code stays: what it notes is
+ * untouched, and the addi_env that a goto_tb joins it with is itself made
+ * by rewinding.
+ */
+static void tcti_rewind(TCGContext *s, tcg_insn_unit *to)
+{
+    if (tcti_last_sti32.end != to) {
+        tcti_last_sti32.end = NULL;
+    }
+    s->code_ptr = to;
+    tcti_forget_notes();
+}
+
+/*
+ * Write sti32_env's stream word, for a store of a 32-bit constant to env
+ * whose gadget was emitted from start, and note the store.
+ */
+static void tcti_note_sti32(TCGContext *s, tcg_insn_unit *start, uint64_t word)
+{
+    tcg_out64(s, word);
+    tcti_last_sti32.start = start;
+    tcti_last_sti32.end = s->code_ptr;
+    tcti_last_sti32.word = word;
+}
+
+/*
+ * Emit a 64-bit load or store of reg at env + offset, joining it to the one
+ * just before if that was the same kind to the neighbouring slot.
+ */
+static void tcti_out_env_ldst64(TCGContext *s, bool is_st, TCGReg reg,
+                                intptr_t offset)
+{
+    typeof(tcti_last_env_ldst64) *last = &tcti_last_env_ldst64;
+    typeof(tcti_env_rmw) *rmw = &tcti_env_rmw;
+    tcg_insn_unit *start = s->code_ptr;
+
+    if (is_st && rmw->end == s->code_ptr && rmw->dst == reg &&
+        rmw->offset == offset &&
+        !tcti_label_within(s, rmw->start, s->code_ptr)) {
+        TCGReg dst = rmw->dst, src = rmw->src;
+        const void *(*gadgets)[TCG_TARGET_GP_REGS] = rmw->gadgets;
+        tcg_target_long imm = rmw->imm;
+        tcg_insn_unit *rmw_start = rmw->start;
+
+        tcti_rewind(s, rmw_start);
+        tcg_out_gadget(s, gadgets[dst][src]);
+        tcg_out64(s, offset);
+        tcg_out64(s, imm);
+        if (gadgets == gadget_addi_env) {
+            tcti_last_addi_env.start = rmw_start;
+            tcti_last_addi_env.end = s->code_ptr;
+            tcti_last_addi_env.offset = offset;
+            tcti_last_addi_env.imm = imm;
+        }
+        return;
+    }
+    if (last->end == s->code_ptr && last->is_st == is_st &&
+        (last->offset + 8 == offset || offset + 8 == last->offset) &&
+        (is_st || last->reg != reg) &&
+        !tcti_label_within(s, last->start, s->code_ptr)) {
+        bool up = last->offset < offset;
+        TCGReg lo = up ? last->reg : reg, hi = up ? reg : last->reg;
+        intptr_t lo_offset = up ? last->offset : offset;
+
+        tcti_rewind(s, last->start);    /* and a pair takes no third */
+        tcg_out_gadget(s, (is_st ? gadget_stp_env : gadget_ldp_env)[lo][hi]);
+        tcg_out64(s, lo_offset);
+        return;
+    }
+    /* tcg_out_ldst_gadget() pastes the gadget's name: one call each. */
+    if (is_st) {
+        tcg_out_ldst_gadget(s, gadget_st_i64, reg, TCG_AREG0, offset);
+    } else {
+        tcg_out_ldst_gadget(s, gadget_ld_i64, reg, TCG_AREG0, offset);
+    }
+    last->start = start;
+    last->end = s->code_ptr;
+    last->reg = reg;
+    last->offset = offset;
+    last->is_st = is_st;
 }
 
 /**
@@ -563,6 +929,10 @@ static void tcg_out_ld(TCGContext *s, TCGType type, TCGReg ret, TCGReg arg1,
         return;
     }
 
+    if (type == TCG_TYPE_I64 && arg1 == TCG_AREG0) {
+        tcti_out_env_ldst64(s, false, ret, arg2);
+        return;
+    }
     if (type == TCG_TYPE_I32) {
         tcg_out_ldst_gadget(s, gadget_ld32u, ret, arg1, arg2);
     } else {
@@ -597,6 +967,22 @@ static void tcg_out_st(TCGContext *s, TCGType type, TCGReg arg, TCGReg arg1,
         return;
     }
 
+    if (type == TCG_TYPE_I64 && arg1 == TCG_AREG0) {
+        tcti_out_env_ldst64(s, true, arg, arg2);
+        return;
+    }
+    if (type == TCG_TYPE_I32 && arg1 == TCG_AREG0 &&
+        tcti_last_movi32.end == s->code_ptr && tcti_last_movi32.reg == arg &&
+        arg2 == (int32_t)arg2 &&
+        !tcti_label_within(s, tcti_last_movi32.start, s->code_ptr)) {
+        uint32_t value = tcti_last_movi32.value;
+        tcg_insn_unit *start = tcti_last_movi32.start;
+
+        tcti_rewind(s, start);
+        tcg_out_unary_gadget(s, gadget_movi_st32_env, arg);
+        tcti_note_sti32(s, start, value | (uint64_t)arg2 << 32);
+        return;
+    }
     if (type == TCG_TYPE_I32) {
         tcg_out_ldst_gadget(s, gadget_st_i32, arg, arg1, arg2);
     } else {
@@ -604,10 +990,28 @@ static void tcg_out_st(TCGContext *s, TCGType type, TCGReg arg, TCGReg arg1,
     }
 }
 
+/* Constants stored to env, as x86's cc_op is when a TB leaves. */
 static inline bool tcg_out_sti(TCGContext *s, TCGType type, TCGArg val,
                                TCGReg base, intptr_t ofs)
 {
-    return false;
+    tcg_insn_unit *start = s->code_ptr;
+
+    if (base != TCG_AREG0 || ofs != (int32_t)ofs) {
+        return false;
+    }
+    switch (type) {
+    case TCG_TYPE_I32:
+        tcg_out_gadget(s, gadget_sti32_env);
+        tcti_note_sti32(s, start, (uint32_t)val | (uint64_t)ofs << 32);
+        return true;
+    case TCG_TYPE_I64:
+        tcg_out_gadget(s, gadget_sti64_env);
+        tcg_out64(s, ofs);
+        tcg_out64(s, val);
+        return true;
+    default:
+        return false;
+    }
 }
 
 static void tcg_out_exit_tb(TCGContext *s, uintptr_t arg)
@@ -619,17 +1023,52 @@ static void tcg_out_exit_tb(TCGContext *s, uintptr_t arg)
 
 static void tcg_out_goto_tb(TCGContext *s, int which)
 {
-    // If we're using a direct jump, we'll emit a "relocation" that can be usd
-    // to patch our gadget stream with the target address, later.
+    typeof(tcti_last_addi_env) *add = &tcti_last_addi_env;
 
-    // Emit our gadget.
-    tcg_out_gadget(s, gadget_br);
+    /*
+     * If we're using a direct jump, we'll emit a "relocation" that can be usd
+     * to patch our gadget stream with the target address, later.
+     */
 
-    // Place our current instruction into our "relocation table", so it can
-    // be patched once we know where the branch will target...
-    set_jmp_insn_offset(s, which);
+    /*
+     * Emit our gadget: as one with the addi_env just before, if there is one,
+     * and with the 32-bit constant stored before that, if there is one.
+     * Registers are all dead here, so a movi_st32_env's write to one can go.
+     */
+    if (add->end == s->code_ptr &&
+        !tcti_label_within(s, add->start, s->code_ptr)) {
+        typeof(tcti_last_sti32) *sti = &tcti_last_sti32;
+        intptr_t offset = add->offset;
+        tcg_target_long imm = add->imm;
 
-    // ... and emit our relocation.
+        if (sti->end == add->start &&
+            !tcti_label_within(s, sti->start, s->code_ptr)) {
+            uint64_t word = sti->word;
+
+            tcti_rewind(s, sti->start);
+            tcg_out_gadget(s, gadget_sti32_addi_env_goto_tb);
+            tcg_out64(s, word);
+        } else {
+            tcti_rewind(s, add->start);
+            tcg_out_gadget(s, gadget_addi_env_goto_tb);
+        }
+        tcg_out64(s, offset);
+        tcg_out64(s, imm);
+    } else {
+        tcg_out_gadget(s, gadget_goto_tb);
+    }
+
+    /*
+     * Place our current instruction into our "relocation table", so it can be
+     * patched once we know where the branch will target...
+     *
+     * tb_target_set_jmp_target patches the word with one 8-byte store, which is
+     * only atomic if it is aligned.
+     */
+    tcg_debug_assert(QEMU_PTR_IS_ALIGNED(s->code_ptr, sizeof(uint64_t)));
+    s->gen_tb->jmp_insn_offset[which] = tcg_current_code_size(s);
+
+    /* ... and emit our relocation. */
     tcg_out64(s, which);
 
     set_jmp_reset_offset(s, which);
@@ -698,18 +1137,37 @@ static void tcg_out_mb(TCGContext *s, unsigned a0)
     static void tgen_ ## op ## i(TCGContext *s, TCGType type, \
                                  TCGReg a0, TCGReg a1, tcg_target_long a2) \
     { \
+        tcg_insn_unit *start = s->code_ptr; \
         if (type == TCG_TYPE_I32) { \
             tcg_out_binary_gadget(s, gadget_ ## gadgeti ## _i32, a0, a1); \
         } else { \
             tcg_out_binary_gadget(s, gadget_ ## gadgeti ## _i64, a0, a1); \
         } \
         tcg_out64(s, a2); \
+        if (type == TCG_TYPE_I64) { \
+            tcti_note_imm_op(s, start, gadget_ ## gadgeti ## _i64, a0, a1, a2); \
+        } \
     } \
     static const TCGOutOpBinary outop_ ## op = { \
         .base.static_constraint = C_O1_I2(r, r, ri), \
         .out_rrr = tgen_ ## op, \
         .out_rri = tgen_ ## op ## i, \
     }
+
+/* Note an i64 op a0 = a1 op a2 emitted from start, for what may join it. */
+static void tcti_note_imm_op(TCGContext *s, tcg_insn_unit *start,
+                             const void *(*gadget)[TCG_TARGET_GP_REGS],
+                             TCGReg a0, TCGReg a1, tcg_target_long a2)
+{
+    if (gadget == gadget_addi_i64) {
+        if (a1 == TCG_AREG0) {
+            tcti_note_env_arg(s, start, a0, a2);
+        }
+        tcti_note_env_rmw(s, start, gadget_addi_env, a0, a1, a2);
+    } else if (gadget == gadget_andi_i64) {
+        tcti_note_env_rmw(s, start, gadget_andi_env, a0, a1, a2);
+    }
+}
 
 TCTI_OUTOP_BINARY_I(add, add, addi);
 TCTI_OUTOP_BINARY(mul,  mul);
@@ -1570,6 +2028,16 @@ static void tcg_out_vec_op(TCGContext *s, TCGOpcode opc, unsigned vecl, unsigned
         break;
 
     case INDEX_op_st_vec:
+        // A zero just put in the register for this store stores without it.
+        if (is_v128 && r1 == TCG_AREG0 && tcti_last_zero_q.reg == r0 &&
+            tcti_last_zero_q.end == s->code_ptr &&
+            !tcti_label_within(s, tcti_last_zero_q.start, s->code_ptr) &&
+            tcti_drop_zero_q(s, r0)) {
+            tcti_rewind(s, tcti_last_zero_q.start);
+            tcg_out_gadget(s, gadget_st_zero_q_env);
+            tcg_out64(s, r2);
+            break;
+        }
         tcg_out_st(s, type, r0, r1, r2);
         break;
 
@@ -1961,11 +2429,19 @@ static bool tcg_out_optimized_dupi_vec(TCGContext *s, TCGType type, unsigned vec
 /* Emits instructions that can load an immediate into a vector. */
 static void tcg_out_dupi_vec(TCGContext *s, TCGType type, unsigned vece, TCGReg rd, int64_t v64)
 {
+    tcg_insn_unit *start = s->code_ptr;
+    TCGReg reg = rd;
+
     // Convert Rd into a simple gadget number.
     rd = rd - (TCG_REG_V16);
 
     // First, try to create an optimized implementation, if possible.
     if (tcg_out_optimized_dupi_vec(s, type, vece, rd, v64)) {
+        if (type == TCG_TYPE_V128 && v64 == 0) {
+            tcti_last_zero_q.start = start;
+            tcti_last_zero_q.end = s->code_ptr;
+            tcti_last_zero_q.reg = reg;
+        }
         return;
     }
 
@@ -2073,9 +2549,53 @@ static void tcg_target_qemu_prologue(TCGContext *s)
     tcg_out_exit_tb(s, 0);
 }
 
+/*
+ * Removes gen_tb_start()'s exit check, the TB's first two ops: a load from
+ * env and a branch to exitreq_label if the value is negative. tb_exit_check
+ * makes the check instead. Only a TB that counts instructions uses the value
+ * after the branch, and it has no tb_exit_check.
+ */
+static void tcti_remove_exit_check_ops(TCGContext *s)
+{
+    TCGOp *ld = QTAILQ_FIRST(&s->ops);
+    TCGOp *br = QTAILQ_NEXT(ld, link);
+
+    g_assert(ld->opc == INDEX_op_ld &&
+             arg_temp(ld->args[1]) == tcgv_ptr_temp(tcg_env) &&
+             (intptr_t)ld->args[2] == TCTI_EXIT_REQUEST_OFS);
+    g_assert(br->opc == INDEX_op_brcond && br->args[0] == ld->args[0] &&
+             arg_label(br->args[3]) == s->exitreq_label);
+    tcg_op_remove(s, br);
+    tcg_op_remove(s, ld);
+}
+
 static void tcg_out_tb_start(TCGContext *s)
 {
-    /* nothing to do */
+    /* Nothing from a previous (or restarted) translation may be fused. */
+    tcti_forget_notes();
+    tcti_last_sti32.end = NULL;
+
+    /*
+     * The exit check, first, so that a goto_tb, which makes the check itself,
+     * can skip the gadget.
+     */
+    g_assert(!s->exitreq_label == !!(s->gen_tb->cflags & CF_NOIRQ));
+    if (tcti_tb_has_exit_check(s)) {
+        tcti_remove_exit_check_ops(s);
+        tcg_out_gadget(s, gadget_tb_exit_check);
+        tcti_out_label(s, s->exitreq_label);
+        tcg_debug_assert(tcg_current_code_size(s) == TCTI_EXIT_CHECK_SIZE);
+    }
+}
+
+/*
+ * Nor across guest instructions: unwinding maps a helper's return address
+ * to the instruction whose code contains it, which a fusion could move.
+ */
+static void tcti_insn_start(TCGContext *s)
+{
+    tcti_forget_notes();
+    tcti_last_sti32.end = NULL;
 }
 
 bool tcg_target_has_memory_bswap(MemOp memop)

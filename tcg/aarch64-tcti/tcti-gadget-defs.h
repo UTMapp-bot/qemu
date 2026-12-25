@@ -42,6 +42,23 @@ QEMU_BUILD_BUG_ON(TCTI_TLB_FAST_OFS(TCTI_TLB_FAST_MMU_INDICES - 1) < -512);
 /* A guest address shifted right by this, and masked, is its entry's offset. */
 #define TCTI_TLB_INDEX_SHIFT (TCTI_TLB_PAGE_BITS - CPU_TLB_ENTRY_BITS)
 
+/*
+ * The word every TB checks at its start, negative when an exit has been
+ * requested: see gen_tb_start(). The goto_tb gadgets and tb_exit_check read
+ * it with LDUR.
+ */
+#define TCTI_EXIT_REQUEST_OFS                                           \
+    ((int)(offsetof(CPUState, neg.icount_decr.u32) - sizeof(CPUState)))
+
+QEMU_BUILD_BUG_ON(TCTI_EXIT_REQUEST_OFS < -256);
+
+/*
+ * The size of the exit check that tcg_out_tb_start() starts a TB with: a
+ * tb_exit_check gadget and its branch target. A goto_tb, which makes the
+ * check itself, skips it.
+ */
+#define TCTI_EXIT_CHECK_SIZE (2 * sizeof(uint64_t))
+
 /* One LDP loads a CPUTLBDescFast's mask and table, in this order. */
 QEMU_BUILD_BUG_ON(offsetof(CPUTLBDescFast, mask) != 0);
 QEMU_BUILD_BUG_ON(offsetof(CPUTLBDescFast, table) != 8);

@@ -604,10 +604,75 @@ simple("call",
     "mov x0, x27"
 )
 
+# A call whose first N+1 arguments are env plus constants -- the pointer
+# arguments of the SSE helpers above all -- computing them itself instead of
+# after a mov and an addi gadget each: the stream holds the function, then
+# the offsets for x0..xN. See tcg_out_call().
+for n in range(8):
+    simple(f"call_env{n}",
+        "ldr x27, [x28], #8",
+        *[line for i in range(n + 1)
+              for line in ("ldr x26, [x28], #8", f"add x{i}, x14, x26")],
+        "str x28, [x25]",
+        *C_CALL_PROLOGUE,
+        "blr x27",
+        "mov x27, x0",
+        *C_CALL_EPILOGUE,
+        "mov x0, x27"
+    )
+
+# The operand of an exit check: the env offset of the word that is negative
+# when an exit has been requested.
+EXIT_OFS_OPERAND = '[exit_ofs] "i" (TCTI_EXIT_REQUEST_OFS)'
+
 # Branch to a given immediate address.
 simple("br",
     # Use our immediate argument as our new bytecode-pointer location.
     "ldr x28, [x28]"
+)
+
+# goto_tb: continue with the stream word's target, which
+# tb_target_set_jmp_target() patches, unless an exit has been requested. Then
+# run the code after the word instead: the TB's exit_tb for this jump, which
+# returns to the main loop. A linked target is entered past its exit check,
+# so every goto_tb makes the check, with a branch: an exit is rarely
+# requested, so the dispatch need not wait for the load.
+GOTO_TB = (
+    "ldr w24, [x14, %[exit_ofs]]",
+    "ldr x27, [x28], #8",
+    "tbnz w24, #31, 1f",
+    "mov x28, x27",
+    "1:",
+)
+
+simple("goto_tb", *GOTO_TB, operands=EXIT_OFS_OPERAND)
+
+# A goto_tb right after an addi_env, as nearly every TB leaves: the guest pc
+# moved on by a constant, then the jump to the next TB, in one gadget. Every
+# register is dead at a goto_tb, so it needs no register variants. The stream
+# holds addi_env's offset and immediate, then goto_tb's target. See
+# tcg_out_goto_tb().
+simple("addi_env_goto_tb",
+    "ldp x26, x27, [x28], #16",
+    "ldr x24, [x14, x26]",
+    "add x24, x24, x27",
+    "str x24, [x14, x26]",
+    *GOTO_TB,
+    operands=EXIT_OFS_OPERAND
+)
+
+# The same with an sti32_env just before, as x86 stores cc_op when a TB
+# leaves: the stream starts with sti32_env's word.
+simple("sti32_addi_env_goto_tb",
+    "ldp x26, x27, [x28], #16",
+    "asr x24, x26, #32",
+    "str w26, [x14, x24]",
+    "ldr x24, [x14, x27]",
+    "ldr x26, [x28], #8",
+    "add x24, x24, x26",
+    "str x24, [x14, x27]",
+    *GOTO_TB,
+    operands=EXIT_OFS_OPERAND
 )
 
 # goto_ptr: continue with the gadget stream whose address is in a register --
@@ -615,6 +680,19 @@ simple("br",
 # that tcg_target_qemu_prologue() emits for when it found none.
 with_d("goto_ptr", "mov x28, Xd")
 
+
+# The exit check that tcg_out_tb_start() starts a TB with: a branch to the
+# stream word's target if an exit has been requested. Its stream holds just
+# the target; tcti_goto_tb_entry() skips both words (TCTI_EXIT_CHECK_SIZE), as
+# a linked goto_tb makes the check itself. The main loop and goto_ptr run it.
+simple("tb_exit_check",
+    "ldr w24, [x14, %[exit_ofs]]",
+    "ldr x27, [x28], #8",
+    "tbz w24, #31, 1f",
+    "mov x28, x27",
+    "1:",
+    operands=EXIT_OFS_OPERAND
+)
 
 # Exit from a translation buffer execution.
 simple("exit_tb",
@@ -766,6 +844,45 @@ ldst_dn("ld16s_i64", "ldrsh Xd, [Xn, x27]")
 ldst_dn("ld32s_i64", "ldrsw Xd, [Xn, x27]")
 
 START_COLLECTION("store")
+
+# Two 64-bit env slots side by side, as one gadget: the guest registers sit
+# next to each other in env, so a TB's syncs and reloads of them come in
+# runs, and so do the halves of a 128-bit value moved to or from an XMM
+# register. The stream holds the offset of the lower slot, Xd's; Xm's is 8
+# above it. See tcg_out_ld() and tcg_out_st(). The loads are two LDRs, as
+# an LDP of one register to both is unpredictable.
+with_pair("stp_env", ('d', 'm'), "ldr x27, [x28], #8", "add x27, x14, x27",
+          "stp Xd, Xm, [x27]")
+with_pair("ldp_env", ('d', 'm'), "ldr x27, [x28], #8", "add x27, x14, x27",
+          "ldr Xd, [x27]", "ldr Xm, [x27, #8]")
+
+# A 64-bit env slot updated by an add or and of an immediate, as one gadget
+# for the load, the op and the store: Xn = the slot, Xd = Xn op imm, Xd back
+# to the slot. Above all this is the guest pc, which a TB moves on by a
+# constant before leaving to another page. The stream holds the offset, then
+# the immediate. See tcg_out_st().
+for op in ("add", "and"):
+    with_pair(f"{op}i_env", ('d', 'n'), "ldp x26, x27, [x28], #16", "ldr Xn, [x14, x26]",
+              f"{op} Xd, Xn, x27", "str Xd, [x14, x26]")
+
+# The same without the store, for when the result goes elsewhere: Xn = the
+# slot (which Xn keeps), Xd = Xn op imm. Above all a guest address, a register
+# plus a displacement. The stream holds the offset, then the immediate. See
+# tcti_note_env_rmw().
+for op in ("add", "and"):
+    with_pair(f"ld_{op}i_env", ('d', 'n'), "ldp x26, x27, [x28], #16",
+              "ldr Xn, [x14, x26]", f"{op} Xd, Xn, x27")
+
+# A constant stored to an env slot: above all x86's cc_op, set as a TB
+# leaves. sti32_env's one stream word holds the constant in its low half and
+# the (signed) offset in its high half; sti64_env's stream holds the offset,
+# then the constant. See tcg_out_sti(). movi_st32_env is the same for a
+# constant that also stays in Xd, joining the movi and the store; see
+# tcg_out_st().
+simple("sti32_env", "ldr x27, [x28], #8", "asr x26, x27, #32", "str w27, [x14, x26]")
+simple("sti64_env", "ldp x26, x27, [x28], #16", "str x27, [x14, x26]")
+with_d("movi_st32_env", "ldr x27, [x28], #8", "asr x26, x27, #32", "mov Wd, w27",
+       "str Wd, [x14, x26]")
 
 # STORE variants.
 ldst_dn("st8",         "strb  Wd, [Xn, x27]")
@@ -1090,6 +1207,11 @@ with_dn("str_s",  "ldr x27, [x28], #8", "str Fd, [Xn, x27]")
 with_dn("str_d",  "ldr x27, [x28], #8", "str Dd, [Xn, x27]")
 with_dn("str_q",  "ldr x27, [x28], #8", "str Qd, [Xn, x27]")
 
+# Sixteen zero bytes stored to env, as x86 clears the upper half of a YMM
+# register after each VEX-encoded SSE op: one gadget for the MOVI of zero
+# and the STR that would store it. The stream holds the offset. See
+# tcg_out_vec_op().
+simple("st_zero_q_env", "ldr x27, [x28], #8", "add x27, x14, x27", "stp xzr, xzr, [x27]")
 
 
 START_COLLECTION(f"simd_arithmetic")
