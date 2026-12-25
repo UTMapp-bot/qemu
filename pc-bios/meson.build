@@ -78,6 +78,7 @@ blobs = [
   'u-boot.e500',
   'u-boot-sam460.bin',
   'qemu_vga.ndrv',
+  'qemu_vga_r300.ndrv',
   'edk2-licenses.txt',
   'hppa-firmware.img',
   'hppa-firmware64.img',

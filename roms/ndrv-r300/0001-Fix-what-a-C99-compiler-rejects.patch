@@ -1,0 +1,72 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: osy <osy@turing.llc>
+Date: Fri, 25 Dec 2026 13:56:26 -0800
+Subject: [PATCH] Fix what a C99 compiler rejects
+
+A control call that the driver does not know returned whatever was in the
+register. It fails now. The other changes are formal.
+
+Assisted-by: Claude:claude-opus-5-6
+---
+ QemuVGADriver/src/DriverDoDriverIO.c | 2 +-
+ QemuVGADriver/src/QemuEdid.c         | 2 +-
+ QemuVGADriver/src/QemuVga.c          | 2 ++
+ QemuVGADriver/src/QemuVga.h          | 1 -
+ 4 files changed, 4 insertions(+), 3 deletions(-)
+
+diff --git a/QemuVGADriver/src/DriverDoDriverIO.c b/QemuVGADriver/src/DriverDoDriverIO.c
+index d72fd9c..36561ff 100644
+--- a/QemuVGADriver/src/DriverDoDriverIO.c
++++ b/QemuVGADriver/src/DriverDoDriverIO.c
+@@ -395,7 +395,7 @@ DriverControlCmd( AddressSpaceID addressSpaceID, IOCommandID ioCommandID,
+ 		status = GraphicsCoreSetPowerState((VDPowerStateRec *) genericPtr);
+ 		break;	
+ 	default:
+-		break;
++		return controlErr;
+ 	}
+ 	if (status)
+ 		status = paramErr;
+diff --git a/QemuVGADriver/src/QemuEdid.c b/QemuVGADriver/src/QemuEdid.c
+index db29f4d..aeee0b2 100644
+--- a/QemuVGADriver/src/QemuEdid.c
++++ b/QemuVGADriver/src/QemuEdid.c
+@@ -441,7 +441,7 @@ UInt16 QemuVga_ReadEdidModes(void)
+     
+     edid = (UInt8 *)PoolAllocateResident(edidSize, true);
+     if (!edid)
+-         return;
++         return 0;
+ 
+     for (i = 0; i < edidSize; i++) {
+         edid[i] = EdidReadB(i);
+diff --git a/QemuVGADriver/src/QemuVga.c b/QemuVGADriver/src/QemuVga.c
+index 7b6dd23..316703d 100644
+--- a/QemuVGADriver/src/QemuVga.c
++++ b/QemuVGADriver/src/QemuVga.c
+@@ -124,6 +124,7 @@ static OSStatus VBLTimerProc(void *p1, void *p2)
+ 	ScheduleVBLTimer();
+ 
+ 	GLOBAL.inInterrupt = 0;
++	return noErr;
+ }
+ 
+ #ifdef USE_PCI_IRQ
+@@ -383,4 +384,5 @@ OSStatus QemuVga_Blank(Boolean blank)
+ 		VgaWriteB(0x3c0, 0x3f);
+ 	}
+ 	GLOBAL.blanked = blank;
++	return noErr;
+ }
+diff --git a/QemuVGADriver/src/QemuVga.h b/QemuVGADriver/src/QemuVga.h
+index f070bb7..beba1a3 100644
+--- a/QemuVGADriver/src/QemuVga.h
++++ b/QemuVGADriver/src/QemuVga.h
+@@ -58,7 +58,6 @@ struct vMode {
+ };
+ 
+ extern struct vMode *vModes;
+-extern struct _vMode defaultVModes[];
+ extern struct _vMode *getVMode(UInt16 idx);
+ 
+ /* --- Internal APIs */
