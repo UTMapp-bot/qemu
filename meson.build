@@ -942,6 +942,27 @@ if get_option('hvf').allowed()
   endif
 endif
 
+# The engine for -accel tcg,hybrid=on, see target/i386/tcg/hvdbt
+hvdbt = not_found
+hvdbt_framework = not_found
+hvdbt_opt = get_option('hvdbt') \
+  .require(host_os == 'darwin' and host_arch == 'aarch64',
+           error_message: 'hvdbt needs macOS on Apple silicon') \
+  .require(have_system and have_tcg,
+           error_message: 'hvdbt needs TCG and system emulation')
+if hvdbt_opt.allowed()
+  hvdbt_framework = dependency('appleframeworks', modules: 'Hypervisor',
+                               required: hvdbt_opt)
+  if hvdbt_framework.found() and not cc.compiles('''
+      #include <Hypervisor/Hypervisor.h>
+      int reg = HV_SYS_REG_ACTLR_EL1;''', name: 'ACTLR_EL1 for vCPUs')
+    if hvdbt_opt.enabled()
+      error('hvdbt needs the macOS 15 SDK')
+    endif
+    hvdbt_framework = not_found
+  endif
+endif
+
 nitro = not_found
 if get_option('nitro').allowed() and host_os == 'linux'
   accelerators += 'CONFIG_NITRO'
