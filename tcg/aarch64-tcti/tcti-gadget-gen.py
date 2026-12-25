@@ -626,9 +626,170 @@ for n in range(8):
         "mov x0, x27"
     )
 
+# helper_lookup_tb_ptr(env)'s common case, done here (include/tcg/lookup-key.h):
+# the target's state from env, the two ways of the jump cache, and on a hit
+# can_do_io set and the TB's code in x0, which is what the helper returns.
+# Anything the helper would treat otherwise -- a log bit, a breakpoint, a mode
+# the key does not describe -- and a miss call it. The stream holds the
+# helper, then the key's address.
+#
+# lookup_tb_predict is lookup_tb and goto_ptr in one, with a third stream
+# word: the code its last jump-cache hit found, or 0. It loads the word before
+# the lookup and goes on with it, past its exit check (see tb_entry()), if the
+# lookup hits that code, so the CPU runs the next TB's gadgets speculatively
+# instead of waiting for the lookup. When
+# the lookup hits other code, the gadget writes that code to the word and goes
+# on with it; when it calls the helper, it goes on with the helper's result and
+# leaves the word alone.
+#
+# Nothing orders the loads through the word after the lookup's. That is safe
+# as a TB the lookup can find keeps its code until a tb_flush(), which runs
+# with every vCPU out of its TBs.
+def lookup_way(fail):
+    """ The lines that check the jump cache entry at x3 against the state
+    (flags w1, cs_base x8, pc x4, cflags w5), leaving its TB in x2. """
+    return [
+        "ldp x2, x0, [x3]",
+        f"cbz x2, {fail}",
+        "cmp x0, x4",
+        f"b.ne {fail}",
+        "ldr x0, [x2, %[tb_cs_base]]",
+        "ldp w9, w10, [x2, %[tb_flags]]",
+        "cmp x0, x8",
+        "ccmp w9, w1, #0, eq",
+        "ccmp w10, w5, #0, eq",
+        f"b.ne {fail}",
+    ]
+
 # The operand of an exit check: the env offset of the word that is negative
 # when an exit has been requested.
 EXIT_OFS_OPERAND = '[exit_ofs] "i" (TCTI_EXIT_REQUEST_OFS)'
+
+def tb_entry(code):
+    """ The lines that enter the TB whose code is in the register named by
+    code, past its exit check, which they make instead; with an exit
+    requested, they enter at the check. A TB that counts instructions has
+    no check, by tcti_tb_has_exit_check(), and is entered at its start. The
+    TB's cflags, in w5, are cpu->tcg_cflags, which never has CF_NOIRQ, so
+    any other TB has the check. Clobbers w0. """
+    return (
+        f"mov x28, {code}",
+        "ldr w0, [x14, %[exit_ofs]]",
+        "tbnz w0, #31, 5f",
+        "tbnz w5, #%[icount_bit], 5f",
+        "add x28, x28, #%[exit_check_size]",
+        "5:",
+    )
+
+def lookup_gadget(name, predict):
+    """ A lookup gadget: lookup_tb, or with predict lookup_tb_predict. """
+    if predict:
+        start = (
+            "ldp x27, x16, [x28], #16",
+            # x28 stays on the word, for the store when the prediction is
+            # wrong, and so that the helper gets the same x28 as from
+            # lookup_tb.
+            "ldr x26, [x28]",
+        )
+        hit = (
+            "ldr x0, [x2, %[tb_tc_ptr]]",
+            "cmp x0, x26",
+            "b.ne 3f",
+            *tb_entry("x26"),
+            *EPILOGUE,
+            "3:",
+            "str x0, [x28]",
+            *tb_entry("x0"),
+        )
+        result = "mov x28, x27"
+    else:
+        start = ("ldp x27, x16, [x28], #16",)
+        hit = ("ldr x0, [x2, %[tb_tc_ptr]]",)
+        result = "mov x0, x27"
+    simple(name,
+        *start,
+        # The key's fields in pairs, and what they say of env: the state's
+        # flags, whether it is the case the key describes, cs_base and pc.
+        "ldp x1, x2, [x16, %[lk_flags]]",
+        "ldp x3, x4, [x16, %[lk_masks]]",
+        "ldp x5, x6, [x16, %[lk_mode]]",
+        "ldp x7, x8, [x16, %[lk_zero]]",
+        "ldr w1, [x14, x1]",
+        "ldr w2, [x14, x2]",
+        "ldr w6, [x14, x6]",
+        "ldr x8, [x14, x8]",
+        "and w4, w1, w4",
+        "and w2, w2, w3",
+        "and w6, w6, w7",
+        "orr w1, w1, w2",
+        "cmp w4, w5",
+        "ccmp w6, #0, #0, eq",
+        "ldp x3, x4, [x16, %[lk_cs_base]]",
+        "b.ne 9f",
+        "and x8, x8, x3",
+        "ldr x4, [x14, x4]",
+        # The TB's cflags, the jump cache, breakpoints, and the log bits that
+        # want each TB.
+        "ldp x5, x6, [x16, %[lk_cflags]]",
+        "ldp x2, x3, [x16, %[lk_bp]]",
+        "ldp x10, x11, [x16, %[lk_log]]",
+        "ldr w5, [x14, x5]",
+        "ldr x6, [x14, x6]",
+        "ldr x2, [x14, x2]",
+        "ldr w3, [x3]",
+        "tst w3, w10",
+        "ccmp x2, #0, #0, eq",
+        "b.ne 9f",
+        # The entry tb_jmp_cache_hash_func() picks, and its partner.
+        "eor x7, x4, x4, lsr #%[shift]",
+        "lsr x2, x7, #%[shift]",
+        "and x2, x2, #%[page_mask]",
+        "and x7, x7, #%[addr_mask]",
+        "orr x7, x2, x7",
+        "add x6, x6, #%[jc_array]",
+        "add x3, x6, x7, lsl #4",
+        *lookup_way("1f"),
+        "b 2f",
+        "1:",
+        "eor x7, x7, #1",
+        "add x3, x6, x7, lsl #4",
+        *lookup_way("9f"),
+        "2:",
+        "mov w0, #1",
+        "strb w0, [x14, x11]",
+        *hit,
+        *EPILOGUE,
+        "9:",
+        "mov x0, x14",
+        "str x28, [x25]",
+        *C_CALL_PROLOGUE,
+        "blr x27",
+        "mov x27, x0",
+        *C_CALL_EPILOGUE,
+        result,
+        operands=", ".join([
+            '[lk_flags] "i" (TCTI_LK(flags_ofs))',
+            '[lk_masks] "i" (TCTI_LK(extra_mask))',
+            '[lk_mode] "i" (TCTI_LK(mode))',
+            '[lk_zero] "i" (TCTI_LK(zero_mask))',
+            '[lk_cs_base] "i" (TCTI_LK(cs_base_mask))',
+            '[lk_cflags] "i" (TCTI_LK(cflags_ofs))',
+            '[lk_bp] "i" (TCTI_LK(bp_ofs))',
+            '[lk_log] "i" (TCTI_LK(log_mask))',
+            '[shift] "i" (TCTI_LK_HASH_SHIFT)',
+            '[page_mask] "i" (TCTI_LK_PAGE_MASK)',
+            '[addr_mask] "i" (TCTI_LK_ADDR_MASK)',
+            '[jc_array] "i" (TCG_LOOKUP_JC_ARRAY_OFS)',
+            '[tb_cs_base] "i" (offsetof(TranslationBlock, cs_base))',
+            '[tb_flags] "i" (offsetof(TranslationBlock, flags))',
+            '[tb_tc_ptr] "i" (offsetof(TranslationBlock, tc.ptr))',
+            EXIT_OFS_OPERAND,
+            '[icount_bit] "i" (__builtin_ctz(CF_USE_ICOUNT))',
+            '[exit_check_size] "i" (TCTI_EXIT_CHECK_SIZE)',
+        ]))
+
+lookup_gadget("lookup_tb", predict=False)
+lookup_gadget("lookup_tb_predict", predict=True)
 
 # Branch to a given immediate address.
 simple("br",
@@ -688,8 +849,10 @@ with_d("goto_ptr", "mov x28, Xd")
 
 # The exit check that tcg_out_tb_start() starts a TB with: a branch to the
 # stream word's target if an exit has been requested. Its stream holds just
-# the target; tcti_goto_tb_entry() skips both words (TCTI_EXIT_CHECK_SIZE), as
-# a linked goto_tb makes the check itself. The main loop and goto_ptr run it.
+# the target; tcti_goto_tb_entry() and tb_entry() skip both words
+# (TCTI_EXIT_CHECK_SIZE). A linked goto_tb makes the check itself and skips
+# the gadget. So does lookup_tb_predict, unless it calls the helper or finds
+# an exit requested. The main loop and goto_ptr run it.
 simple("tb_exit_check",
     "ldr w24, [x14, %[exit_ofs]]",
     "ldr x27, [x28], #8",

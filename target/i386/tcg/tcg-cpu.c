@@ -56,8 +56,8 @@ static TCGTBCPUState x86_get_tb_cpu_state(CPUState *cs)
     uint32_t flags, cs_base;
     vaddr pc;
 
-    flags = env->hflags |
-        (env->eflags & (IOPL_MASK | TF_MASK | RF_MASK | VM_MASK | AC_MASK));
+    /* tcg_x86_init() describes the 64-bit case in tcg_lookup_key. */
+    flags = env->hflags | (env->eflags & X86_TB_EFLAGS_MASK);
     if (env->hflags & HF_CS64_MASK) {
         cs_base = 0;
         pc = env->eip;

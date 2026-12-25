@@ -790,6 +790,7 @@ static bool mve_no_pred(CPUARMState *env)
     return true;
 }
 
+/* arm_translate_init() describes the AArch64 case in tcg_lookup_key. */
 TCGTBCPUState arm_get_tb_cpu_state(CPUState *cs)
 {
     CPUARMState *env = cpu_env(cs);

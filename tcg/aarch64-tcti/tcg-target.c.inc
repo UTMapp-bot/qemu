@@ -48,6 +48,9 @@
 #include "disas/dis-asm.h"
 #include "tcti-gadget-defs.h"
 
+/* The helper the lookup gadgets stand in for (accel/tcg/tcg-runtime.h). */
+const void *helper_lookup_tb_ptr(CPUArchState *env);
+
 // Grab our gadget headers.
 #include "tcg/tcti_gadgets.h"
 
@@ -221,7 +224,8 @@ static uintptr_t tcti_goto_tb_entry(uintptr_t addr)
 
 /*
  * Whether the TB being translated starts with tb_exit_check: whether it
- * makes gen_tb_start()'s exit check and counts no instructions.
+ * makes gen_tb_start()'s exit check and counts no instructions. tb_entry()
+ * in tcti-gadget-gen.py tests the same, and must change with this.
  */
 static bool tcti_tb_has_exit_check(TCGContext *s)
 {
@@ -635,6 +639,14 @@ static const void *const tcti_call_env[TCTI_ENV_ARGS] = {
     gadget_call_env4, gadget_call_env5, gadget_call_env6, gadget_call_env7,
 };
 
+/*
+ * The last lookup_tb gadget emitted, for tcg_out_goto_ptr(), specifying where
+ * its gadget address is and where its stream ends.
+ */
+static __thread struct {
+    tcg_insn_unit *start, *end;
+} tcti_last_lookup;
+
 /**
  * Generate a CALL.
  */
@@ -681,6 +693,28 @@ static void tcg_out_call(TCGContext *s, const tcg_insn_unit *func,
     if (first >= 0 &&
         tcti_label_within(s, tcti_env_args.e[first].start, s->code_ptr)) {
         first = -1;
+    }
+
+    /*
+     * helper_lookup_tb_ptr(env): the lookup_tb gadget does its common case
+     * itself (include/tcg/lookup-key.h), and calls it for the rest. It takes
+     * env from x14, so the gadget that set R0 to env goes. The key's hash is
+     * softmmu's, for 4 KiB guest pages: user mode hashes otherwise, so the
+     * gadget would always miss. A target that does not describe its state
+     * leaves pc_ofs 0. tcg_out_goto_ptr() may then turn the gadget into
+     * lookup_tb_predict.
+     */
+    if (func == (const void *)helper_lookup_tb_ptr && tcg_use_softmmu &&
+        tcg_lookup_key.pc_ofs && TARGET_PAGE_BITS == TCG_LOOKUP_PAGE_BITS) {
+        if (first >= 0 && top == 0 && offset[0] == 0) {
+            tcti_rewind(s, tcti_env_args.e[first].start);
+        }
+        tcti_last_lookup.start = s->code_ptr;
+        tcg_out_gadget(s, gadget_lookup_tb);
+        tcg_out64(s, (uintptr_t)func);
+        tcg_out64(s, (uintptr_t)&tcg_lookup_key);
+        tcti_last_lookup.end = s->code_ptr;
+        return;
     }
 
     if (first >= 0) {
@@ -812,6 +846,7 @@ static void tcti_forget_notes(void)
     tcti_last_movi32.end = NULL;
     tcti_last_addi_env.end = NULL;
     tcti_last_zero_q.end = NULL;
+    tcti_last_lookup.end = NULL;
 }
 
 /*
@@ -1080,6 +1115,22 @@ static void tcg_out_goto_tb(TCGContext *s, int which)
  */
 static void tcg_out_goto_ptr(TCGContext *s, TCGReg a0)
 {
+    /*
+     * A goto_ptr on R0 straight after a lookup_tb gadget: lookup_tb_predict
+     * does the work of both, so it takes the lookup's place, with one more word
+     * after the key's address: the code its last jump-cache hit found or 0
+     * until one does. TCTI's code buffer is never split, so the gadget can
+     * write the word through the stream pointer.
+     */
+    if (a0 == TCG_REG_R0 && tcti_last_lookup.end == s->code_ptr &&
+        !tcti_label_within(s, tcti_last_lookup.start, s->code_ptr)) {
+        tcg_debug_assert(!tcg_splitwx_diff);
+        *(uint64_t *)tcti_last_lookup.start =
+            (uintptr_t)gadget_lookup_tb_predict;
+        tcg_out64(s, 0);
+        tcti_last_lookup.end = NULL;
+        return;
+    }
     tcg_out_unary_gadget(s, gadget_goto_ptr, a0);
 }
 
@@ -2587,8 +2638,10 @@ static void tcg_out_tb_start(TCGContext *s)
     tcti_last_sti32.end = NULL;
 
     /*
-     * The exit check, first, so that a goto_tb, which makes the check itself,
-     * can skip the gadget.
+     * The exit check, first, so that a goto_tb or lookup_tb_predict that
+     * makes the check itself can skip the gadget. tb_entry() relies on a TB
+     * lacking it only if it counts instructions or has CF_NOIRQ, which no TB
+     * the lookup finds has.
      */
     g_assert(!s->exitreq_label == !!(s->gen_tb->cflags & CF_NOIRQ));
     if (tcti_tb_has_exit_check(s)) {

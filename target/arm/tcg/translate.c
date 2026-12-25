@@ -24,6 +24,7 @@
 #include "translate.h"
 #include "translate-a32.h"
 #define TCG_ADDRESS_BITS 32
+#include "tcg/lookup-key.h"
 #include "tcg/tcg-op-mem.h"
 #include "qemu/log.h"
 #include "semihosting/semihost.h"
@@ -79,6 +80,22 @@ void arm_translate_init(void)
         offsetof(CPUARMState, exclusive_val), "exclusive_val");
 
     a64_translate_init();
+
+    /*
+     * arm_get_tb_cpu_state() in AArch64 state, for a back end's lookup: without
+     * software single-step, whose PSTATE.SS goes in the flags, and where
+     * PSTATE.BTYPE, which does too, is 0.
+     */
+    tcg_lookup_key.flags_ofs = offsetof(CPUARMState, hflags.flags);
+    tcg_lookup_key.extra_ofs = offsetof(CPUARMState, hflags.flags);
+    tcg_lookup_key.mode_mask = R_TBFLAG_ANY_AARCH64_STATE_MASK |
+                               R_TBFLAG_ANY_SS_ACTIVE_MASK;
+    tcg_lookup_key.mode = R_TBFLAG_ANY_AARCH64_STATE_MASK;
+    tcg_lookup_key.zero_ofs = offsetof(CPUARMState, btype);
+    tcg_lookup_key.zero_mask = UINT32_MAX;
+    tcg_lookup_key.cs_base_ofs = offsetof(CPUARMState, hflags.flags2);
+    tcg_lookup_key.cs_base_mask = UINT64_MAX;
+    tcg_lookup_key.pc_ofs = offsetof(CPUARMState, pc);
 }
 
 uint64_t asimd_imm_const(uint32_t imm, int cmode, int op)

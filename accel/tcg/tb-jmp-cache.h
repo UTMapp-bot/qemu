@@ -15,7 +15,8 @@
 #include "exec/translation-block.h"
 
 /*
- * A lookup that has to go to the hash table costs TCTI more than native code.
+ * A lookup that has to go to the hash table costs TCTI more than native code,
+ * and it has a gadget that looks in both ways (include/tcg/lookup-key.h).
  */
 #ifdef CONFIG_TCG_THREADED_INTERPRETER
 #define TB_JMP_CACHE_BITS 14
