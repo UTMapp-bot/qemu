@@ -628,13 +628,14 @@ void cpu_io_recompile(CPUState *cpu, uintptr_t retaddr)
 void tcg_flush_jmp_cache(CPUState *cpu)
 {
     CPUJumpCache *jc = cpu->tb_jmp_cache;
+    uint64_t gen;
 
     /* During early initialization, the cache may not yet be allocated. */
     if (unlikely(jc == NULL)) {
         return;
     }
 
-    for (int i = 0; i < TB_JMP_CACHE_SIZE; i++) {
-        qatomic_set(&jc->array[i].tb, NULL);
-    }
+    /* Other threads may do this too, for CF_PCREL. */
+    gen = qatomic_add_fetch(&jc->last_gen, 1);
+    qatomic_set(&jc->gen, gen);
 }
