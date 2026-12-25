@@ -34,6 +34,7 @@
 #include "decode-new.h"
 
 #include "exec/log.h"
+#include "tcg/lookup-key.h"
 
 #define HELPER_H "helper.h"
 #include "exec/helper-info.c.inc"
@@ -3529,6 +3530,20 @@ void tcg_x86_init(void)
                                      offsetof(CPUX86State, bnd_regs[i].ub),
                                      bnd_regu_names[i]);
     }
+
+#ifdef TARGET_X86_64
+    /*
+     * x86_get_tb_cpu_state() in 64-bit code, for a back end's lookup. Without
+     * TARGET_X86_64 there is no 64-bit code, and a lookup would only ever
+     * find the mode wrong, so leave the key unset and the helper called.
+     */
+    tcg_lookup_key.flags_ofs = offsetof(CPUX86State, hflags);
+    tcg_lookup_key.extra_ofs = offsetof(CPUX86State, eflags);
+    tcg_lookup_key.extra_mask = X86_TB_EFLAGS_MASK;
+    tcg_lookup_key.mode_mask = HF_CS64_MASK;
+    tcg_lookup_key.mode = HF_CS64_MASK;
+    tcg_lookup_key.pc_ofs = offsetof(CPUX86State, eip);
+#endif
 }
 
 static void i386_tr_init_disas_context(DisasContextBase *dcbase, CPUState *cpu)

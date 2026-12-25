@@ -11,6 +11,8 @@
 
 #include "qemu/osdep.h"
 #include "hw/core/cpu.h"
+#include "exec/translation-block.h"
+#include "tcg/lookup-key.h"
 
 /*
  * The offset from env of the CPUTLBDescFast for mmu_idx: what
@@ -46,8 +48,8 @@ QEMU_BUILD_BUG_ON(TCTI_TLB_FAST_OFS(TCTI_TLB_FAST_MMU_INDICES - 1) < -512);
 
 /*
  * The word every TB checks at its start, negative when an exit has been
- * requested: see gen_tb_start(). The goto_tb gadgets and tb_exit_check read
- * it with LDUR.
+ * requested: see gen_tb_start(). The goto_tb gadgets, tb_exit_check and
+ * lookup_tb_predict read it with LDUR.
  */
 #define TCTI_EXIT_REQUEST_OFS                                           \
     ((int)(offsetof(CPUState, neg.icount_decr.u32) - sizeof(CPUState)))
@@ -56,10 +58,13 @@ QEMU_BUILD_BUG_ON(TCTI_EXIT_REQUEST_OFS < -256);
 
 /*
  * The size of the exit check that tcg_out_tb_start() starts a TB with: a
- * tb_exit_check gadget and its branch target. A goto_tb, which makes the
- * check itself, skips it.
+ * tb_exit_check gadget and its branch target. A goto_tb or
+ * lookup_tb_predict that makes the check itself skips it.
  */
 #define TCTI_EXIT_CHECK_SIZE (2 * sizeof(uint64_t))
+
+/* tb_entry() tests CF_USE_ICOUNT in a TB's cflags with one TBNZ. */
+QEMU_BUILD_BUG_ON(CF_USE_ICOUNT & (CF_USE_ICOUNT - 1));
 
 /* One LDP loads a CPUTLBDescFast's mask and table, in this order. */
 QEMU_BUILD_BUG_ON(offsetof(CPUTLBDescFast, mask) != 0);
@@ -69,5 +74,28 @@ QEMU_BUILD_BUG_ON(offsetof(CPUTLBDescFast, table) != 8);
 QEMU_BUILD_BUG_ON(sizeof_field(CPUTLBEntry, addr_read) != 8);
 QEMU_BUILD_BUG_ON(sizeof_field(CPUTLBEntry, addr_write) != 8);
 QEMU_BUILD_BUG_ON(sizeof_field(CPUTLBEntry, addend) != 8);
+
+/*
+ * The lookup gadgets' constants: a TCGLookupKey field's offset, which they load
+ * in pairs; tb_jmp_cache_hash_func() for 4 KiB pages; and the TranslationBlock
+ * fields they compare, flags and cflags in one LDP.
+ */
+#define TCTI_LK(field) ((int)offsetof(TCGLookupKey, field))
+#define TCTI_LK_HASH_SHIFT (TCG_LOOKUP_PAGE_BITS - TCG_LOOKUP_JC_BITS / 2)
+#define TCTI_LK_PAGE_MASK                                               \
+    ((1 << TCG_LOOKUP_JC_BITS) - (1 << (TCG_LOOKUP_JC_BITS / 2)))
+#define TCTI_LK_ADDR_MASK ((1 << (TCG_LOOKUP_JC_BITS / 2)) - 1)
+
+QEMU_BUILD_BUG_ON(TCTI_LK(extra_ofs) != TCTI_LK(flags_ofs) + 8);
+QEMU_BUILD_BUG_ON(TCTI_LK(mode_mask) != TCTI_LK(extra_mask) + 8);
+QEMU_BUILD_BUG_ON(TCTI_LK(zero_ofs) != TCTI_LK(mode) + 8);
+QEMU_BUILD_BUG_ON(TCTI_LK(cs_base_ofs) != TCTI_LK(zero_mask) + 8);
+QEMU_BUILD_BUG_ON(TCTI_LK(pc_ofs) != TCTI_LK(cs_base_mask) + 8);
+QEMU_BUILD_BUG_ON(TCTI_LK(jc_ofs) != TCTI_LK(cflags_ofs) + 8);
+QEMU_BUILD_BUG_ON(TCTI_LK(loglevel) != TCTI_LK(bp_ofs) + 8);
+QEMU_BUILD_BUG_ON(TCTI_LK(io_ofs) != TCTI_LK(log_mask) + 8);
+QEMU_BUILD_BUG_ON(offsetof(TranslationBlock, cflags) !=
+                  offsetof(TranslationBlock, flags) + 4);
+QEMU_BUILD_BUG_ON(sizeof_field(TranslationBlock, cs_base) != 8);
 
 #endif /* TCTI_GADGET_DEFS_H */
