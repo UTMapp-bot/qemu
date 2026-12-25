@@ -43,7 +43,11 @@ static inline unsigned int tb_jmp_cache_hash_page(vaddr pc)
     return (tmp >> (TARGET_PAGE_BITS - TB_JMP_PAGE_BITS)) & TB_JMP_PAGE_MASK;
 }
 
-/* TCTI's lookup gadgets compute this too: see tcg_lookup_key. */
+/*
+ * TCTI's lookup gadgets compute this too: see tcg_lookup_key. So does the code
+ * of translator_lookup_and_goto_ptr(), which also has a copy of what
+ * tb_lookup() compares.
+ */
 static inline unsigned int tb_jmp_cache_hash_func(vaddr pc)
 {
     vaddr tmp;
