@@ -25,6 +25,56 @@
 #include "tb-internal.h"
 #include "tb-hash.h"
 #include "tb-jmp-cache.h"
+#include "handoff-code.h"
+
+static void handoff_record_code(DisasContextBase *db, vaddr pc,
+                                const void *data, size_t length)
+{
+    const uint8_t *from = data;
+    TcgHandoffCode *code;
+    uint8_t *fetched;
+    vaddr offset = pc - db->pc_first;
+
+    if (likely(!(tb_cflags(db->tb) & CF_HANDOFF_GUARD))) {
+        return;
+    }
+    code = tcg_handoff_code(db->tb);
+    if (offset >= code->size || length > code->size - offset) {
+        code->consistent = false;
+        return;
+    }
+    fetched = code->data + code->size;
+    for (size_t i = offset; i < offset + length; i++, from++) {
+        uint8_t mask = 1 << (i % 8);
+
+        if ((fetched[i / 8] & mask) && code->data[i] != *from) {
+            code->consistent = false;
+        }
+        code->data[i] = *from;
+        fetched[i / 8] |= mask;
+    }
+}
+
+static void handoff_finish_code(TranslationBlock *tb)
+{
+    TcgHandoffCode *code;
+
+    if (likely(!(tb_cflags(tb) & CF_HANDOFF_GUARD))) {
+        return;
+    }
+    code = tcg_handoff_code(tb);
+    code->length = tb->size;
+    if (tb->size > code->size) {
+        code->consistent = false;
+        return;
+    }
+    for (size_t i = 0; i < tb->size; i++) {
+        if (!(code->data[code->size + i / 8] & (1 << (i % 8)))) {
+            code->consistent = false;
+            return;
+        }
+    }
+}
 
 #ifndef CONFIG_USER_ONLY
 static void set_can_do_io(DisasContextBase *db, bool val)
@@ -353,6 +403,7 @@ void translator_loop(CPUState *cpu, TranslationBlock *tb, int *max_insns,
     /* May be used by disas_log or plugin callbacks. */
     tb->size = db->pc_next - db->pc_first;
     tb->icount = db->num_insns;
+    handoff_finish_code(tb);
 
     if (plugin_enabled) {
         plugin_gen_tb_end(cpu, db->num_insns);
@@ -610,6 +661,7 @@ uint8_t translator_ldub(CPUArchState *env, DisasContextBase *db, vaddr pc)
         val = cpu_ldb_code_mmu(env, pc, oi, 0);
         record_save(db, pc, &val, sizeof(val));
     }
+    handoff_record_code(db, pc, &val, sizeof(val));
     return val;
 }
 
@@ -623,6 +675,7 @@ uint16_t translator_lduw_end(CPUArchState *env, DisasContextBase *db,
         val = cpu_ldw_code_mmu(env, pc, oi, 0);
         record_save(db, pc, &val, sizeof(val));
     }
+    handoff_record_code(db, pc, &val, sizeof(val));
     if (endian & MO_BSWAP) {
         val = bswap16(val);
     }
@@ -639,6 +692,7 @@ uint32_t translator_ldl_end(CPUArchState *env, DisasContextBase *db,
         val = cpu_ldl_code_mmu(env, pc, oi, 0);
         record_save(db, pc, &val, sizeof(val));
     }
+    handoff_record_code(db, pc, &val, sizeof(val));
     if (endian & MO_BSWAP) {
         val = bswap32(val);
     }
@@ -655,6 +709,7 @@ uint64_t translator_ldq_end(CPUArchState *env, DisasContextBase *db,
         val = cpu_ldq_code_mmu(env, pc, oi, 0);
         record_save(db, pc, &val, sizeof(val));
     }
+    handoff_record_code(db, pc, &val, sizeof(val));
     if (endian & MO_BSWAP) {
         val = bswap64(val);
     }
