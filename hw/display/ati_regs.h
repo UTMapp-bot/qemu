@@ -168,6 +168,37 @@
 
 #define RBBM_STATUS                             0x0e40
 
+/* Radeon R100 only */
+#define PCIGART_CNTL                            0x01d0
+#define PCIGART_PT_BASE                         0x01d8
+#define PCIGART_LO_ADDR                         0x01dc
+#define PCIGART_HI_ADDR                         0x01e0
+#define CP_RB_BASE                              0x0700
+#define CP_RB_CNTL                              0x0704
+#define CP_RB_RPTR_ADDR                         0x070c
+#define CP_RB_RPTR                              0x0710
+#define CP_RB_WPTR                              0x0714
+#define CP_RB_RPTR_WR                           0x071c
+#define CP_IB_BASE                              0x0738
+#define CP_IB_BUFSZ                             0x073c
+#define CP_CSQ_CNTL                             0x0740
+#define SCRATCH_UMSK                            0x0770
+#define SCRATCH_ADDR                            0x0774
+#define CP_STAT                                 0x07c0
+#define CP_ME_RAM_ADDR                          0x07d4
+#define CP_ME_RAM_RADDR                         0x07d8
+#define CP_ME_RAM_DATAH                         0x07dc
+#define CP_ME_RAM_DATAL                         0x07e0
+#define CP_CSQ_STAT                             0x07f8
+#define SURFACE_CNTL                            0x0b00
+#define SURFACE0_LOWER_BOUND                    0x0b04
+#define SURFACE0_UPPER_BOUND                    0x0b08
+#define SURFACE0_INFO                           0x0b0c
+#define CP_CSQ_APER_PRIMARY                     0x1000
+#define CP_CSQ_APER_INDIRECT                    0x1300
+#define SCRATCH_REG0                            0x15e0
+#define SCRATCH_REG5                            0x15f4
+
 /*
  * GUI Block Memory Mapped Registers
  * These registers are FIFOed.
@@ -209,6 +240,7 @@
 #define CLR_CMP_CLR_SRC                         0x15c4
 #define CLR_CMP_CLR_DST                         0x15c8
 #define CLR_CMP_MASK                            0x15cc
+#define BRUSH_DATA0                             0x1480
 #define DP_SRC_FRGD_CLR                         0x15d8
 #define DP_SRC_BKGD_CLR                         0x15dc
 #define DST_BRES_ERR                            0x1628
@@ -310,6 +342,8 @@
 #define MCLK_CNTL                               0x0f
 #define AGP_PLL_CNTL                            0x10
 #define FCP_CNTL                                0x12
+#define RADEON_SCLK_CNTL                        0x0d
+#define RADEON_MCLK_CNTL                        0x12
 #define PLL_TEST_CNTL                           0x13
 #define P2PLL_CNTL                              0x2a
 #define P2PLL_REF_DIV                           0x2b
@@ -333,6 +367,18 @@
 #define CRTC_VBLANK_INT                         0x00000001
 #define CRTC_VLINE_INT                          0x00000002
 #define CRTC_VSYNC_INT                          0x00000004
+
+/* GEN_INT_STATUS on Radeon */
+#define SW_INT_TEST                             0x02000000
+#define SW_INT_FIRE                             0x04000000
+
+/* CP_RB_CNTL */
+#define RB_NO_UPDATE                            0x08000000
+
+/* SURFACE_CNTL and SURFACEn_INFO */
+#define SURF_TRANSLATION_DIS                    0x00000100
+#define SURF_AP0_SWP_SHIFT                      20
+#define SURF_AP1_SWP_SHIFT                      22
 
 /* Config control values (CONFIG_CNTL) */
 #define APER_0_ENDIAN                           0x00000003
@@ -401,6 +447,7 @@
 #define SRC_MONO_FRGD                           0x00010000
 #define SRC_COLOR                               0x00030000
 #define DP_SRC_DATATYPE                         0x00030000
+#define DP_HOST_BIG_ENDIAN_EN                   0x20000000
 #define DP_BYTE_PIX_ORDER                       0x40000000
 
 #define BRUSH_SOLIDCOLOR                        0x00000d00
@@ -420,6 +467,7 @@
 #define GMC_AUX_CLIP_CLEAR                      0x20000000
 #define GMC_DST_CLR_CMP_FCN_CLEAR               0x10000000
 #define GMC_WRITE_MASK_SET                      0x40000000
+#define GMC_LD_BRUSH_Y_X                        0x80000000
 #define GMC_DP_CONVERSION_TEMP_6500             0x00000000
 
 /* DP_GUI_MASTER_CNTL ROP3 named constants */
