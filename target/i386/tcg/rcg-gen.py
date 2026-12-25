@@ -1167,6 +1167,41 @@ class Spec(rcg.Gadget):
         return "CC_OP_EFLAGS" if self.kind == "vcomi" else None
 
 
+# Neighbors in 32-bit code that one gadget runs together: those that are most
+# often run in Linux guests, together a quarter of the instructions or more of a
+# compiler, a compressor, short processes and Python. Each is the gadgets'
+# names without what the mode and the memory order add. A setter of flags that
+# a Jcc can join (fused_setters()) is not there as a second.
+PAIRS_32 = (
+    ("mov_rm_32_b", "mov_rm_32_b"),
+    ("mov_rm_32_b", "mov_mr_32_b"),
+    ("mov_mr_32_b", "mov_rm_32_b"),
+    ("mov_mr_32_b", "mov_mr_32_b"),
+    ("mov_rm_32_b", "mov_rr_32"),
+    ("mov_mr_32_b", "mov_rr_32"),
+    ("mov_rr_32", "mov_rm_32_b"),
+    ("mov_rr_32", "mov_mr_32_b"),
+    ("mov_rr_32", "mov_rr_32"),
+    ("push_r_32", "push_r_32"),
+    ("push_r_32", "mov_rr_32"),
+    ("mov_rr_32", "push_r_32"),
+    ("lea_rm_32_b", "push_r_32"),
+    ("pop_r_32", "pop_r_32"),
+    ("pop_r_32", "ret_i_32"),
+    ("leave_r_32", "ret_i_32"),
+)
+
+
+def pair_specs(target):
+    """ The rcg.Pairs of target. A pair with an access is there only as the
+    one that keeps the guest's memory order: otherwise TCG puts a barrier
+    between the two. """
+    by_name = {spec.name: spec for spec in specs(target)}
+    for names in target.pairs:
+        yield rcg.Pair(*(by_name.get(name + "_a32_ord") or by_name[name]
+                         for name in names))
+
+
 def specs(target):
     """ Every gadget of target there is but those that read a condition. """
     for op in ALU_OPS:
@@ -2533,6 +2568,44 @@ def pop_body(g, spec):
     g.write_reg(A, "d", width)
 
 
+def stack_pair_body(g, kinds):
+    """ Two 32-bit pushes, two pops, or a pop and a return, with one access
+    of 64 bits. If the lookup misses, or the two are not in 16 aligned bytes,
+    each does its own. The translator leaves PUSH and POP of ESP to TCG, so
+    neither instruction depends on the other. """
+    env, slow = g.env, "90"
+    g.set_aside(slow)
+    lookup = dict(addr=ADDR, ordered=8, size=8, miss_label=slow, env=env,
+                  tlb=g.word("tlb"))
+    if kinds[0] == "push":
+        g.emit(f"ldr {w(B)}, [{env}, %[rsp]]",
+               f"sub {w(ADDR)}, {w(B)}, #8",
+               f"ldr {w(R)}, [{env}, {g.word('s')}]",
+               f"ldr {w(A)}, [{env}, {g.word('2s')}]",
+               f"orr {A}, {A}, {R}, lsl #32",
+               *tcti_memory.store_fast_path(
+                   [f"stlr {A}, [{OUT}]"], cmp_operand="tlb_cmp_write",
+                   **lookup),
+               f"str {g.r(ADDR)}, [{env}, %[rsp]]")
+        return
+    g.emit(f"ldr {w(ADDR)}, [{env}, %[rsp]]",
+           *tcti_memory.load_fast_path(
+               [f"ldapr {A}, [{OUT}]"], cmp_operand="tlb_cmp_read",
+               **lookup),
+           f"lsr {B}, {A}, #32")
+    if kinds[1] == "pop":
+        g.emit(f"add {w(ADDR)}, {w(ADDR)}, #8")
+    else:
+        g.emit(f"add {w(ADDR)}, {w(ADDR)}, #4",
+               f"add {w(ADDR)}, {w(ADDR)}, {w(g.word('2imm'))}")
+    g.emit(f"str {g.r(ADDR)}, [{env}, %[rsp]]")
+    g.write_reg(A, "d", 32)
+    if kinds[1] == "pop":
+        g.write_reg(B, "2d", 32)
+    else:
+        g.emit(f"str {g.r(B)}, [{env}, %[eip]]")
+
+
 def call_body(g, spec):
     # gen_CALL's and gen_CALL_m's push of the return address, as push_body()
     # pushes; CALL_m's target is read first, and written to eip last. The
@@ -3175,7 +3248,7 @@ def op_name(spec):
 
 
 def gadget_file(spec):
-    if isinstance(spec, FusedSpec):
+    if isinstance(spec, (FusedSpec, rcg.Pair)):
         return "fused"
     if isinstance(spec, CondSpec):
         return spec.kind
@@ -3445,9 +3518,11 @@ class X86_64(rcg.Target):
     body_class = Body
     word_names = WORD_NAMES
     narrow = NARROW_WORDS
+    pairs = PAIRS_32
 
     def gadgets(self):
         yield from specs(self)
+        yield from pair_specs(self)
         yield from cond_specs(self)
         yield from fused_specs(self)
         yield from rotate_flags_specs(self)
@@ -3464,6 +3539,11 @@ class X86_64(rcg.Target):
     def write(self, g):
         BODIES[g.spec.kind](g, g.spec)
 
+    def write_pair(self, g, pair):
+        kinds = pair.first.kind, pair.second.kind
+        if kinds in (("push", "push"), ("pop", "pop"), ("pop", "ret")):
+            stack_pair_body(g, kinds)
+
     def file(self, spec):
         return gadget_file(spec)
 
@@ -3479,6 +3559,7 @@ class X86_64(rcg.Target):
         write_cond_table(self, list(cond_specs(self)), out)
         write_fused_table(self, list(fused_specs(self)), out)
         write_rotate_flags_table(self, list(rotate_flags_specs(self)), out)
+        self.write_pair_table(pair_specs(self), out)
 
     def check_picked(self, picked):
         """ Checks that a Jcc right after a setter it can join took a fused
