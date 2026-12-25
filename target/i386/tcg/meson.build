@@ -14,3 +14,7 @@ i386_ss.add(when: 'CONFIG_TCG', if_true: files(
 
 subdir('system')
 subdir('user')
+
+if get_option('tcg_threaded_interpreter')
+  i386_ss.add(when: 'CONFIG_TCG', if_true: files('string_helper.c'))
+endif
