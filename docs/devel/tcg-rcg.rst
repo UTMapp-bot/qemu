@@ -53,7 +53,9 @@ operations, operand forms, sizes and addresses. A RISC needs much less: see
 `Adding a target`_. AArch64 is one whose instructions are those of the host. Its
 gadgets for Advanced SIMD and floating point, which are most of them, are found
 by the encoding of the guest's instruction, and are hooked in at one place, the
-check that every such instruction makes last before it emits code.
+check that every such instruction makes last before it emits code. PowerPC, in
+``target/ppc/rcg-gen.py`` and ``target/ppc/translate/rcg.c.inc``, is another,
+with 32-bit and 64-bit CPUs, both byte orders, floating point and vectors.
 
 A gadget
 ========
