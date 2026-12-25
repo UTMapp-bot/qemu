@@ -246,6 +246,11 @@ void end_exclusive(void)
     qemu_mutex_unlock(&qemu_cpu_list_lock);
 }
 
+bool cpu_exclusive_pending(void)
+{
+    return qatomic_read(&pending_cpus) != 0;
+}
+
 /* Wait for exclusive ops to finish, and begin cpu execution.  */
 void cpu_exec_start(CPUState *cpu)
 {

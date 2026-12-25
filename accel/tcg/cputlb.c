@@ -22,6 +22,7 @@
 #include "qemu/target-info.h"
 #include "accel/tcg/cpu-loop.h"
 #include "accel/tcg/cpu-ops.h"
+#include "accel/tcg/handoff.h"
 #include "accel/tcg/iommu.h"
 #include "accel/tcg/probe.h"
 #include "exec/page-protection.h"
@@ -717,6 +718,8 @@ static void tlb_flush_page_by_mmuidx_async_0(CPUState *cpu,
         tlb_drop_contexts_locked(cpu);
     }
     qemu_spin_unlock(&cpu->neg.tlb.c.lock);
+    qatomic_set(&cpu->neg.tlb.c.page_flush_count,
+                cpu->neg.tlb.c.page_flush_count + 1);
 
     tb_jmp_cache_flush_pages(cpu->tb_jmp_cache, addr, 1, -1, flush_all);
 }
@@ -1795,7 +1798,8 @@ static void notdirty_redo_some(CPUState *cpu, unsigned n)
 {
     for (unsigned i = 0; i < n; i++) {
         tb_invalidate_phys_range_fast(cpu, notdirty_redo[i].start,
-                                      notdirty_redo[i].size, 0);
+                                      notdirty_redo[i].size, 0,
+                                      tcg_handoff != NULL);
     }
     tlb_notdirty_redo_n -= n;
     memmove(notdirty_redo, notdirty_redo + n,
@@ -1851,8 +1855,13 @@ static bool notdirty_write(CPUState *cpu, vaddr mem_vaddr, unsigned size,
 {
     ram_addr_t ram_addr = mem_vaddr + full->xlat_offset;
     bool redo = false;
+    bool keep_clean = false;
 
     trace_memory_notdirty_write_access(mem_vaddr, ram_addr, size);
+    if (unlikely(tcg_handoff)) {
+        /* An engine has pages code-clean to hear of the writes to them. */
+        keep_clean = tcg_handoff->note_write(ram_addr, size, true);
+    }
 
     if (!physical_memory_get_dirty_flag(ram_addr, DIRTY_MEMORY_CODE)) {
         if (cpu->tcg_cflags & CF_PARALLEL) {
@@ -1863,7 +1872,8 @@ static bool notdirty_write(CPUState *cpu, vaddr mem_vaddr, unsigned size,
                 redo = true;
             }
         }
-        tb_invalidate_phys_range_fast(cpu, ram_addr, size, retaddr);
+        tb_invalidate_phys_range_fast(cpu, ram_addr, size, retaddr,
+                                      keep_clean);
     }
 
     /*
@@ -1976,7 +1986,18 @@ int probe_access_full_mmu(CPUArchState *env, vaddr addr, int size,
     /* Handle clean RAM pages.  */
     if (unlikely(flags & TLB_NOTDIRTY)) {
         int dirtysize = probe_dirty_size(addr, size);
-        notdirty_write(env_cpu(env), addr, dirtysize, *pfull, 0, true);
+
+        if (unlikely(tcg_handoff)) {
+            /*
+             * This is a page table walk, which at most sets accessed and dirty
+             * bits. An engine need not drop what it has for the page.
+             */
+            physical_memory_set_dirty_range(addr + (*pfull)->xlat_offset,
+                                            dirtysize, DIRTY_CLIENTS_NOCODE);
+        } else {
+            notdirty_write(env_cpu(env), addr, dirtysize, *pfull, 0,
+                           true);
+        }
         flags &= ~TLB_NOTDIRTY;
     }
 
@@ -2336,7 +2357,8 @@ static inline void mmu_redo(CPUState *cpu, MMULookupLocals *l)
     for (int i = 0; i < 2; i++) {
         if (unlikely(l->page[i].redo)) {
             tb_invalidate_phys_range_fast(cpu, l->page[i].redo_start,
-                                          l->page[i].size, 0);
+                                          l->page[i].size, 0,
+                                          tcg_handoff != NULL);
         }
     }
 }

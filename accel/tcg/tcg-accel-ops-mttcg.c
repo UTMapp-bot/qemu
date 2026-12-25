@@ -33,6 +33,7 @@
 #include "qemu/guest-random.h"
 #include "hw/core/boards.h"
 #include "accel/tcg/cpu-loop.h"
+#include "accel/tcg/handoff.h"
 #include "tcg/startup.h"
 #include "tcg-accel-ops.h"
 #include "tcg-accel-ops-mttcg.h"
@@ -94,6 +95,9 @@ static void *mttcg_cpu_thread_fn(void *arg)
 
             bql_unlock();
             excp = tcg_cpu_exec(cpu);
+            if (unlikely(tcg_handoff)) {
+                tcg_handoff->left_tcg(cpu);
+            }
             bql_lock();
             switch (excp) {
             case EXCP_DEBUG:
@@ -104,6 +108,9 @@ static void *mttcg_cpu_thread_fn(void *arg)
                  * Usually cpu->halted is set, but may have already been
                  * reset by another thread by the time we arrive here.
                  */
+                break;
+            case EXCP_HANDOFF:
+                tcg_handoff->run(cpu);
                 break;
             case EXCP_ATOMIC:
                 bql_unlock();
@@ -116,6 +123,9 @@ static void *mttcg_cpu_thread_fn(void *arg)
         }
     } while (!cpu->unplug || cpu_can_run(cpu));
 
+    if (unlikely(tcg_handoff)) {
+        tcg_handoff->destroy(cpu);
+    }
     tcg_cpu_destroy(cpu);
     bql_unlock();
     rcu_remove_force_rcu_notifier(&force_rcu.notifier);
