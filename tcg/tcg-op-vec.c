@@ -754,6 +754,15 @@ void tcg_gen_bitsel_vec(unsigned vece, TCGv_vec r, TCGv_vec a,
     }
 }
 
+void tcg_gen_tbl_vec(TCGv_vec r, TCGv_vec a, TCGv_vec b, TCGv_vec idx)
+{
+    tcg_debug_assert(tcgv_vec_temp(r)->base_type == TCG_TYPE_V128);
+    tcg_debug_assert(tcg_can_emit_vec_op(INDEX_op_tbl_vec,
+                                         TCG_TYPE_V128, MO_8) > 0);
+    vec_gen_4(INDEX_op_tbl_vec, TCG_TYPE_V128, MO_8, tcgv_vec_arg(r),
+              tcgv_vec_arg(a), tcgv_vec_arg(b), tcgv_vec_arg(idx));
+}
+
 static void check_fp_vec(TCGv_vec r, unsigned vece)
 {
     tcg_debug_assert(vece == MO_32 || vece == MO_64);

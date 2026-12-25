@@ -2502,6 +2502,8 @@ bool tcg_op_supported(TCGOpcode op, TCGType type, unsigned flags)
         return has_type && TCG_TARGET_HAS_bitsel_vec;
     case INDEX_op_cmpsel_vec:
         return has_type && TCG_TARGET_HAS_cmpsel_vec;
+    case INDEX_op_tbl_vec:
+        return type == TCG_TYPE_V128 && has_type && TCG_TARGET_HAS_tbl_vec;
     case INDEX_op_fp1_vec:
     case INDEX_op_fp2_vec:
     case INDEX_op_fpmadd_vec:
