@@ -2016,6 +2016,10 @@ uint64_t gt_direct_access_timer_offset(CPUARMState *env, int timeridx);
  * all EL1" scope; this covers stage 1 and stage 2.
  */
 int alle1_tlbmask(CPUARMState *env);
+/* The MMU indexes of the EL1&0 regime, whose entries belong to an ASID. */
+#define ARM_E10_IDXMAP                                                  \
+    (ARMMMUIdxBit_E10_0 | ARMMMUIdxBit_E10_0_GCS |                      \
+     ARMMMUIdxBit_E10_1 | ARMMMUIdxBit_E10_1_PAN | ARMMMUIdxBit_E10_1_GCS)
 /*
  * Return mask of ARMMMUIdxBit values corresponding to an "invalidate
  * all EL2&0" scope.
