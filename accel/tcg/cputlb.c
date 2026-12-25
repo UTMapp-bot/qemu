@@ -639,6 +639,8 @@ static bool tlb_flush_range_locked(CPUState *cpu, int midx,
     CPUTLBDesc *d = &cpu->neg.tlb.d[midx];
     CPUTLBDescFast *f = cpu_tlb_fast(cpu, midx);
     vaddr mask = MAKE_64BIT_MASK(0, bits);
+    vaddr lp_addr = d->large_page_addr;
+    vaddr lp_last = ~d->large_page_mask;
 
     /*
      * If @bits is smaller than the tlb size, there may be multiple entries
@@ -656,11 +658,12 @@ static bool tlb_flush_range_locked(CPUState *cpu, int midx,
     }
 
     /*
-     * Check if we need to flush due to large pages.
-     * Because large_page_mask contains all 1's from the msb,
-     * we only need to test the end of the range.
+     * Check if we need to flush due to large pages: if the range starts in
+     * the region of these, or that in the range.
      */
-    if (((addr + len - 1) & d->large_page_mask) == d->large_page_addr) {
+    if (lp_addr != (vaddr)-1 &&
+        (lp_last >= mask || ((addr - lp_addr) & mask) <= lp_last ||
+         ((lp_addr - addr) & mask) < len)) {
         tlb_flush_one_mmuidx_locked(cpu, midx, get_clock_realtime());
         return true;
     }
