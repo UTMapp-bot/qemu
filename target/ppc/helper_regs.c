@@ -328,9 +328,10 @@ void cpu_interrupt_exittb(CPUState *cs)
 {
     /*
      * We don't need to worry about translation blocks
-     * unless running with TCG.
+     * unless running with TCG.  The instructions which get here on the CPU's
+     * own thread end their TB, and look up the next one with the new state.
      */
-    if (tcg_enabled()) {
+    if (tcg_enabled() && !qemu_cpu_is_self(cs)) {
         BQL_LOCK_GUARD();
         cpu_interrupt(cs, CPU_INTERRUPT_EXITTB);
     }
