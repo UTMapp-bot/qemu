@@ -107,6 +107,7 @@ struct Core99MachineState {
     MachineState parent;
 
     Core99ViaConfig via_config;
+    bool agp;
 };
 
 static void fw_cfg_boot_set(void *opaque, const char *boot_device,
@@ -327,6 +328,7 @@ static void ppc_core99_init(MachineState *machine)
         /* Uninorth main bus - this must be last to make it the default */
         uninorth_pci_dev = qdev_new(TYPE_UNI_NORTH_PCI_HOST_BRIDGE);
         qdev_prop_set_uint32(uninorth_pci_dev, "ofw-addr", 0xf2000000);
+        qdev_prop_set_bit(uninorth_pci_dev, "agp", core99_machine->agp);
         s = SYS_BUS_DEVICE(uninorth_pci_dev);
         sysbus_realize_and_unref(s, &error_fatal);
         sysbus_mmio_map(s, 0, 0xf2800000);
@@ -622,6 +624,16 @@ static void core99_set_via_config(Object *obj, const char *value, Error **errp)
     }
 }
 
+static bool core99_get_agp(Object *obj, Error **errp)
+{
+    return CORE99_MACHINE(obj)->agp;
+}
+
+static void core99_set_agp(Object *obj, bool value, Error **errp)
+{
+    CORE99_MACHINE(obj)->agp = value;
+}
+
 static void core99_instance_init(Object *obj)
 {
     Core99MachineState *cms = CORE99_MACHINE(obj);
@@ -633,6 +645,10 @@ static void core99_instance_init(Object *obj)
     object_property_set_description(obj, "via",
                                     "Set VIA configuration. "
                                     "Valid values are cuda, pmu and pmu-adb");
+    object_property_add_bool(obj, "agp", core99_get_agp, core99_set_agp);
+    object_property_set_description(obj, "agp",
+                                    "Make the PCI bus an AGP bus, for the "
+                                    "ati-radeon-9700 (32-bit CPUs only)");
 }
 
 static const TypeInfo core99_machine_info = {

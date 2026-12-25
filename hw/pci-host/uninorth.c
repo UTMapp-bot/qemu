@@ -28,8 +28,35 @@
 #include "qemu/module.h"
 #include "hw/pci/pci_device.h"
 #include "hw/pci/pci_host.h"
+#include "hw/core/qdev-properties.h"
+#include "hw/pci/agp.h"
 #include "hw/pci-host/uninorth.h"
+#include "migration/vmstate.h"
+#include "system/address-spaces.h"
+#include "system/memory_cached.h"
 #include "trace.h"
+
+/*
+ * The AGP side of a bridge: the capability and, right after it, the registers
+ * of the GART (see drivers/char/agp/uninorth-agp.c in Linux)
+ */
+#define UNI_N_AGP_CAP           0x80
+#define UNI_N_CFG_GART_BASE     0x8c    /* table | size in units of 4 MiB */
+#define UNI_N_CFG_AGP_BASE      0x90    /* aperture, in the top 4 bits */
+#define UNI_N_CFG_GART_CTRL     0x94
+#define UNI_N_CFG_INTERNAL_STATUS 0x98
+#define   UNI_N_AGP_IDLE        (1u << 0)
+
+#define TYPE_UNI_NORTH_PCI "uni-north-pci"
+OBJECT_DECLARE_SIMPLE_TYPE(UNINMainPCIHost, UNI_NORTH_PCI)
+
+struct UNINMainPCIHost {
+    PCIDevice parent_obj;
+
+    bool agp;
+    /* copies of the registers above, for agp_translate() on any thread */
+    uint32_t gart_base, agp_base;
+};
 
 static int pci_unin_map_irq(PCIDevice *pci_dev, int irq_num)
 {
@@ -118,6 +145,15 @@ static void pci_unin_main_realize(DeviceState *dev, Error **errp)
 {
     UNINHostState *s = UNI_NORTH_PCI_HOST_BRIDGE(dev);
     PCIHostState *h = PCI_HOST_BRIDGE(dev);
+    PCIDevice *bridge;
+
+    if (s->agp) {
+        /*
+         * The video memory of an AGP card does not fit into 256 MiB together
+         * with everything else. Nothing is in the way up to 0xefffffff.
+         */
+        memory_region_set_size(&s->pci_hole, 0x70000000ULL);
+    }
 
     h->bus = pci_register_root_bus(dev, NULL,
                                    pci_unin_set_irq, pci_unin_map_irq,
@@ -126,7 +162,9 @@ static void pci_unin_main_realize(DeviceState *dev, Error **errp)
                                    &s->pci_io,
                                    PCI_DEVFN(11, 0), 4, TYPE_PCI_BUS);
 
-    pci_create_simple(h->bus, PCI_DEVFN(11, 0), "uni-north-pci");
+    bridge = pci_new(PCI_DEVFN(11, 0), TYPE_UNI_NORTH_PCI);
+    qdev_prop_set_bit(DEVICE(bridge), "agp", s->agp);
+    pci_realize_and_unref(bridge, h->bus, &error_fatal);
 
     /*
      * DEC 21154 bridge was unused for many years, this comment is
@@ -274,6 +312,74 @@ static void pci_unin_internal_init(Object *obj)
     qdev_init_gpio_out(DEVICE(obj), s->irqs, ARRAY_SIZE(s->irqs));
 }
 
+static bool unin_agp_translate(AGPBridge *b, uint32_t agp_addr,
+                               dma_addr_t *addr)
+{
+    UNINMainPCIHost *s = UNI_NORTH_PCI(b);
+    MemoryRegionCache cache;
+    uint32_t base = qatomic_read(&s->gart_base);
+    uint32_t page = (agp_addr -
+                     (qatomic_read(&s->agp_base) & 0xf0000000)) >> 12;
+    uint32_t pte = 0;
+
+    if (!(base & 0xfffff000)) {
+        return false;
+    }
+    /* only from RAM: the caller may not hold the BQL */
+    if (address_space_cache_init(&cache, &address_space_memory,
+                                 (hwaddr)(base & 0xfffff000) + page * 4, 4,
+                                 false) == 4 && cache.ptr) {
+        pte = ldl_le_phys_cached(&cache, 0);
+    }
+    address_space_cache_destroy(&cache);
+    if (!pte) {
+        return false;
+    }
+    *addr = (pte & 0xfffff000) | (agp_addr & 0xfff);
+    return true;
+}
+
+static void unin_main_agp_update(UNINMainPCIHost *s)
+{
+    PCIDevice *d = PCI_DEVICE(s);
+
+    qatomic_set(&s->gart_base, pci_get_long(d->config + UNI_N_CFG_GART_BASE));
+    qatomic_set(&s->agp_base, pci_get_long(d->config + UNI_N_CFG_AGP_BASE));
+}
+
+static void unin_main_pci_host_write_config(PCIDevice *d, uint32_t addr,
+                                            uint32_t val, int len)
+{
+    pci_default_write_config(d, addr, val, len);
+    unin_main_agp_update(UNI_NORTH_PCI(d));
+}
+
+/*
+ * Mac OS X looks for the AGP capability on the host bridge itself, and takes
+ * no card on the bus for an AGP one without it.
+ */
+static void unin_main_agp_realize(PCIDevice *d, Error **errp)
+{
+    int cap = pci_add_capability(d, PCI_CAP_ID_AGP, UNI_N_AGP_CAP,
+                                 PCI_AGP_SIZEOF, errp);
+
+    if (cap < 0) {
+        return;
+    }
+    d->config[cap + PCI_AGP_VERSION] = 0x20;
+    pci_set_long(d->config + cap + PCI_AGP_STATUS,
+                 0x1f000000 | PCI_AGP_STATUS_SBA | PCI_AGP_STATUS_RATE4 |
+                 PCI_AGP_STATUS_RATE2 | PCI_AGP_STATUS_RATE1);
+    pci_set_long(d->wmask + cap + PCI_AGP_COMMAND, 0xffffffff);
+    pci_set_long(d->wmask + UNI_N_CFG_GART_BASE, 0xffffffff);
+    pci_set_long(d->wmask + UNI_N_CFG_AGP_BASE, 0xffffffff);
+    pci_set_long(d->wmask + UNI_N_CFG_GART_CTRL, 0xffffffff);
+    /* drivers wait for the link to become idle */
+    pci_set_long(d->config + UNI_N_CFG_INTERNAL_STATUS, UNI_N_AGP_IDLE);
+    /* kMacRISCPCIAddressSelect: 0x80000000 to 0xefffffff, one bit each */
+    d->config[0x4b] = 0x7f;
+}
+
 static void unin_main_pci_host_realize(PCIDevice *d, Error **errp)
 {
     d->config[PCI_CACHE_LINE_SIZE] = 0x08;
@@ -289,6 +395,10 @@ static void unin_main_pci_host_realize(PCIDevice *d, Error **errp)
     d->config[0x49] = 0x0;
     d->config[0x4a] = 0x0;
     d->config[0x4b] = 0x1;
+
+    if (UNI_NORTH_PCI(d)->agp) {
+        unin_main_agp_realize(d, errp);
+    }
 }
 
 static void unin_agp_pci_host_realize(PCIDevice *d, Error **errp)
@@ -311,12 +421,44 @@ static void unin_internal_pci_host_realize(PCIDevice *d, Error **errp)
     d->config[PCI_CAPABILITY_LIST] = 0x00;
 }
 
+static bool unin_main_agp_needed(void *opaque)
+{
+    return UNI_NORTH_PCI(opaque)->agp;
+}
+
+static int unin_main_agp_post_load(void *opaque, int version_id)
+{
+    unin_main_agp_update(opaque);
+    return 0;
+}
+
+static const VMStateDescription vmstate_unin_main_agp = {
+    .name = "uni-north-pci/agp",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .needed = unin_main_agp_needed,
+    .post_load = unin_main_agp_post_load,
+    .fields = (const VMStateField[]) {
+        VMSTATE_PCI_DEVICE(parent_obj, UNINMainPCIHost),
+        VMSTATE_END_OF_LIST()
+    }
+};
+
+static const Property unin_main_pci_host_props[] = {
+    DEFINE_PROP_BOOL("agp", UNINMainPCIHost, agp, false),
+};
+
 static void unin_main_pci_host_class_init(ObjectClass *klass, const void *data)
 {
     PCIDeviceClass *k = PCI_DEVICE_CLASS(klass);
     DeviceClass *dc = DEVICE_CLASS(klass);
+    AGPBridgeClass *ac = AGP_BRIDGE_CLASS(klass);
 
+    ac->translate = unin_agp_translate;
+    dc->vmsd = &vmstate_unin_main_agp;
+    device_class_set_props(dc, unin_main_pci_host_props);
     k->realize   = unin_main_pci_host_realize;
+    k->config_write = unin_main_pci_host_write_config;
     k->vendor_id = PCI_VENDOR_ID_APPLE;
     k->device_id = PCI_DEVICE_ID_APPLE_UNI_N_PCI;
     k->revision  = 0x00;
@@ -329,12 +471,13 @@ static void unin_main_pci_host_class_init(ObjectClass *klass, const void *data)
 }
 
 static const TypeInfo unin_main_pci_host_info = {
-    .name = "uni-north-pci",
+    .name = TYPE_UNI_NORTH_PCI,
     .parent = TYPE_PCI_DEVICE,
-    .instance_size = sizeof(PCIDevice),
+    .instance_size = sizeof(UNINMainPCIHost),
     .class_init = unin_main_pci_host_class_init,
     .interfaces = (const InterfaceInfo[]) {
         { INTERFACE_CONVENTIONAL_PCI_DEVICE },
+        { TYPE_AGP_BRIDGE },
         { },
     },
 };
@@ -426,6 +569,7 @@ static const TypeInfo unin_internal_pci_host_info = {
 
 static const Property pci_unin_main_pci_host_props[] = {
     DEFINE_PROP_UINT32("ofw-addr", UNINHostState, ofw_addr, -1),
+    DEFINE_PROP_BOOL("agp", UNINHostState, agp, false),
 };
 
 static void pci_unin_main_class_init(ObjectClass *klass, const void *data)
