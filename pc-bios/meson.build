@@ -50,6 +50,7 @@ blobs = [
   'openbios-sparc64',
   'openbios-ppc',
   'openbios-ppc-r100',
+  'openbios-ppc-r300',
   'QEMU,tcx.bin',
   'QEMU,cgthree.bin',
   'pxe-e1000.rom',

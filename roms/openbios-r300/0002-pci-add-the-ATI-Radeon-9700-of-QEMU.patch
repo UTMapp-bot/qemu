@@ -1,0 +1,114 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: osy <osy@turing.llc>
+Date: Thu, 24 Dec 2026 20:12:31 -0800
+Subject: [PATCH] pci: add the ATI Radeon 9700 of QEMU
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+QEMU's ati-radeon-9700 has the registers of its VGA card too, so the same
+FCode and the same driver for Mac OS (qemu_vga.ndrv) work. They go by the
+name of the node, which therefore stays QEMU,VGA. The driver of Mac OS X
+finds the card by its PCI ID and reads the size of the memory from the node;
+the model is what System Profiler shows.
+
+The aperture has 128 MB or more and is aligned to its size. Give the bus of
+the mac99 machine all of the range that the host bridge passes on, as the
+first 256 MB can be too small for it.
+
+Based on the change to OpenBIOS in https://github.com/linuxkid473/ppc-osx-vgpu
+by Bruno Castelló.
+
+Assisted-by: Claude:claude-opus-5-6
+---
+ arch/ppc/qemu/init.c   | 4 ++--
+ drivers/pci.c          | 9 +++++++++
+ drivers/pci_database.c | 7 +++++++
+ drivers/pci_database.h | 1 +
+ include/drivers/pci.h  | 1 +
+ 5 files changed, 20 insertions(+), 2 deletions(-)
+
+diff --git a/arch/ppc/qemu/init.c b/arch/ppc/qemu/init.c
+index 253394c..68d894f 100644
+--- a/arch/ppc/qemu/init.c
++++ b/arch/ppc/qemu/init.c
+@@ -142,12 +142,12 @@ static const pci_arch_t known_arch[] = {
+         .cfg_len = 0x02000000,
+         .host_pci_base = 0x0,
+         .pci_mem_base = 0x80000000,
+-        .mem_len = 0x10000000,
++        .mem_len = 0x70000000,
+         .io_base = 0xf2000000,
+         .io_len = 0x00800000,
+         .host_ranges = {
+             { .type = IO_SPACE, .parentaddr = 0, .childaddr = 0xf2000000, .len = 0x00800000 },
+-            { .type = MEMORY_SPACE_32, .parentaddr = 0x80000000, .childaddr = 0x80000000, .len = 0x10000000 },
++            { .type = MEMORY_SPACE_32, .parentaddr = 0x80000000, .childaddr = 0x80000000, .len = 0x70000000 },
+             { .type = 0, .parentaddr = 0, .childaddr = 0, .len = 0 }
+          },
+         .irqs = { 0x1b, 0x1c, 0x1d, 0x1e }
+diff --git a/drivers/pci.c b/drivers/pci.c
+index c7ae0aa..26edbf3 100644
+--- a/drivers/pci.c
++++ b/drivers/pci.c
+@@ -1053,6 +1053,15 @@ int vga_config_cb (const pci_config_t *config)
+ 	return 0;
+ }
+ 
++/* a VGA with what Mac OS X looks for in the node of a Radeon */
++int ati_r300_config_cb(const pci_config_t *config)
++{
++        vga_config_cb(config);
++        /* the aperture is as large as the memory */
++        set_int_property(get_cur_dev(), "VRAM,totalsize", config->sizes[0]);
++        return 0;
++}
++
+ int ebus_config_cb(const pci_config_t *config)
+ {
+ #ifdef CONFIG_DRIVER_EBUS
+diff --git a/drivers/pci_database.c b/drivers/pci_database.c
+index 1cb0727..7b67710 100644
+--- a/drivers/pci_database.c
++++ b/drivers/pci_database.c
+@@ -245,6 +245,13 @@ static const pci_dev_t vga_devices[] = {
+         0, 0, 0,
+         NULL, NULL,
+     },
++    {
++        /* QEMU's ati-radeon-9700 has the registers of its VGA as well */
++        PCI_VENDOR_ID_ATI, PCI_DEVICE_ID_ATI_R300_ND,
++        NULL, "QEMU,VGA", "ATY,R300",    "VGA\0",
++        0, 0, 0,
++        ati_r300_config_cb, NULL,
++    },
+     {
+         PCI_VENDOR_ID_QEMU, PCI_DEVICE_ID_QEMU_VGA,
+         NULL, "QEMU,VGA", "QEMU VGA",    "VGA\0",
+diff --git a/drivers/pci_database.h b/drivers/pci_database.h
+index e39ebfb..eb4ec9e 100644
+--- a/drivers/pci_database.h
++++ b/drivers/pci_database.h
+@@ -34,6 +34,7 @@ extern int eth_config_cb(const pci_config_t *config);
+ extern int macio_heathrow_config_cb(const pci_config_t *config);
+ extern int macio_keylargo_config_cb(const pci_config_t *config);
+ extern int vga_config_cb(const pci_config_t *config);
++extern int ati_r300_config_cb(const pci_config_t *config);
+ extern int host_config_cb(const pci_config_t *config);
+ extern int sabre_config_cb(const pci_config_t *config);
+ extern int bridge_config_cb(const pci_config_t *config);
+diff --git a/include/drivers/pci.h b/include/drivers/pci.h
+index 990d071..0229cf5 100644
+--- a/include/drivers/pci.h
++++ b/include/drivers/pci.h
+@@ -193,6 +193,7 @@ extern const pci_arch_t *arch;
+ 
+ #define PCI_VENDOR_ID_ATI                0x1002
+ #define PCI_DEVICE_ID_ATI_RAGE128_PF     0x5046
++#define PCI_DEVICE_ID_ATI_R300_ND        0x4e44
+ 
+ #define PCI_VENDOR_ID_DEC                0x1011
+ #define PCI_DEVICE_ID_DEC_21154          0x0026
+-- 
+2.54.0 (Apple Git-157)
+
