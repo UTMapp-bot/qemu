@@ -154,10 +154,16 @@ if have_system
   endif
 
   r300_test = files('../../hw/display/r300/r300_draw.c',
+                    '../../hw/display/r300/r300_msl.c',
                     '../../hw/display/r300/r300_pvs.c',
                     '../../hw/display/r300/r300_soft.c',
                     '../../hw/display/r300/r300_tex.c',
                     '../../hw/display/r300/r300_us.c')
+  if host_os == 'darwin'
+    r300_test += files('../../hw/display/r300/r300_metal.m')
+    r300_test += dependency('appleframeworks',
+                            modules: ['Foundation', 'Metal'])
+  endif
   tests += {'test-r300': r300_test}
 
   # Some tests: test-char, test-qdev-global-props, and test-qga,
