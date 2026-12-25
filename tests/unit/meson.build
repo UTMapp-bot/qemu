@@ -154,6 +154,14 @@ if have_system
   if config_host_data.get('CONFIG_INOTIFY1')
     tests += {'test-util-filemonitor': []}
   endif
+  if host_os == 'darwin'
+    tests += {
+      'test-virtio-fs': [
+        meson.project_source_root() / 'hw/virtio/virtio-fs-host-darwin.c',
+        meson.project_source_root() / 'hw/virtio/virtio-fs-server.c',
+      ],
+    }
+  endif
 
   # Some tests: test-char, test-qdev-global-props, and test-qga,
   # are not runnable under TSan due to a known issue.
