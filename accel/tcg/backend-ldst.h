@@ -38,4 +38,27 @@
         }                         \
     } while (0)
 
+/**
+ * cpu_order_load:
+ * @cpu: CPUState
+ *
+ * Generated code keeps the guest's memory order with a barrier before each
+ * access, which also orders it after what a helper loaded; but TCTI may do so
+ * with load-acquire and store-release instructions (tcg_ldst_ordered()), and
+ * a load-acquire can pass a plain load before it. So order a helper's load
+ * before the loads that follow. A store-release needs no help.
+ */
+#ifdef CONFIG_TCG_THREADED_INTERPRETER
+#define cpu_order_load(cpu)       \
+    do {                          \
+        if (((cpu)->tcg_cflags & CF_PARALLEL) &&                              \
+            tcg_req_mo((cpu)->cc->tcg_ops->guest_default_memory_order,        \
+                       TCG_MO_LD_LD)) {                                       \
+            smp_rmb();            \
+        }                         \
+    } while (0)
+#else
+#define cpu_order_load(cpu)       ((void)(cpu))
+#endif
+
 #endif

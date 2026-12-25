@@ -35,7 +35,8 @@ if get_option('tcg_threaded_interpreter')
     'misc', 'setcond', 'brcond', 'compare', 'mov',
     'load_unsigned', 'load_signed', 'store',
     'arithmetic', 'logical', 'bitwise', 'extension', 'byteswap',
-    'qemu_ld_a32', 'qemu_ld_a64', 'qemu_st_a32', 'qemu_st_a64',
+    'qemu_ld_a32', 'qemu_ld_a64', 'qemu_ld_ord_a32', 'qemu_ld_ord_a64',
+    'qemu_st_a32', 'qemu_st_a64', 'qemu_st_ord_a32', 'qemu_st_ord_a64',
     'qemu_ldst_i128',
     'simd_base', 'simd_arithmetic', 'simd_logical', 'simd_immediate',
   ]

@@ -25,6 +25,18 @@
 #ifndef TCG_STARTUP_H
 #define TCG_STARTUP_H
 
+#ifdef CONFIG_TCG_THREADED_INTERPRETER
+/*
+ * Set once, from -accel tcg,tcti-ordered=, before any translation. Off makes
+ * TCTI order guest accesses with barriers even where the host has LRCPC and
+ * LSE2, as on hosts without them, so that tests can run those gadgets. See
+ * tcg_ldst_ordered().
+ */
+extern bool tcg_tcti_ordered;
+#else
+#define tcg_tcti_ordered  false
+#endif
+
 /**
  * tcg_init: Initialize the TCG runtime
  * @tb_size: translation buffer size
