@@ -80,6 +80,10 @@ static hwaddr ppc_hash32_bat_lookup(PowerPCCPU *cpu, target_ulong ea,
             hwaddr raddr = (batl & mask) | (ea & ~mask);
 
             *prot = ppc_hash32_bat_prot(batu, batl);
+            if (!ifetch) {
+                /* No code is fetched through a DBAT. */
+                *prot &= ~PAGE_EXEC;
+            }
 
             return raddr & TARGET_PAGE_MASK;
         }
