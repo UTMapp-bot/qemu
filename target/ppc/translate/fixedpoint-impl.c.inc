@@ -69,8 +69,9 @@ static bool trans_BRH(DisasContext *ctx, arg_BRH *a)
  * Fixed-Point Load/Store Instructions
  */
 
-static bool do_ldst(DisasContext *ctx, int rt, int ra, TCGv displ, bool update,
-                    bool store, MemOp mop)
+/* EA = (ra|0) + rb, or + si if rb is -1 */
+static bool do_ldst(DisasContext *ctx, int rt, int ra, int rb, target_long si,
+                    bool update, bool store, MemOp mop)
 {
     TCGv ea;
 
@@ -78,10 +79,13 @@ static bool do_ldst(DisasContext *ctx, int rt, int ra, TCGv displ, bool update,
         gen_invalid(ctx);
         return true;
     }
+    mop ^= ctx->default_tcg_memop_mask;
+    if (rcg_load_store(ctx, store, rt, ra, rb, si, update, mop)) {
+        return true;
+    }
     gen_set_access_type(ctx, ACCESS_INT);
 
-    ea = do_ea_calc(ctx, ra, displ);
-    mop ^= ctx->default_tcg_memop_mask;
+    ea = do_ea_calc(ctx, ra, rb < 0 ? tcg_constant_tl(si) : cpu_gpr[rb]);
     if (store) {
         tcg_gen_qemu_st_tl(cpu_gpr[rt], ea, ctx->mem_idx, mop);
     } else {
@@ -96,7 +100,7 @@ static bool do_ldst(DisasContext *ctx, int rt, int ra, TCGv displ, bool update,
 static bool do_ldst_D(DisasContext *ctx, arg_D *a, bool update, bool store,
                       MemOp mop)
 {
-    return do_ldst(ctx, a->rt, a->ra, tcg_constant_tl(a->si), update, store, mop);
+    return do_ldst(ctx, a->rt, a->ra, -1, a->si, update, store, mop);
 }
 
 static bool do_ldst_PLS_D(DisasContext *ctx, arg_PLS_D *a, bool update,
@@ -112,7 +116,7 @@ static bool do_ldst_PLS_D(DisasContext *ctx, arg_PLS_D *a, bool update,
 static bool do_ldst_X(DisasContext *ctx, arg_X *a, bool update,
                       bool store, MemOp mop)
 {
-    return do_ldst(ctx, a->rt, a->ra, cpu_gpr[a->rb], update, store, mop);
+    return do_ldst(ctx, a->rt, a->ra, a->rb, 0, update, store, mop);
 }
 
 static bool do_ldst_quad(DisasContext *ctx, arg_D *a, bool store, bool prefixed)
@@ -397,11 +401,17 @@ static bool do_cmp_X(DisasContext *ctx, arg_X_bfl *a, bool s)
                         s ? "" : "L", ctx->cia);
             }
         }
+        if (rcg_compare(ctx, false, s, a->bf, a->ra, a->rb, 0)) {
+            return true;
+        }
         gen_op_cmp32(cpu_gpr[a->ra], cpu_gpr[a->rb], s, a->bf);
         return true;
     }
 
     /* For 64-bit implementations, deal with bit L accordingly. */
+    if (rcg_compare(ctx, a->l, s, a->bf, a->ra, a->rb, 0)) {
+        return true;
+    }
     if (a->l) {
         gen_op_cmp(cpu_gpr[a->ra], cpu_gpr[a->rb], s, a->bf);
     } else {
@@ -435,11 +445,17 @@ static bool do_cmp_D(DisasContext *ctx, arg_D_bf *a, bool s)
                         s ? "I" : "LI", ctx->cia);
             }
         }
+        if (rcg_compare(ctx, false, s, a->bf, a->ra, -1, a->imm)) {
+            return true;
+        }
         gen_op_cmp32(cpu_gpr[a->ra], tcg_constant_tl(a->imm), s, a->bf);
         return true;
     }
 
     /* For 64-bit implementations, deal with bit L accordingly. */
+    if (rcg_compare(ctx, a->l, s, a->bf, a->ra, -1, a->imm)) {
+        return true;
+    }
     if (a->l) {
         gen_op_cmp(cpu_gpr[a->ra], tcg_constant_tl(a->imm), s, a->bf);
     } else {
@@ -503,6 +519,11 @@ static bool trans_CMPEQB(DisasContext *ctx, arg_CMPEQB *a)
 
 static bool trans_ADDI(DisasContext *ctx, arg_D *a)
 {
+    if (a->ra
+        ? rcg_alu(ctx, RCG(ADDI), false, false, a->rt, a->ra, -1, a->si)
+        : rcg_alu(ctx, RCG(LI), false, false, a->rt, -1, -1, a->si)) {
+        return true;
+    }
     if (a->ra) {
         tcg_gen_addi_tl(cpu_gpr[a->rt], cpu_gpr[a->ra], a->si);
     } else {
@@ -548,6 +569,15 @@ static bool trans_MTCRF(DisasContext *ctx, arg_MTCRF *a)
 
     crm = a->fxm;
 
+    if (crm == 0xff && rcg_one_reg(ctx, RCG(MTCR), -1, a->rt)) {
+        return true;
+    }
+    if (is_power_of_2(crm) &&
+        rcg_move_crf(ctx, RCG(MTOCRF), 7 - ctz32(crm), -1, a->rt,
+                     ctz32(crm) * 4)) {
+        return true;
+    }
+
     temp = tcg_temp_new_i32();
     tcg_gen_trunc_tl_i32(temp, cpu_gpr[a->rt]);
 
@@ -569,8 +599,13 @@ static bool trans_MTOCRF(DisasContext *ctx, arg_MTOCRF *a)
 
     /* Checking crm > 0 and set_bits(crm) == 1 */
     if (crm && ((crm & (crm - 1)) == 0)) {
-        TCGv_i32 temp = tcg_temp_new_i32();
+        TCGv_i32 temp;
+
         crn = ctz32(crm);
+        if (rcg_move_crf(ctx, RCG(MTOCRF), 7 - crn, -1, a->rt, crn * 4)) {
+            return true;
+        }
+        temp = tcg_temp_new_i32();
         tcg_gen_trunc_tl_i32(temp, cpu_gpr[a->rt]);
         tcg_gen_shri_i32(temp, temp, crn * 4);
         tcg_gen_andi_i32(cpu_crf[7 - crn], temp, 0xf);
@@ -588,6 +623,9 @@ static bool trans_MFOCR(DisasContext *ctx, arg_MFOCR *a)
     /* Checking crm > 0 and set_bits(crm) == 1 */
     if (likely(crm && ((crm & (crm - 1)) == 0))) {
         crn = ctz32(crm);
+        if (rcg_move_crf(ctx, RCG(MFOCRF), -1, 7 - crn, a->rt, crn * 4)) {
+            return true;
+        }
         tcg_gen_extu_i32_tl(cpu_gpr[a->rt], cpu_crf[7 - crn]);
         tcg_gen_shli_tl(cpu_gpr[a->rt],
                         cpu_gpr[a->rt], crn * 4);
@@ -598,7 +636,12 @@ static bool trans_MFOCR(DisasContext *ctx, arg_MFOCR *a)
 
 static bool trans_MFCR(DisasContext *ctx, arg_MFCR *a)
 {
-    TCGv_i32 t0 = tcg_temp_new_i32();
+    TCGv_i32 t0;
+
+    if (rcg_one_reg(ctx, RCG(MFCR), a->rt, -1)) {
+        return true;
+    }
+    t0 = tcg_temp_new_i32();
     tcg_gen_mov_i32(t0, cpu_crf[0]);
     tcg_gen_shli_i32(t0, t0, 4);
     tcg_gen_or_i32(t0, t0, cpu_crf[1]);
@@ -620,11 +663,16 @@ static bool trans_MFCR(DisasContext *ctx, arg_MFCR *a)
 }
 
 static bool cr_logic_common(DisasContext *ctx, arg_X *a,
-                            void (*tcg_op)(TCGv_i32, TCGv_i32, TCGv_i32))
+                            void (*tcg_op)(TCGv_i32, TCGv_i32, TCGv_i32),
+                            int rcg)
 {
     uint8_t bitmask;
     int sh;
     TCGv_i32 t0, t1;
+
+    if (rcg_cr_logic(ctx, rcg, a->rt, a->ra, a->rb)) {
+        return true;
+    }
     sh = (a->rt & 0x03) - (a->ra & 0x03);
     t0 = tcg_temp_new_i32();
     t1 = tcg_temp_new_i32();
@@ -655,14 +703,14 @@ static bool cr_logic_common(DisasContext *ctx, arg_X *a,
     return true;
 }
 
-TRANS(CRAND, cr_logic_common, tcg_gen_and_i32);
-TRANS(CROR, cr_logic_common, tcg_gen_or_i32);
-TRANS(CRXOR, cr_logic_common, tcg_gen_xor_i32);
-TRANS(CRNAND, cr_logic_common, tcg_gen_nand_i32);
-TRANS(CRNOR, cr_logic_common, tcg_gen_nor_i32);
-TRANS(CRANDC, cr_logic_common, tcg_gen_andc_i32);
-TRANS(CREQV, cr_logic_common, tcg_gen_eqv_i32);
-TRANS(CRORC, cr_logic_common, tcg_gen_orc_i32);
+TRANS(CRAND, cr_logic_common, tcg_gen_and_i32, RCG(CRAND));
+TRANS(CROR, cr_logic_common, tcg_gen_or_i32, RCG(CROR));
+TRANS(CRXOR, cr_logic_common, tcg_gen_xor_i32, RCG(CRXOR));
+TRANS(CRNAND, cr_logic_common, tcg_gen_nand_i32, RCG(CRNAND));
+TRANS(CRNOR, cr_logic_common, tcg_gen_nor_i32, RCG(CRNOR));
+TRANS(CRANDC, cr_logic_common, tcg_gen_andc_i32, RCG(CRANDC));
+TRANS(CREQV, cr_logic_common, tcg_gen_eqv_i32, RCG(CREQV));
+TRANS(CRORC, cr_logic_common, tcg_gen_orc_i32, RCG(CRORC));
 
 /***                    Integer load and store strings                     ***/
 
@@ -769,6 +817,10 @@ static bool trans_STSWX(DisasContext *ctx, arg_STSWX *a)
 static bool do_add_D(DisasContext *ctx, arg_D *a, bool add_ca, bool compute_ca,
                      bool compute_ov, bool compute_rc0)
 {
+    if (rcg_alu(ctx, RCG(ADDIC), compute_ov, compute_rc0, a->rt, a->ra, -1,
+                a->si)) {
+        return true;
+    }
     gen_op_arith_add(ctx, cpu_gpr[a->rt], cpu_gpr[a->ra],
                      tcg_constant_tl(a->si), cpu_ca, cpu_ca32,
                      add_ca, compute_ca, compute_ov, compute_rc0);
@@ -776,28 +828,40 @@ static bool do_add_D(DisasContext *ctx, arg_D *a, bool add_ca, bool compute_ca,
 }
 
 static bool do_add_XO(DisasContext *ctx, arg_XO *a, bool add_ca,
-                      bool compute_ca)
+                      bool compute_ca, int rcg)
 {
+    if (rcg_alu(ctx, rcg, a->oe, a->rc, a->rt, a->ra, a->rb, 0)) {
+        return true;
+    }
     gen_op_arith_add(ctx, cpu_gpr[a->rt], cpu_gpr[a->ra], cpu_gpr[a->rb],
                      cpu_ca, cpu_ca32, add_ca, compute_ca, a->oe, a->rc);
     return true;
 }
 
 static bool do_add_const_XO(DisasContext *ctx, arg_XO_ta *a, TCGv const_val,
-                            bool add_ca, bool compute_ca)
+                            bool add_ca, bool compute_ca, int rcg)
 {
+    if (rcg_alu(ctx, rcg, a->oe, a->rc, a->rt, a->ra, -1, 0)) {
+        return true;
+    }
     gen_op_arith_add(ctx, cpu_gpr[a->rt], cpu_gpr[a->ra], const_val,
                      cpu_ca, cpu_ca32, add_ca, compute_ca, a->oe, a->rc);
     return true;
 }
 
 static bool do_shift_X_rc(DisasContext *ctx, arg_X_rc *a,
-                                void(*op)(TCGv, TCGv, TCGv))
+                          void(*op)(TCGv, TCGv, TCGv), bool left)
 {
     REQUIRE_64BIT(ctx);
 #if defined(TARGET_PPC64)
-    TCGv t0 = tcg_temp_new();
-    TCGv t1 = tcg_temp_new();
+    TCGv t0, t1;
+
+    if (rcg_alu(ctx, left ? RCG(SLD) : RCG(SRD), false, a->rc, a->ra, a->rt,
+                a->rb, 0)) {
+        return true;
+    }
+    t0 = tcg_temp_new();
+    t1 = tcg_temp_new();
 
     /* AND rt with a mask that is 0 when rb >= 0x40 */
     tcg_gen_shli_tl(t0, cpu_gpr[a->rb], 0x39);
@@ -818,6 +882,9 @@ static bool trans_SRAD(DisasContext *ctx, arg_SRAD *a)
 {
     REQUIRE_64BIT(ctx);
 #if defined(TARGET_PPC64)
+    if (rcg_alu(ctx, RCG(SRAD), false, a->rc, a->ra, a->rt, a->rb, 0)) {
+        return true;
+    }
     gen_helper_SRAD(cpu_gpr[a->ra], tcg_env, cpu_gpr[a->rt], cpu_gpr[a->rb]);
     if (unlikely(a->rc)) {
         gen_set_Rc0(ctx, cpu_gpr[a->ra]);
@@ -835,6 +902,10 @@ static bool trans_SRADI(DisasContext *ctx, arg_SRADI *a)
     int sh = a->sh;
     TCGv dst = cpu_gpr[a->ra];
     TCGv src = cpu_gpr[a->rs];
+
+    if (rcg_alu(ctx, RCG(SRADI), false, a->rc, a->ra, a->rs, -1, sh)) {
+        return true;
+    }
     if (sh == 0) {
         tcg_gen_mov_tl(dst, src);
         tcg_gen_movi_tl(cpu_ca, 0);
@@ -861,18 +932,19 @@ static bool trans_SRADI(DisasContext *ctx, arg_SRADI *a)
     return true;
 }
 
-TRANS(ADD, do_add_XO, false, false);
-TRANS(ADDC, do_add_XO, false, true);
-TRANS(ADDE, do_add_XO, true, true);
-TRANS(ADDME, do_add_const_XO, tcg_constant_tl(-1LL), true, true);
-TRANS(ADDZE, do_add_const_XO, tcg_constant_tl(0), true, true);
+TRANS(ADD, do_add_XO, false, false, RCG(ADD));
+TRANS(ADDC, do_add_XO, false, true, RCG(ADDC));
+TRANS(ADDE, do_add_XO, true, true, RCG(ADDE));
+TRANS(ADDME, do_add_const_XO, tcg_constant_tl(-1LL), true, true, RCG(ADDME));
+TRANS(ADDZE, do_add_const_XO, tcg_constant_tl(0), true, true, RCG(ADDZE));
 TRANS(ADDIC, do_add_D, false, true, false, false);
 TRANS(ADDIC_, do_add_D, false, true, false, true);
-TRANS(SLD, do_shift_X_rc, tcg_gen_shl_tl);
-TRANS(SRD, do_shift_X_rc, tcg_gen_shr_tl);
+TRANS(SLD, do_shift_X_rc, tcg_gen_shl_tl, true);
+TRANS(SRD, do_shift_X_rc, tcg_gen_shr_tl, false);
 
 static bool do_stxx(DisasContext *ctx, arg_X *a,
-                       void(*op)(DisasContext *, TCGv, TCGv), bool is_hvrm)
+                       void(*op)(DisasContext *, TCGv, TCGv), MemOp mop,
+                       bool is_hvrm)
 {
     TCGv ea;
 
@@ -880,6 +952,9 @@ static bool do_stxx(DisasContext *ctx, arg_X *a,
             REQUIRE_HVRM(ctx);
     }
 
+    if (rcg_load_store(ctx, true, a->rt, a->ra, a->rb, 0, false, mop)) {
+        return true;
+    }
     gen_set_access_type(ctx, ACCESS_INT);
     ea = do_ea_calc(ctx, a->ra, cpu_gpr[a->rb]);
     op(ctx, cpu_gpr[a->rt], ea);
@@ -887,15 +962,15 @@ static bool do_stxx(DisasContext *ctx, arg_X *a,
     return true;
 }
 
-TRANS(STHBRX, do_stxx, gen_qemu_st16r, 0);
-TRANS(STWBRX, do_stxx, gen_qemu_st32r, 0);
+TRANS(STHBRX, do_stxx, gen_qemu_st16r, BSWAP_MEMOP(MO_UW), 0);
+TRANS(STWBRX, do_stxx, gen_qemu_st32r, BSWAP_MEMOP(MO_UL), 0);
 
 static bool trans_STDBRX(DisasContext *ctx, arg_STDBRX *a)
 {
     REQUIRE_64BIT(ctx);
     REQUIRE_INSNS_FLAGS2(ctx, DBRX);
 #if defined(TARGET_PPC64)
-    return do_stxx(ctx, a, gen_qemu_st64r_i64, false);
+    return do_stxx(ctx, a, gen_qemu_st64r_i64, BSWAP_MEMOP(MO_UQ), false);
 #else
     qemu_build_not_reached();
 #endif
@@ -907,7 +982,7 @@ static bool trans_STDCIX(DisasContext *ctx, arg_STDCIX *a)
     REQUIRE_64BIT(ctx);
     REQUIRE_INSNS_FLAGS(ctx, CILDST);
 #if defined(TARGET_PPC64)
-    return do_stxx(ctx, a, gen_qemu_st64_i64, true);
+    return do_stxx(ctx, a, gen_qemu_st64_i64, DEF_MEMOP(MO_UQ), true);
 #else
     qemu_build_not_reached();
 #endif
@@ -919,7 +994,7 @@ static bool trans_STWCIX(DisasContext *ctx, arg_STWCIX *a)
     REQUIRE_64BIT(ctx);
     REQUIRE_INSNS_FLAGS(ctx, CILDST);
 #if defined(TARGET_PPC64)
-    return do_stxx(ctx, a, gen_qemu_st32, true);
+    return do_stxx(ctx, a, gen_qemu_st32, DEF_MEMOP(MO_UL), true);
 #else
     qemu_build_not_reached();
 #endif
@@ -931,7 +1006,7 @@ static bool trans_STHCIX(DisasContext *ctx, arg_STHCIX *a)
     REQUIRE_64BIT(ctx);
     REQUIRE_INSNS_FLAGS(ctx, CILDST);
 #if defined(TARGET_PPC64)
-    return do_stxx(ctx, a, gen_qemu_st16, true);
+    return do_stxx(ctx, a, gen_qemu_st16, DEF_MEMOP(MO_UW), true);
 #else
     qemu_build_not_reached();
 #endif
@@ -943,7 +1018,7 @@ static bool trans_STBCIX(DisasContext *ctx, arg_STBCIX *a)
     REQUIRE_64BIT(ctx);
     REQUIRE_INSNS_FLAGS(ctx, CILDST);
 #if defined(TARGET_PPC64)
-    return do_stxx(ctx, a, gen_qemu_st8, true);
+    return do_stxx(ctx, a, gen_qemu_st8, DEF_MEMOP(MO_UB), true);
 #else
     qemu_build_not_reached();
 #endif
@@ -952,44 +1027,60 @@ static bool trans_STBCIX(DisasContext *ctx, arg_STBCIX *a)
 
 static bool trans_SUBFIC(DisasContext *ctx, arg_D *a)
 {
+    if (rcg_alu(ctx, RCG(SUBFIC), false, false, a->rt, a->ra, -1, a->si)) {
+        return true;
+    }
     gen_op_arith_subf(ctx, cpu_gpr[a->rt], cpu_gpr[a->ra],
                       tcg_constant_tl(a->si), false, true, false, false);
     return true;
 }
 
 static bool do_subf_XO(DisasContext *ctx, arg_XO *a, bool add_ca,
-                       bool compute_ca)
+                       bool compute_ca, int rcg)
 {
+    if (rcg_alu(ctx, rcg, a->oe, a->rc, a->rt, a->ra, a->rb, 0)) {
+        return true;
+    }
     gen_op_arith_subf(ctx, cpu_gpr[a->rt], cpu_gpr[a->ra], cpu_gpr[a->rb],
                       add_ca, compute_ca, a->oe, a->rc);
     return true;
 }
 
 static bool do_subf_const_XO(DisasContext *ctx, arg_XO_ta *a, TCGv const_val,
-                             bool add_ca, bool compute_ca)
+                             bool add_ca, bool compute_ca, int rcg)
 {
+    if (rcg_alu(ctx, rcg, a->oe, a->rc, a->rt, a->ra, -1, 0)) {
+        return true;
+    }
     gen_op_arith_subf(ctx, cpu_gpr[a->rt], cpu_gpr[a->ra], const_val,
                       add_ca, compute_ca, a->oe, a->rc);
     return true;
 }
 
-TRANS(SUBF, do_subf_XO, false, false)
-TRANS(SUBFC, do_subf_XO, false, true)
-TRANS(SUBFE, do_subf_XO, true, true)
-TRANS(SUBFME, do_subf_const_XO, tcg_constant_tl(-1LL), true, true)
-TRANS(SUBFZE, do_subf_const_XO, tcg_constant_tl(0), true, true)
+TRANS(SUBF, do_subf_XO, false, false, RCG(SUBF))
+TRANS(SUBFC, do_subf_XO, false, true, RCG(SUBFC))
+TRANS(SUBFE, do_subf_XO, true, true, RCG(SUBFE))
+TRANS(SUBFME, do_subf_const_XO, tcg_constant_tl(-1LL), true, true, RCG(SUBFME))
+TRANS(SUBFZE, do_subf_const_XO, tcg_constant_tl(0), true, true, RCG(SUBFZE))
 
 static bool trans_MULLI(DisasContext *ctx, arg_MULLI *a)
 {
+    if (rcg_alu(ctx, RCG(MULLI), false, false, a->rt, a->ra, -1, a->si)) {
+        return true;
+    }
     tcg_gen_muli_tl(cpu_gpr[a->rt], cpu_gpr[a->ra], a->si);
     return true;
 }
 
 static bool trans_MULLW(DisasContext *ctx, arg_MULLW *a)
 {
-    TCGv t0 = tcg_temp_new();
-    TCGv t1 = tcg_temp_new();
+    TCGv t0, t1;
 
+    if (rcg_alu(ctx, RCG(MULLW), false, a->rc, a->rt, a->ra, a->rb, 0)) {
+        return true;
+    }
+    t0 = tcg_temp_new();
+    t1 = tcg_temp_new();
     tcg_gen_ext32s_tl(t0, cpu_gpr[a->ra]);
     tcg_gen_ext32s_tl(t1, cpu_gpr[a->rb]);
     tcg_gen_mul_tl(cpu_gpr[a->rt], t0, t1);
@@ -1001,8 +1092,13 @@ static bool trans_MULLW(DisasContext *ctx, arg_MULLW *a)
 
 static bool trans_MULLWO(DisasContext *ctx, arg_MULLWO *a)
 {
-    TCGv t0 = tcg_temp_new();
-    TCGv t1 = tcg_temp_new();
+    TCGv t0, t1;
+
+    if (rcg_alu(ctx, RCG(MULLW), true, a->rc, a->rt, a->ra, a->rb, 0)) {
+        return true;
+    }
+    t0 = tcg_temp_new();
+    t1 = tcg_temp_new();
 
 #if defined(TARGET_PPC64)
     tcg_gen_ext32s_i64(t0, cpu_gpr[a->ra]);
@@ -1028,10 +1124,15 @@ static bool trans_MULLWO(DisasContext *ctx, arg_MULLWO *a)
 
 static bool do_mulhw(DisasContext *ctx, arg_XO_tab_rc *a,
                      void (*helper)(TCGv_i32 rl, TCGv_i32 rh, TCGv_i32 arg1,
-                                    TCGv_i32 arg2))
+                                    TCGv_i32 arg2), int rcg)
 {
-    TCGv_i32 t0 = tcg_temp_new_i32();
-    TCGv_i32 t1 = tcg_temp_new_i32();
+    TCGv_i32 t0, t1;
+
+    if (rcg_alu(ctx, rcg, false, a->rc, a->rt, a->ra, a->rb, 0)) {
+        return true;
+    }
+    t0 = tcg_temp_new_i32();
+    t1 = tcg_temp_new_i32();
     tcg_gen_trunc_tl_i32(t0, cpu_gpr[a->ra]);
     tcg_gen_trunc_tl_i32(t1, cpu_gpr[a->rb]);
     helper(t0, t1, t0, t1);
@@ -1042,11 +1143,15 @@ static bool do_mulhw(DisasContext *ctx, arg_XO_tab_rc *a,
     return true;
 }
 
-TRANS(MULHW, do_mulhw, tcg_gen_muls2_i32)
-TRANS(MULHWU, do_mulhw, tcg_gen_mulu2_i32)
+TRANS(MULHW, do_mulhw, tcg_gen_muls2_i32, RCG(MULHW))
+TRANS(MULHWU, do_mulhw, tcg_gen_mulu2_i32, RCG(MULHWU))
 
 static bool do_divw(DisasContext *ctx, arg_XO *a, int sign)
 {
+    if (rcg_alu(ctx, sign ? RCG(DIVW) : RCG(DIVWU), a->oe, a->rc, a->rt, a->ra,
+                a->rb, 0)) {
+        return true;
+    }
     gen_op_arith_divw(ctx, cpu_gpr[a->rt], cpu_gpr[a->ra], cpu_gpr[a->rb],
                       sign, a->oe, a->rc);
     return true;
@@ -1082,6 +1187,9 @@ TRANS(MODSW, do_modw, true);
 
 static bool trans_NEG(DisasContext *ctx, arg_NEG *a)
 {
+    if (rcg_alu(ctx, RCG(NEG), a->oe, a->rc, a->rt, a->ra, -1, 0)) {
+        return true;
+    }
     if (a->oe) {
         TCGv zero = tcg_constant_tl(0);
         gen_op_arith_subf(ctx, cpu_gpr[a->rt], cpu_gpr[a->ra], zero,
@@ -1121,6 +1229,9 @@ static bool trans_MULLD(DisasContext *ctx, arg_MULLD *a)
 {
     REQUIRE_64BIT(ctx);
 #if defined(TARGET_PPC64)
+    if (rcg_alu(ctx, RCG(MULLD), false, a->rc, a->rt, a->ra, a->rb, 0)) {
+        return true;
+    }
     tcg_gen_mul_tl(cpu_gpr[a->rt], cpu_gpr[a->ra], cpu_gpr[a->rb]);
     if (unlikely(a->rc)) {
         gen_set_Rc0(ctx, cpu_gpr[a->rt]);
@@ -1135,9 +1246,13 @@ static bool trans_MULLDO(DisasContext *ctx, arg_MULLD *a)
 {
     REQUIRE_64BIT(ctx);
 #if defined(TARGET_PPC64)
-    TCGv_i64 t0 = tcg_temp_new_i64();
-    TCGv_i64 t1 = tcg_temp_new_i64();
+    TCGv_i64 t0, t1;
 
+    if (rcg_alu(ctx, RCG(MULLD), true, a->rc, a->rt, a->ra, a->rb, 0)) {
+        return true;
+    }
+    t0 = tcg_temp_new_i64();
+    t1 = tcg_temp_new_i64();
     tcg_gen_muls2_i64(t0, t1, cpu_gpr[a->ra], cpu_gpr[a->rb]);
     tcg_gen_mov_i64(cpu_gpr[a->rt], t0);
 
@@ -1158,9 +1273,14 @@ static bool trans_MULLDO(DisasContext *ctx, arg_MULLD *a)
 }
 
 static bool do_mulhd(DisasContext *ctx, arg_XO_tab_rc *a,
-                     void (*helper)(TCGv, TCGv, TCGv, TCGv))
+                     void (*helper)(TCGv, TCGv, TCGv, TCGv), int rcg)
 {
-    TCGv lo = tcg_temp_new();
+    TCGv lo;
+
+    if (rcg_alu(ctx, rcg, false, a->rc, a->rt, a->ra, a->rb, 0)) {
+        return true;
+    }
+    lo = tcg_temp_new();
     helper(lo, cpu_gpr[a->rt], cpu_gpr[a->ra], cpu_gpr[a->rb]);
     if (unlikely(a->rc)) {
         gen_set_Rc0(ctx, cpu_gpr[a->rt]);
@@ -1168,8 +1288,8 @@ static bool do_mulhd(DisasContext *ctx, arg_XO_tab_rc *a,
     return true;
 }
 
-TRANS64(MULHD, do_mulhd, tcg_gen_muls2_tl);
-TRANS64(MULHDU, do_mulhd, tcg_gen_mulu2_tl);
+TRANS64(MULHD, do_mulhd, tcg_gen_muls2_tl, RCG64(MULHD));
+TRANS64(MULHDU, do_mulhd, tcg_gen_mulu2_tl, RCG64(MULHDU));
 
 static bool trans_MADDLD(DisasContext *ctx, arg_MADDLD *a)
 {
@@ -1226,6 +1346,10 @@ static bool do_divd(DisasContext *ctx, arg_XO *a, bool sign)
 {
     REQUIRE_64BIT(ctx);
 #if defined(TARGET_PPC64)
+    if (rcg_alu(ctx, sign ? RCG(DIVD) : RCG(DIVDU), a->oe, a->rc, a->rt, a->ra,
+                a->rb, 0)) {
+        return true;
+    }
     gen_op_arith_divd(ctx, cpu_gpr[a->rt], cpu_gpr[a->ra], cpu_gpr[a->rb],
                       sign, a->oe, a->rc);
 #else
@@ -1283,9 +1407,12 @@ static bool trans_ISEL(DisasContext *ctx, arg_ISEL *a)
     REQUIRE_INSNS_FLAGS(ctx, ISEL);
     uint32_t bi = a->bc;
     uint32_t mask = 0x08 >> (bi & 0x03);
-    TCGv t0 = tcg_temp_new();
-    TCGv zr;
+    TCGv t0, zr;
 
+    if (rcg_isel(ctx, a->rt, a->ra, a->rb, bi)) {
+        return true;
+    }
+    t0 = tcg_temp_new();
     tcg_gen_extu_i32_tl(t0, cpu_crf[bi >> 2]);
     tcg_gen_andi_tl(t0, t0, mask);
 
@@ -1402,6 +1529,10 @@ TRANS(SETNBCR, do_set_bool_cond, true, true)
 
 static bool do_addi_(DisasContext *ctx, arg_D_ui *a, bool shift)
 {
+    if (rcg_alu(ctx, RCG(ANDI_RC), false, false, a->ra, a->rt, -1,
+                shift ? a->ui << 16 : a->ui)) {
+        return true;
+    }
     tcg_gen_andi_tl(cpu_gpr[a->ra], cpu_gpr[a->rt], shift ? a->ui << 16 : a->ui);
     gen_set_Rc0(ctx, cpu_gpr[a->ra]);
     return true;
@@ -1411,6 +1542,10 @@ static bool do_ori(DisasContext *ctx, arg_D_ui *a, bool shift)
 {
     if (a->rt == a->ra && a->ui == 0) {
         /* NOP */
+        return true;
+    }
+    if (rcg_alu(ctx, RCG(ORI), false, false, a->ra, a->rt, -1,
+                shift ? a->ui << 16 : a->ui)) {
         return true;
     }
     tcg_gen_ori_tl(cpu_gpr[a->ra], cpu_gpr[a->rt], shift ? a->ui << 16 : a->ui);
@@ -1423,13 +1558,20 @@ static bool do_xori(DisasContext *ctx, arg_D_ui *a, bool shift)
         /* NOP */
         return true;
     }
+    if (rcg_alu(ctx, RCG(XORI), false, false, a->ra, a->rt, -1,
+                shift ? a->ui << 16 : a->ui)) {
+        return true;
+    }
     tcg_gen_xori_tl(cpu_gpr[a->ra], cpu_gpr[a->rt], shift ? a->ui << 16 : a->ui);
     return true;
 }
 
 static bool do_logical1(DisasContext *ctx, arg_X_sa_rc *a,
-                        void (*helper)(TCGv, TCGv))
+                        void (*helper)(TCGv, TCGv), int rcg)
 {
+    if (rcg_alu(ctx, rcg, false, a->rc, a->ra, a->rs, -1, 0)) {
+        return true;
+    }
     helper(cpu_gpr[a->ra], cpu_gpr[a->rs]);
     if (unlikely(a->rc)) {
         gen_set_Rc0(ctx, cpu_gpr[a->ra]);
@@ -1438,8 +1580,11 @@ static bool do_logical1(DisasContext *ctx, arg_X_sa_rc *a,
 }
 
 static bool do_logical2(DisasContext *ctx, arg_X_rc *a,
-                        void (*helper)(TCGv, TCGv, TCGv))
+                        void (*helper)(TCGv, TCGv, TCGv), int rcg)
 {
+    if (rcg_alu(ctx, rcg, false, a->rc, a->ra, a->rt, a->rb, 0)) {
+        return true;
+    }
     helper(cpu_gpr[a->ra], cpu_gpr[a->rt], cpu_gpr[a->rb]);
     if (unlikely(a->rc)) {
         gen_set_Rc0(ctx, cpu_gpr[a->ra]);
@@ -1450,6 +1595,11 @@ static bool do_logical2(DisasContext *ctx, arg_X_rc *a,
 static bool trans_OR(DisasContext *ctx, arg_OR *a)
 {
     /* Optimisation for mr. ri case */
+    if ((a->rt != a->ra || a->rt != a->rb || a->rc) &&
+        rcg_alu(ctx, a->rt == a->rb ? RCG(MR) : RCG(OR), false, a->rc, a->ra,
+                a->rt, a->rt == a->rb ? -1 : a->rb, 0)) {
+        return true;
+    }
     if (a->rt != a->ra || a->rt != a->rb) {
         if (a->rt != a->rb) {
             tcg_gen_or_tl(cpu_gpr[a->ra], cpu_gpr[a->rt], cpu_gpr[a->rb]);
@@ -1531,6 +1681,9 @@ static bool trans_OR(DisasContext *ctx, arg_OR *a)
 
 static bool trans_XOR(DisasContext *ctx, arg_XOR *a)
 {
+    if (rcg_alu(ctx, RCG(XOR), false, a->rc, a->ra, a->rt, a->rb, 0)) {
+        return true;
+    }
     /* Optimisation for "set to zero" case */
     if (a->rt != a->rb) {
         tcg_gen_xor_tl(cpu_gpr[a->ra], cpu_gpr[a->rt], cpu_gpr[a->rb]);
@@ -1551,10 +1704,14 @@ static bool trans_CMPB(DisasContext *ctx, arg_CMPB *a)
 }
 
 static bool do_cntzw(DisasContext *ctx, arg_X_sa_rc *a,
-                     void (*helper)(TCGv_i32, TCGv_i32, int32_t))
+                     void (*helper)(TCGv_i32, TCGv_i32, int32_t), int rcg)
 {
-    TCGv_i32 t = tcg_temp_new_i32();
+    TCGv_i32 t;
 
+    if (rcg && rcg_alu(ctx, rcg, false, a->rc, a->ra, a->rs, -1, 0)) {
+        return true;
+    }
+    t = tcg_temp_new_i32();
     tcg_gen_trunc_tl_i32(t, cpu_gpr[a->rs]);
     helper(t, t, 32);
     tcg_gen_extu_i32_tl(cpu_gpr[a->ra], t);
@@ -1567,8 +1724,11 @@ static bool do_cntzw(DisasContext *ctx, arg_X_sa_rc *a,
 
 #if defined(TARGET_PPC64)
 static bool do_cntzd(DisasContext *ctx, arg_X_sa_rc *a,
-                     void (*helper)(TCGv_i64, TCGv_i64, int64_t))
+                     void (*helper)(TCGv_i64, TCGv_i64, int64_t), int rcg)
 {
+    if (rcg_alu(ctx, rcg, false, a->rc, a->ra, a->rs, -1, 0)) {
+        return true;
+    }
     helper(cpu_gpr[a->ra], cpu_gpr[a->rs], 64);
     if (unlikely(a->rc)) {
         gen_set_Rc0(ctx, cpu_gpr[a->ra]);
@@ -1581,7 +1741,7 @@ static bool trans_CNTLZD(DisasContext *ctx, arg_CNTLZD *a)
 {
     REQUIRE_64BIT(ctx);
 #if defined(TARGET_PPC64)
-    do_cntzd(ctx, a, tcg_gen_clzi_i64);
+    do_cntzd(ctx, a, tcg_gen_clzi_i64, RCG(CNTLZD));
 #else
     qemu_build_not_reached();
 #endif
@@ -1593,7 +1753,7 @@ static bool trans_CNTTZD(DisasContext *ctx, arg_CNTTZD *a)
     REQUIRE_64BIT(ctx);
     REQUIRE_INSNS_FLAGS2(ctx, ISA300);
 #if defined(TARGET_PPC64)
-    do_cntzd(ctx, a, tcg_gen_ctzi_i64);
+    do_cntzd(ctx, a, tcg_gen_ctzi_i64, RCG(CNTTZD));
 #else
     qemu_build_not_reached();
 #endif
@@ -1770,19 +1930,19 @@ TRANS(ORIS, do_ori, true);
 TRANS(XORI, do_xori, false);
 TRANS(XORIS, do_xori, true);
 
-TRANS(AND, do_logical2, tcg_gen_and_tl);
-TRANS(ANDC, do_logical2, tcg_gen_andc_tl);
-TRANS(NAND, do_logical2, tcg_gen_nand_tl);
-TRANS(ORC, do_logical2, tcg_gen_orc_tl);
-TRANS(NOR, do_logical2, tcg_gen_nor_tl);
-TRANS(EQV, do_logical2, tcg_gen_eqv_tl);
-TRANS(EXTSB, do_logical1, tcg_gen_ext8s_tl);
-TRANS(EXTSH, do_logical1, tcg_gen_ext16s_tl);
+TRANS(AND, do_logical2, tcg_gen_and_tl, RCG(AND));
+TRANS(ANDC, do_logical2, tcg_gen_andc_tl, RCG(ANDC));
+TRANS(NAND, do_logical2, tcg_gen_nand_tl, RCG(NAND));
+TRANS(ORC, do_logical2, tcg_gen_orc_tl, RCG(ORC));
+TRANS(NOR, do_logical2, tcg_gen_nor_tl, RCG(NOR));
+TRANS(EQV, do_logical2, tcg_gen_eqv_tl, RCG(EQV));
+TRANS(EXTSB, do_logical1, tcg_gen_ext8s_tl, RCG(EXTSB));
+TRANS(EXTSH, do_logical1, tcg_gen_ext16s_tl, RCG(EXTSH));
 
-TRANS(CNTLZW, do_cntzw, tcg_gen_clzi_i32);
-TRANS_FLAGS2(ISA300, CNTTZW, do_cntzw, tcg_gen_ctzi_i32);
+TRANS(CNTLZW, do_cntzw, tcg_gen_clzi_i32, RCG(CNTLZW));
+TRANS_FLAGS2(ISA300, CNTTZW, do_cntzw, tcg_gen_ctzi_i32, RCG64(CNTTZW));
 
-TRANS64(EXTSW, do_logical1, tcg_gen_ext32s_tl);
+TRANS64(EXTSW, do_logical1, tcg_gen_ext32s_tl, RCG64(EXTSW));
 
 static bool trans_ADDG6S(DisasContext *ctx, arg_X *a)
 {
@@ -1867,6 +2027,10 @@ static bool trans_SLW(DisasContext *ctx, arg_SLW *a)
 {
     TCGv t0, t1;
 
+    if (rcg_alu(ctx, RCG(SLW), false, a->rc, a->ra, a->rt, a->rb, 0)) {
+        return true;
+    }
+
     t0 = tcg_temp_new();
     /* AND rt with a mask that is 0 when rB >= 0x20 */
 #if defined(TARGET_PPC64)
@@ -1891,6 +2055,10 @@ static bool trans_SRW(DisasContext *ctx, arg_SRW *a)
 {
     TCGv t0, t1;
 
+    if (rcg_alu(ctx, RCG(SRW), false, a->rc, a->ra, a->rt, a->rb, 0)) {
+        return true;
+    }
+
     t0 = tcg_temp_new();
     /* AND rt with a mask that is 0 when rB >= 0x20 */
 #if defined(TARGET_PPC64)
@@ -1914,6 +2082,9 @@ static bool trans_SRW(DisasContext *ctx, arg_SRW *a)
 /* sraw & sraw. */
 static bool trans_SRAW(DisasContext *ctx, arg_SRAW *a)
 {
+    if (rcg_alu(ctx, RCG(SRAW), false, a->rc, a->ra, a->rt, a->rb, 0)) {
+        return true;
+    }
     gen_helper_SRAW(cpu_gpr[a->ra], tcg_env,
                     cpu_gpr[a->rt], cpu_gpr[a->rb]);
     if (unlikely(a->rc)) {
@@ -1927,6 +2098,10 @@ static bool trans_SRAWI(DisasContext *ctx, arg_SRAWI *a)
 {
     TCGv dst = cpu_gpr[a->ra];
     TCGv src = cpu_gpr[a->rt];
+
+    if (rcg_alu(ctx, RCG(SRAWI), false, a->rc, a->ra, a->rt, -1, a->rb)) {
+        return true;
+    }
     if (a->rb == 0) {
         tcg_gen_ext32s_tl(dst, src);
         tcg_gen_movi_tl(cpu_ca, 0);
@@ -1959,6 +2134,11 @@ static bool trans_RLWIMI(DisasContext *ctx, arg_RLWIMI *a)
     int mb = a->mb;
     int me = a->me;
 
+    if (rcg_rotate(ctx, RCG(RLWIMI), a->rc, a->ra, a->rs, -1, a->sh, 32,
+                   MASK(mb + TARGET_LONG_BITS - 32,
+                        me + TARGET_LONG_BITS - 32))) {
+        return true;
+    }
     if (a->sh == (31 - me) && mb <= me) {
         tcg_gen_deposit_tl(t_ra, t_ra, t_rs, a->sh, me - mb + 1);
     } else {
@@ -2011,6 +2191,11 @@ static bool trans_RLWINM(DisasContext *ctx, arg_RLWINM *a)
     int len = me - mb + 1;
     int rsh = (32 - a->sh) & 31;
 
+    if (rcg_rotate(ctx, RCG(RLWINM), a->rc, a->ra, a->rs, -1, a->sh, 32,
+                   MASK(mb + TARGET_LONG_BITS - 32,
+                        me + TARGET_LONG_BITS - 32))) {
+        return true;
+    }
     if (a->sh != 0 && len > 0 && me == (31 - a->sh)) {
         tcg_gen_deposit_z_tl(t_ra, t_rs, a->sh, len);
     } else if (me == 31 && rsh + len <= 32) {

@@ -31,6 +31,28 @@ gen = [
 ]
 ppc_ss.add(when: 'CONFIG_TCG', if_true: gen)
 
+# Builds with RCG (see include/tcg/rcg.h) generate its gadgets, and the table
+# that translate/rcg.c.inc picks them from. The lists of files must match those
+# in rcg-gen.py.
+if get_option('tcg_threaded_interpreter')
+  rcg_ppc = {}
+  foreach t, files_of_t : {'ppc': ['ppc_int', 'ppc_mem'],
+                           'ppc64': ['ppc64_int', 'ppc64_mem']}
+    rcg_outputs = ['rcg-table-@0@.c.inc'.format(t)]
+    foreach f : files_of_t
+      rcg_outputs += 'rcg_gadgets_@0@.c'.format(f)
+    endforeach
+    rcg_ppc += {t: custom_target('rcg-gadgets-' + t,
+                                 output: rcg_outputs,
+                                 input: files('rcg-gen.py'),
+                                 depend_files: rcg_modules,
+                                 command: [python, '@INPUT@', '--target', t,
+                                           '--gadgets', '@OUTDIR@'])}
+  endforeach
+  ppc_ss.add(when: 'TARGET_PPC64', if_true: rcg_ppc['ppc64'],
+             if_false: rcg_ppc['ppc'])
+endif
+
 ppc_user_ss = ss.source_set()
 ppc_user_ss.add(files(
   'user_only_helper.c',
