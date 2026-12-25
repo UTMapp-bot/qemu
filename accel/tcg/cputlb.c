@@ -1487,6 +1487,15 @@ static int probe_access_internal(CPUState *cpu, vaddr addr,
     return flags;
 }
 
+/*
+ * How much a caller of a probe may write. With a size of 0 it does not say,
+ * and only knows that it stays on the page, as Arm's SVE stores do.
+ */
+static int probe_dirty_size(vaddr addr, int size)
+{
+    return size ? size : -(addr | TARGET_PAGE_MASK);
+}
+
 int probe_access_full(CPUArchState *env, vaddr addr, int size,
                       MMUAccessType access_type, int mmu_idx,
                       bool nonfault, void **phost, CPUTLBEntryFull **pfull,
@@ -1498,7 +1507,7 @@ int probe_access_full(CPUArchState *env, vaddr addr, int size,
 
     /* Handle clean RAM pages.  */
     if (unlikely(flags & TLB_NOTDIRTY)) {
-        int dirtysize = size == 0 ? 1 : size;
+        int dirtysize = probe_dirty_size(addr, size);
         notdirty_write(env_cpu(env), addr, dirtysize, *pfull, retaddr, true);
         flags &= ~TLB_NOTDIRTY;
     }
@@ -1522,7 +1531,7 @@ int probe_access_full_mmu(CPUArchState *env, vaddr addr, int size,
 
     /* Handle clean RAM pages.  */
     if (unlikely(flags & TLB_NOTDIRTY)) {
-        int dirtysize = size == 0 ? 1 : size;
+        int dirtysize = probe_dirty_size(addr, size);
         notdirty_write(env_cpu(env), addr, dirtysize, *pfull, 0, true);
         flags &= ~TLB_NOTDIRTY;
     }
@@ -1545,7 +1554,7 @@ int probe_access_flags(CPUArchState *env, vaddr addr, int size,
 
     /* Handle clean RAM pages. */
     if (unlikely(flags & TLB_NOTDIRTY)) {
-        int dirtysize = size == 0 ? 1 : size;
+        int dirtysize = probe_dirty_size(addr, size);
         notdirty_write(env_cpu(env), addr, dirtysize, full, retaddr, true);
         flags &= ~TLB_NOTDIRTY;
     }
