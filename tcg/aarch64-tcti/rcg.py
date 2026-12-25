@@ -102,7 +102,7 @@ class Gadget:
              names, so that TCG can drop it if nothing reads them
     first    for a gadget that joins two instructions, the Gadget of the
              first, whose words it starts with: see rcg_gen_join() in
-             tcg/rcg-insn.h
+             tcg/rcg-insn.h. For any two in a row, see Pair.
     """
 
     ordered = False
@@ -153,6 +153,33 @@ class Gadget:
                 [("oi",)])
 
 
+class Pair(Gadget):
+    """ The gadget for first and then second, each a Gadget: rcg_gen_pair()
+    puts it in the place of theirs. Its body is theirs, one after the other,
+    and its words are theirs, those of second with SECOND before their names.
+    Either may fault, but must not raise anything else, branch or have a
+    table. """
+
+    SECOND = "2"
+
+    def __init__(self, first, second):
+        for spec in (first, second):
+            assert not (spec.branches or spec.has_table or spec.pure or
+                        spec.first), spec.name
+        self.first = first
+        self.second = second
+        self.name = f"{first.name}_{second.name}"
+        self.words = [*first.words, *(self.SECOND + w for w in second.words)]
+        self.loads = first.loads or second.loads
+        self.stores = first.stores or second.stores
+        self.ordered = first.ordered or second.ordered
+
+    def stream(self, narrow):
+        return [*self.first.stream(narrow),
+                *(tuple(self.SECOND + word for word in words)
+                  for words in self.second.stream(narrow))]
+
+
 class Harness:
     """ How a gadget is entered, how it gets its operand words and how it
     leaves: the part of a gadget that differs between the ways RCG's gadgets
@@ -187,6 +214,11 @@ class Harness:
     def load_cold(self, reg, index, nb):
         """ The line in a slow path that loads the gadget's stream word
         index, of nb, into reg. """
+        raise NotImplementedError
+
+    def rewind(self, nb):
+        """ The lines in a slow path, after save, that make retaddr what it
+        would be nb stream words earlier, until restore. """
         raise NotImplementedError
 
     def load_table(self, qreg):
@@ -228,6 +260,9 @@ class CheckHarness(Harness):
 
     def load_cold(self, reg, index, nb):
         return f"// {reg} = word {index} of {nb}"
+
+    def rewind(self, nb):
+        return [f"// rewind by {nb}"]
 
     def load_table(self, qreg):
         return [f"ldr {qreg}, [x28]"]
@@ -297,6 +332,9 @@ class TctiHarness(Harness):
 
     def load_cold(self, reg, index, nb):
         return f"ldr {reg}, [x28, #{(index - nb) * 8}]"
+
+    def rewind(self, nb):
+        return [f"sub x28, x28, #{nb * 8}"]
 
     def load_table(self, qreg):
         # Once the words are loaded, x28 points at the table, and this load
@@ -403,8 +441,17 @@ class Body:
         self.h = harness
         self.narrow = narrow
         self.env = harness.env
-        assert len(spec.words) <= len(WORD_REGS), spec.name
-        self.word_regs = dict(zip(spec.words, WORD_REGS))
+        # What is before the names of the words of the instruction that the
+        # body is at, which is spec, and how many stream words are after them.
+        self.prefix = ""
+        self.rest = 0
+        if isinstance(spec, Pair):
+            # The MemOpIdx is loaded on the slow paths alone.
+            words = [word for word in spec.words if not word.endswith("oi")]
+        else:
+            words = spec.words
+        assert len(words) <= len(WORD_REGS), spec.name
+        self.word_regs = dict(zip(words, WORD_REGS))
         # Whether the body has "oi" in its register: see _memop().
         self.wants_oi = False
         self.hot = []
@@ -417,9 +464,22 @@ class Body:
         # it has kept or set.
         self.joins = []
 
+    def begin(self, prefix, spec, rest):
+        """ Starts the body of one of a Pair's two gadgets, spec. """
+        self.prefix, self.spec, self.rest = prefix, spec, rest
+        self.used = set()
+
+    def set_aside(self, label):
+        """ Moves the body so far behind label, among the slow paths, to
+        write a faster way through that branches there before it has written
+        anything. """
+        self.check_joins()
+        self.cold = [f"{label}:", *self.hot, *self.h.leave(), *self.cold]
+        self.hot, self.joins, self.used = [], [], set()
+
     def word(self, name):
         self.wants_oi |= name == "oi"
-        return self.word_regs[name]
+        return self.word_regs[self.prefix + name]
 
     def load_table(self, qreg):
         """ qreg = the gadget's table (Gadget.has_table), after any access
@@ -443,7 +503,7 @@ class Body:
         layout = self.spec.stream(self.narrow)
         assert sorted(sum(layout, ())) == sorted(self.spec.words), \
             self.spec.name
-        stream = [None if words == ("oi",) and not self.wants_oi else
+        stream = [None if words[0].endswith("oi") and not self.wants_oi else
                   tuple(self.word_regs[word] for word in words)
                   for words in layout]
         return self.h.assemble(stream, self.hot, self.cold, self.table)
@@ -459,7 +519,8 @@ class Body:
         if len(keep) % 2:
             keep.append("xzr")
         pairs = list(zip(keep[::2], keep[1::2]))
-        save = [*self.h.save, *(f"stp {a}, {b}, [sp, #-16]!" for a, b in pairs)]
+        save = [*self.h.save, *(f"stp {a}, {b}, [sp, #-16]!" for a, b in pairs),
+                *(self.h.rewind(self.rest) if self.rest else [])]
         restore = [*(f"ldp {a}, {b}, [sp], #16" for a, b in reversed(pairs)),
                    *self.h.restore]
         return save, restore
@@ -467,7 +528,8 @@ class Body:
     def _save_live(self, results=()):
         """ _save() of the registers defined so far and the words. results are
         the registers that the slow path sets, as the fast path does. """
-        keep = self.used | set(self.word_regs.values())
+        keep = self.used | {reg for word, reg in self.word_regs.items()
+                            if word.startswith(self.prefix)}
         self.joins.append((len(self.hot), keep | set(results)))
         return self._save(keep)
 
@@ -794,9 +856,22 @@ class Target:
 
     def body(self, spec, harness):
         """ spec's body, written in harness. """
-        g = self.body_class(spec, harness, {*self.narrow, *MEMORY_WORDS})
-        self.write(g)
+        narrow = {*self.narrow, *MEMORY_WORDS}
+        g = self.body_class(spec, harness, narrow)
+        if isinstance(spec, Pair):
+            g.begin("", spec.first, len(spec.second.stream(narrow)))
+            self.write(g)
+            g.begin(Pair.SECOND, spec.second, 0)
+            self.write(g)
+            g.begin("", spec, 0)
+            self.write_pair(g, spec)
+        else:
+            self.write(g)
         return g
+
+    def write_pair(self, g, pair):
+        """ Improves on the body of a Pair, which is that of its first gadget
+        and then that of its second. """
 
     def check_body(self, g):
         """ Checks a body beyond what check() does. """
@@ -819,7 +894,8 @@ class Target:
             assert name not in names, name
             names.add(name)
             assert len(set(spec.words)) == len(spec.words), name
-            assert set(spec.words) <= {*self.word_names, *MEMORY_WORDS}, name
+            assert isinstance(spec, Pair) or \
+                set(spec.words) <= {*self.word_names, *MEMORY_WORDS}, name
             assert not spec.branches or not spec.accesses_memory or \
                 spec.first, name
             assert not spec.pure or not (spec.accesses_memory or
@@ -930,6 +1006,15 @@ class Target:
         for spec in specs:
             p(f"    {self.table_entry(spec)},")
         p("};")
+
+    def write_pair_table(self, pairs, out):
+        """ Writes rcg_pairs[], for rcg_pairs_init(). """
+        p = lambda *a: print(*a, file=out)
+        p("static const RCGPair rcg_pairs[] = {")
+        for pair in pairs:
+            p(f"    {{ rcg_gadget_{pair.first.name}, "
+              f"rcg_gadget_{pair.second.name}, rcg_gadget_{pair.name} }},")
+        p("};\n")
 
     def table_entry(self, spec):
         """ spec's RCGGadget. That of its ordered twin, if it has one, must

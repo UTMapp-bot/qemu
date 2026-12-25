@@ -7003,6 +7003,18 @@ int tcg_gen_code(TCGContext *s, TranslationBlock *tb, uint64_t pc_start)
         case INDEX_op_rich_br:
             assert_carry_dead(s);
             tcg_reg_alloc_rich(s, op);
+            if (opc == INDEX_op_rich && op->args[3] >> TCG_RICH_FIRST_SHIFT) {
+                /*
+                 * The gadget's address and the words of the first belong to
+                 * the instruction before this one: see tcg_gen_rich_pair().
+                 */
+                int first = (op->args[3] >> TCG_RICH_FIRST_SHIFT) - 1;
+                int rest = (op->args[2] - first) * sizeof(uint64_t);
+
+                tcg_debug_assert(num_insns > 0);
+                s->gen_insn_end_off[num_insns - 1] =
+                    tcg_current_code_size(s) - rest;
+            }
             break;
 #endif
         case INDEX_op_exit_tb:

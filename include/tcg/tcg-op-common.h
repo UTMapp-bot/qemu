@@ -69,6 +69,11 @@ void tcg_gen_mb(TCGBar);
  * reads them: for flags that are often overwritten before they are read.
  */
 #define TCG_RICH_PURE       2
+/*
+ * From this bit up, for tcg_gen_rich_pair(): how many words are those of the
+ * first instruction, plus one.
+ */
+#define TCG_RICH_FIRST_SHIFT 8
 
 /**
  * tcg_gen_rich() - output an RCG gadget
@@ -212,6 +217,27 @@ void tcg_gen_rich_br_join(TCGOp *prev, const void *gadget,
  */
 void tcg_gen_rich_join(TCGOp *prev, const void *gadget,
                        const uint64_t *words, unsigned nb_words,
+                       TCGTemp **outs, unsigned nb_outs,
+                       TCGTemp **ins, unsigned nb_ins);
+
+/**
+ * tcg_gen_rich_pair() - output an RCG gadget for two instructions, in place
+ * of the rich op of the first
+ * @prev: a rich op
+ * @insn_start: the insn_start of the instruction after that of @prev
+ * @gadget, @words, @nb_words, @flags, @outs, @nb_outs, @ins, @nb_ins: as for
+ *       tcg_gen_rich(), without TCG_RICH_PURE
+ *
+ * As tcg_gen_rich_join(), but the second instruction may fault as well:
+ * then the gadget has written all that the first does, and its return address
+ * is after all the words, while it is after those of @prev if the first
+ * faults. The op belongs to both instructions, up to the last word of @prev
+ * to the first. Nothing but discards may be between @prev and @insn_start,
+ * and nothing after that.
+ */
+void tcg_gen_rich_pair(TCGOp *prev, TCGOp *insn_start, const void *gadget,
+                       const uint64_t *words, unsigned nb_words,
+                       unsigned flags,
                        TCGTemp **outs, unsigned nb_outs,
                        TCGTemp **ins, unsigned nb_ins);
 #endif
