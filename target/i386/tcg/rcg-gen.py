@@ -1457,20 +1457,29 @@ class Body(rcg.Body):
         else:
             self.emit(f"uxt{op} {w(reg)}, {w(reg)}")
 
-    def cond(self, cls, width, cond, fused=False):
+    def cond(self, cls, width, cond, fused=None):
         """ Sets the host's flags from the lazy-flags state cls at width
         (as CC_OP_<cls>B + the width's MemOp would read), and returns the
-        AArch64 condition under which x86 condition cond holds. Values are
-        compared shifted to the top of a register, so that the host's N, Z,
-        C and V are the guest's at width. fused says that alu_body() has
-        just left the state, so that the values are still in registers: a
-        SUB's operands in A and B, a LOGIC's result in R. """
+        AArch64 condition under which x86 condition cond holds. Values of 8
+        and 16 bits are compared shifted to the top of a register, so that
+        the host's N, Z, C and V are the guest's at width. With fused,
+        alu_body() has just left the state and returned fused, so that the
+        values are still in registers: a SUB's operands in A and fused, a
+        LOGIC's result in R; or at 32 and 64 bits, the host's flags are set
+        already. """
         env, jcc_op, inv = self.env, cond >> 1, cond & 1
-        shift = 64 - width if width else 0
+        shift = 64 - width if width in (8, 16) else 0
 
         def top(reg):
             if shift:
                 self.emit(f"lsl {reg}, {reg}, #{shift}")
+
+        def at_width(reg):
+            return w(reg) if width == 32 else reg
+
+        def test(reg):
+            top(reg)
+            self.emit(f"tst {at_width(reg)}, {at_width(reg)}")
 
         never = None
         if cls in PF_CLASSES:
@@ -1500,59 +1509,53 @@ class Body(rcg.Body):
             self.emit(f"ldp {self.r(A)}, {self.r(B)}, [{env}, %[cc_dst]]")
             if jcc_op == 0:
                 self.emit(f"eor {T}, {A}, {B}")
-                top(T)
-                self.emit(f"tst {T}, {T}")
+                test(T)
                 arm = "mi"
             elif jcc_op == 1:
                 self.emit(f"tst {B}, #1")
                 arm = "ne"
             elif jcc_op == 2:
-                top(A)
-                self.emit(f"tst {A}, {A}")
+                test(A)
                 arm = "eq"
             elif jcc_op == 3:
                 # CF or ZF: 1 if Z, else C.
                 top(A)
                 self.emit(f"and {T}, {B}, #1",
-                          f"cmp {A}, #0",
+                          f"cmp {at_width(A)}, #0",
                           f"csinc {T}, {T}, xzr, ne",
                           f"cmp {T}, #0")
                 arm = "ne"
             elif jcc_op == 4:
-                top(A)
-                self.emit(f"tst {A}, {A}")
+                test(A)
                 arm = "mi"
             elif jcc_op == 6:
-                top(B)
-                self.emit(f"tst {B}, {B}")
+                test(B)
                 arm = "mi"
             else:
                 # SF ^ OF, or ZF: 1 if Z, else cc_src's top bit. P is read
                 # only from PF_CLASSES.
                 assert jcc_op == 7
                 top(A)
-                top(B)
-                self.emit(f"lsr {T}, {B}, #63",
-                          f"cmp {A}, #0",
+                self.emit(f"ubfx {T}, {B}, #{width - 1}, #1",
+                          f"cmp {at_width(A)}, #0",
                           f"csinc {T}, {T}, xzr, ne",
                           f"cmp {T}, #0")
                 arm = "ne"
         else:
             if not fused:
                 self.emit(f"ldp {self.r(A)}, {self.r(B)}, [{env}, %[cc_dst]]")
-            elif cls == "logic":
-                self.emit(f"mov {A}, {R}")
-            else:
-                assert cls == "sub"
-            if cls in ("sub", "add"):
+            if fused and not shift:
+                arm = (SUB_ARMS if cls == "sub" else LOGIC_ARMS)[jcc_op]
+            elif cls in ("sub", "add"):
                 # SUB: cc_dst + cc_src is cc_srcT, the first operand; ADD:
                 # cc_dst - cc_src is it. A fused SUB still has it in A.
                 if not fused:
                     self.emit(f"{'add' if cls == 'sub' else 'sub'} "
                               f"{A}, {A}, {B}")
                 top(A)
-                top(B)
-                self.emit(f"{'cmp' if cls == 'sub' else 'cmn'} {A}, {B}")
+                self.emit(f"{'cmp' if cls == 'sub' else 'cmn'} "
+                          f"{at_width(A)}, {at_width(fused or B)}" +
+                          (f", lsl #{shift}" if shift else ""))
                 arms = SUB_ARMS if cls == "sub" else ADD_ARMS
                 if jcc_op == 3 and cls == "add":
                     # CF or ZF: 1 if Z, else C.
@@ -1563,8 +1566,7 @@ class Body(rcg.Body):
                 else:
                     arm = arms[jcc_op]
             elif cls == "logic":
-                top(A)
-                self.emit(f"tst {A}, {A}")
+                test(R if fused else A)
                 arm = LOGIC_ARMS[jcc_op]
             else:
                 # INC and DEC: cc_src holds CF from before them. The other
@@ -1574,20 +1576,24 @@ class Body(rcg.Body):
                     self.emit(f"cmp {B}, #0")
                     arm = "ne"
                 elif jcc_op == 3:
-                    if shift:
-                        self.emit(f"lsl {T}, {A}, #{shift}",
-                                  f"cmp {T}, #0")
-                    else:
-                        self.emit(f"cmp {A}, #0")
-                    self.emit(f"ccmp {B}, #0, #0, ne")
+                    top(A)
+                    self.emit(f"cmp {at_width(A)}, #0",
+                              f"ccmp {B}, #0, #0, ne")
                     arm = "ne"
+                elif jcc_op in (2, 4):
+                    test(A)
+                    arm = "eq" if jcc_op == 2 else "mi"
                 else:
                     undo = "sub" if cls == "inc" else "add"
                     self.emit(f"{undo} {T}, {A}, #1")
                     top(T)
-                    self.emit(f"mov {A}, #{1 << shift:#x}",
-                              f"{'cmn' if cls == 'inc' else 'cmp'} {T}, {A}")
-                    arm = {0: "vs", 2: "eq", 4: "mi", 6: "lt", 7: "le"}[jcc_op]
+                    one = f"#{1 << shift:#x}"
+                    if shift:
+                        self.emit(f"mov {A}, {one}")
+                        one = A
+                    self.emit(f"{'cmn' if cls == 'inc' else 'cmp'} "
+                              f"{at_width(T)}, {one}")
+                    arm = {0: "vs", 6: "lt", 7: "le"}[jcc_op]
         if never:
             self.emit("cmp xzr, xzr")
             arm = "ne"
@@ -1691,8 +1697,12 @@ def eflags_tests(reg, jcc_op):
             f"tst {T}, %[cc_s]"]
 
 
-def alu_body(g, spec):
+def alu_body(g, spec, fused=False):
+    """ fused is for a CMP or TEST: at 32 and 64 bits, the host's flags are
+    set as cond() then expects them. Returns the register with the second
+    operand. """
     op, form, width = spec.op, spec.form, spec.width
+    b = g.word("imm") if form[1] == "i" else B
     first = "d" if op.writes else "s1"
     if spec.has_mem:
         g.ea(ADDR)
@@ -1707,17 +1717,18 @@ def alu_body(g, spec):
         g.read_reg(A, first)
     if form[1] == "r":
         g.read_reg(B, "s")
-    elif form[1] == "i":
-        g.emit(f"mov {B}, {g.word('imm')}")
-        g.define(B)
 
-    # Whole registers, as TCG computes: only the flags state and the
-    # write-back look at the width.
-    g.emit(f"{op.a64} {R}, {A}, {B}")
+    if fused and width >= 32:
+        r = w if width == 32 else str
+        g.emit(f"{op.a64}s {r(R)}, {r(A)}, {r(b)}")
+    else:
+        # Whole registers, as TCG computes: only the flags state and the
+        # write-back look at the width.
+        g.emit(f"{op.a64} {R}, {A}, {b}")
     # ADC and SBB then add or subtract CF, which the translator has put in
     # cc_src2.
     if spec.cf == "SRC2":
-        g.emit(f"ldr {T}, [{g.env}, %[cc_src2]]",
+        g.emit(f"ldr {g.r(T)}, [{g.env}, %[cc_src2]]",
                f"{op.a64} {R}, {R}, {T}")
     g.define(R)
 
@@ -1729,7 +1740,8 @@ def alu_body(g, spec):
     if op.cc == "LOGIC":
         g.write_cc(dst=R)
     else:
-        g.write_cc(dst=R, src=B)
+        g.write_cc(dst=R, src=b)
+    return b
 
 
 def vmov_body(g, spec):
@@ -2947,9 +2959,9 @@ def jcc_body(g, spec):
 def fused_body(g, spec):
     # The CMP's or TEST's body, then jcc_body's on the values the setter left
     # in registers.
-    alu_body(g, spec.setter)
+    b = alu_body(g, spec.setter, fused=True)
     g.emit(f"str {w(g.word('ccop'))}, [{g.env}, %[cc_op]]")
-    g.branch(g.cond(spec.cls, spec.setter.width, spec.cond, fused=True))
+    g.branch(g.cond(spec.cls, spec.setter.width, spec.cond, fused=b))
 
 
 def rotflags_body(g, spec):
