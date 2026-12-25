@@ -4059,6 +4059,18 @@ static int64_t dw_compose_ea(DisasContext *ctx, int x)
         }                                               \
     } while (0)
 
+/*
+ * The same as the last check of an instruction that may have an RCG gadget,
+ * which then takes the place of the ops that would follow.
+ */
+#define REQUIRE_VECTOR_OR_RCG(CTX)                      \
+    do {                                                \
+        REQUIRE_VECTOR(CTX);                            \
+        if (rcg_altivec(CTX)) {                         \
+            return true;                                \
+        }                                               \
+    } while (0)
+
 #define REQUIRE_VSX(CTX)                                \
     do {                                                \
         if (unlikely(!(CTX)->vsx_enabled)) {            \
@@ -5062,6 +5074,12 @@ static bool decode_legacy(PowerPCCPU *cpu, DisasContext *ctx, uint32_t insn)
                       opc1(insn), opc2(insn), opc3(insn), opc4(insn),
                       insn, ctx->cia);
         return false;
+    }
+
+    /* What is left of the checks of these is whether MSR has them enabled. */
+    if ((handler->type & PPC_ALTIVEC) && ctx->altivec_enabled &&
+        rcg_altivec(ctx)) {
+        return true;
     }
 
     handler->handler(ctx);
