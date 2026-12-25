@@ -966,6 +966,17 @@ static inline int64_t cpu_get_host_ticks(void)
     return val;
 }
 
+#elif defined(__APPLE__) && defined(__aarch64__)
+static inline int64_t cpu_get_host_ticks(void)
+{
+    /*
+     * Like get_clock(), in nanoseconds and also while the host sleeps, but
+     * with the resolution of the hardware counter instead of microseconds, and
+     * without the adjustments to the clock of the host.
+     */
+    return clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW);
+}
+
 #else
 /* The host CPU doesn't have an easily accessible cycle counter.
    Just return a monotonically increasing value.  This will be
