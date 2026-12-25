@@ -489,6 +489,12 @@ void HELPER(store_msr)(CPUPPCState *env, target_ulong val)
     }
 }
 
+void HELPER(SC)(CPUPPCState *env)
+{
+    env->error_code = 0;
+    powerpc_excp(env_archcpu(env), POWERPC_EXCP_SYSCALL);
+}
+
 void HELPER(ppc_maybe_interrupt)(CPUPPCState *env)
 {
     ppc_maybe_interrupt(env);

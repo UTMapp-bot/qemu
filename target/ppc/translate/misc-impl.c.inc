@@ -221,8 +221,12 @@ static bool do_mtmsr(DisasContext *ctx, arg_X_rs_l *a, bool is_mtmsrd)
 
     gen_helper_store_msr(tcg_env, t0);
 
-    /* Must stop the translation as machine state (may have) changed */
-    ctx->base.is_jmp = DISAS_EXIT_UPDATE;
+    /*
+     * Must stop the translation as machine state (may have) changed.  If this
+     * makes an interrupt possible, the next TB returns to the main loop.
+     */
+    ctx->base.is_jmp = ctx->pmu_insn_cnt ? DISAS_EXIT_UPDATE
+                                         : DISAS_CHAIN_UPDATE;
 #endif /* !CONFIG_USER_ONLY */
     return true;
 }
@@ -244,6 +248,21 @@ static bool do_SC(DisasContext *ctx, arg_SC *a, uint32_t excp)
      * for Ultravisor which TCG does not support, so just ignore the top 6.
      */
     lev = a->lev & 0x1;
+
+#ifndef CONFIG_USER_ONLY
+    /*
+     * An OS on the 32-bit hash MMU gets a lot of these.  Enter the handler
+     * without a detour through the main loop.
+     */
+    if (ctx->hash32 && lev == 0 && !ctx->singlestep_flags &&
+        !(tb_cflags(ctx->base.tb) & (CF_SINGLE_STEP | CF_USE_ICOUNT))) {
+        gen_update_nip(ctx, ctx->cia);
+        gen_helper_SC(tcg_env);
+        ctx->base.is_jmp = DISAS_CHAIN;
+        return true;
+    }
+#endif
+
     gen_exception_err(ctx, excp, lev);
     return true;
 }
@@ -314,7 +333,7 @@ static bool do_rfi(DisasContext *ctx, arg_RFID *a, int kind)
         gen_update_branch_history(ctx, ctx->cia, NULL, BHRB_TYPE_NORECORD);
     }
     helper(tcg_env);
-    ctx->base.is_jmp = DISAS_EXIT;
+    ctx->base.is_jmp = ctx->pmu_insn_cnt ? DISAS_EXIT : DISAS_CHAIN;
     return true;
 #endif
 }
