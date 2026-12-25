@@ -42,6 +42,7 @@ tests += {
                '-masm=intel'],
     'depends': [test_mmx_h],
   },
+  '../i386/test-mmx-punpckl.c': {},
   '../i386/test-i386.c': {
     'cflags': ['-lm', '-lc'],
     'exe_name': 'test-x86_64'

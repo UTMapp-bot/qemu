@@ -90,6 +90,7 @@ typedef enum X86OpSize {
     X86_SIZE_d64,
     X86_SIZE_f64,
     X86_SIZE_xh, /* SSE/AVX packed half register */
+    X86_SIZE_xl, /* like X86_SIZE_x, but MMX reads only the low 32 bits */
 } X86OpSize;
 
 typedef enum X86CPUIDFeature {
