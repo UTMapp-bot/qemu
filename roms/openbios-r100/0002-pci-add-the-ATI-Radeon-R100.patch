@@ -1,0 +1,217 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: osy <osy@turing.llc>
+Date: Thu, 24 Dec 2026 18:28:26 -0800
+Subject: [PATCH] pci: add the ATI Radeon R100
+
+QEMU has a model of the PCI card for the Mac, with the PCI ID 1002:5144. It
+has no ROM and none of the registers that the FCode for the QEMU VGA card
+uses, so set the mode here. Add the properties which the ROM of the card for
+the Mac has. The driver of Mac OS looks for them.
+
+Mac OS 9 comes with a driver for the card with the name ATY,Rage6p. The one
+that ATI sold itself was ATY,RADEONp and needs the driver from ATI.
+
+Assisted-by: Claude:claude-opus-5-6
+---
+ drivers/pci.c          | 132 +++++++++++++++++++++++++++++++++++++++++
+ drivers/pci_database.c |  10 ++++
+ include/drivers/pci.h  |   1 +
+ 3 files changed, 143 insertions(+)
+
+diff --git a/drivers/pci.c b/drivers/pci.c
+index c7ae0aa..fe730d0 100644
+--- a/drivers/pci.c
++++ b/drivers/pci.c
+@@ -30,6 +30,9 @@
+ #include "timer.h"
+ #include "pci.h"
+ #include "pci_database.h"
++#ifdef CONFIG_DRIVER_FW_CFG
++#include "arch/common/fw_cfg.h"
++#endif
+ #ifdef CONFIG_DRIVER_MACIO
+ #include "macio.h"
+ #endif
+@@ -1002,6 +1005,120 @@ int macio_keylargo_config_cb (const pci_config_t *config)
+         return 0;
+ }
+ 
++#ifdef CONFIG_PPC
++/*
++ * ATI Radeon R100: the emulated card has no ROM, and none of the registers that
++ * the FCode for the QEMU VGA card uses. So set the mode here, and the
++ * properties that the ROM of a card for the Mac has.
++ */
++#define RADEON_CRTC_GEN_CNTL        0x0050
++#define RADEON_CRTC_EXT_CNTL        0x0054
++#define RADEON_DAC_CNTL             0x0058
++#define RADEON_CNFG_MEMSIZE         0x00f8
++#define RADEON_CRTC_H_TOTAL_DISP    0x0200
++#define RADEON_CRTC_H_SYNC_STRT_WID 0x0204
++#define RADEON_CRTC_V_TOTAL_DISP    0x0208
++#define RADEON_CRTC_V_SYNC_STRT_WID 0x020c
++#define RADEON_CRTC_OFFSET          0x0224
++#define RADEON_CRTC_OFFSET_CNTL     0x0228
++#define RADEON_CRTC_PITCH           0x022c
++#define RADEON_SURFACE_CNTL         0x0b00
++
++static int is_radeon(phandle_t ph)
++{
++    int len;
++
++    return get_int_property(ph, "vendor-id", &len) == PCI_VENDOR_ID_ATI &&
++           get_int_property(ph, "device-id", &len) == PCI_DEVICE_ID_ATI_RADEON_QD;
++}
++
++static void radeon_set_mode(unsigned long mmio)
++{
++    uint32_t width, height, depth, format, swap;
++
++#define REG(reg) ((volatile uint32_t *)(mmio + (reg)))
++    feval("openbios-video-width");
++    width = POP();
++    feval("openbios-video-height");
++    height = POP();
++    feval("depth-bits");
++    depth = POP();
++
++    /* The two apertures swap the bytes of each pixel for the CPU */
++    switch (depth) {
++    case 8:
++        format = 2;
++        swap = 0;
++        break;
++    case 15:
++        format = 3;
++        swap = 1;
++        break;
++    case 16:
++        format = 4;
++        swap = 1;
++        break;
++    default:
++        format = 6;
++        swap = 2;
++        break;
++    }
++    out_le32(REG(RADEON_SURFACE_CNTL), swap << 20 | swap << 22);
++    out_le32(REG(RADEON_CRTC_H_TOTAL_DISP),
++             (width / 8 - 1) << 16 | (width / 8 + 39));
++    out_le32(REG(RADEON_CRTC_H_SYNC_STRT_WID), 12 << 16 | (width + 16));
++    out_le32(REG(RADEON_CRTC_V_TOTAL_DISP), (height - 1) << 16 | (height + 44));
++    out_le32(REG(RADEON_CRTC_V_SYNC_STRT_WID), 2 << 16 | (height + 10));
++    out_le32(REG(RADEON_CRTC_OFFSET), 0);
++    out_le32(REG(RADEON_CRTC_OFFSET_CNTL), 0);
++    out_le32(REG(RADEON_CRTC_PITCH),
++             ((width + 7) / 8) << 16 | (width + 7) / 8);
++    /* 8 bits for each colour of the palette */
++    out_le32(REG(RADEON_DAC_CNTL), in_le32(REG(RADEON_DAC_CNTL)) | 0x100);
++    out_le32(REG(RADEON_CRTC_GEN_CNTL), 0x03000000 | format << 8);
++    out_le32(REG(RADEON_CRTC_EXT_CNTL), 0x00008000);
++#undef REG
++}
++
++static void radeon_init(const pci_config_t *config, phandle_t ph)
++{
++    unsigned long mmio;
++
++    mmio = pci_bus_addr_to_host_addr(MEMORY_SPACE_32,
++                                     config->assigned[2] & ~0x0000000F);
++    ob_pci_enable_bus_master(config);
++    radeon_set_mode(mmio);
++
++    set_property(ph, "device_type", "display", 8);
++    set_property(ph, "display-type", "CRT", 4);
++    set_property(ph, "character-set", "ISO8859-1", 10);
++    set_int_property(ph, "ATY,Flags", 0x1c4);
++    set_int_property(ph, "ATY,RefCLK", 27000);  /* kHz */
++    set_int_property(ph, "ATY,MCLK", 184500);
++    set_int_property(ph, "ATY,SCLK", 184500);
++    set_int_property(ph, "VRAM,totalsize",
++                     in_le32((volatile uint32_t *)(mmio + RADEON_CNFG_MEMSIZE)));
++    /* Mac OS starts with a grey screen, and not with a pattern of dots */
++    set_int_property(ph, "AAPL,gray-page", 1);
++
++#ifdef CONFIG_DRIVER_FW_CFG
++    {
++        /*
++         * The mode which the driver of Mac OS starts with. This is the one from
++         * above in the format of that driver.
++         */
++        uint32_t size;
++        char *mode = fw_cfg_read_file("etc/ati/ATYA", &size);
++
++        if (mode) {
++            set_property(ph, "ATYA", mode, size);
++            free(mode);
++        }
++    }
++#endif
++}
++#endif
++
+ int vga_config_cb (const pci_config_t *config)
+ {
+ #ifdef CONFIG_PPC
+@@ -1040,10 +1157,25 @@ int vga_config_cb (const pci_config_t *config)
+             }
+ #endif
+ 
++#ifdef CONFIG_PPC
++            if (is_radeon(get_cur_dev())) {
++                radeon_init(config, get_cur_dev());
++            }
++#endif
++
+             /* Currently we don't read FCode from the hardware but execute
+              * it directly */
+             feval("['] vga-driver-fcode 2 cells + 1 byte-load");
+ 
++#ifdef CONFIG_PPC
++            if (is_radeon(get_cur_dev())) {
++                /* This is the driver for the QEMU VGA card */
++                push_str("driver,AAPL,MacOS,PowerPC");
++                PUSH(get_cur_dev());
++                fword("(delete-property)");
++            }
++#endif
++
+ #ifdef CONFIG_MOL
+             /* Install special words for Mac On Linux */
+             molvideo_init();
+diff --git a/drivers/pci_database.c b/drivers/pci_database.c
+index 1cb0727..fde3f1f 100644
+--- a/drivers/pci_database.c
++++ b/drivers/pci_database.c
+@@ -245,6 +245,16 @@ static const pci_dev_t vga_devices[] = {
+         0, 0, 0,
+         NULL, NULL,
+     },
++    {
++        /*
++         * The driver that comes with Mac OS 9 is for the card with this name.
++         * The one that ATI sold itself, ATY,RADEONp, has a driver of its own.
++         */
++        PCI_VENDOR_ID_ATI, PCI_DEVICE_ID_ATI_RADEON_QD,
++        NULL, "ATY,Rage6p", "ATY,RADEON", "ATY,Rage6p\0",
++        0, 0, 0,
++        NULL, NULL,
++    },
+     {
+         PCI_VENDOR_ID_QEMU, PCI_DEVICE_ID_QEMU_VGA,
+         NULL, "QEMU,VGA", "QEMU VGA",    "VGA\0",
+diff --git a/include/drivers/pci.h b/include/drivers/pci.h
+index 990d071..bfc41c8 100644
+--- a/include/drivers/pci.h
++++ b/include/drivers/pci.h
+@@ -193,6 +193,7 @@ extern const pci_arch_t *arch;
+ 
+ #define PCI_VENDOR_ID_ATI                0x1002
+ #define PCI_DEVICE_ID_ATI_RAGE128_PF     0x5046
++#define PCI_DEVICE_ID_ATI_RADEON_QD      0x5144
+ 
+ #define PCI_VENDOR_ID_DEC                0x1011
+ #define PCI_DEVICE_ID_DEC_21154          0x0026
+-- 
+2.54.0 (Apple Git-157)
+
