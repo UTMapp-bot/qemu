@@ -278,9 +278,16 @@ static void ati_vga_update_irq(ATIVGAState *s)
 static void ati_vga_vblank_irq(void *opaque)
 {
     ATIVGAState *s = opaque;
+    int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+    int64_t next = s->next_vblank + NANOSECONDS_PER_SECOND / 60;
 
-    timer_mod(&s->vblank_timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
-              NANOSECONDS_PER_SECOND / 60);
+    if (next <= now || s->next_vblank > now) {
+        /* Too late, or the interrupt was off and there is no last one */
+        next = now + NANOSECONDS_PER_SECOND / 60;
+    }
+    /* Don't let it drift if the timer runs late, and don't try to catch up */
+    s->next_vblank = next;
+    timer_mod(&s->vblank_timer, s->next_vblank);
     s->regs.gen_int_status |= CRTC_VBLANK_INT;
     ati_vga_update_irq(s);
 }
@@ -619,7 +626,10 @@ static void ati_mm_write(void *opaque, hwaddr addr,
     case GEN_INT_CNTL:
         s->regs.gen_int_cntl = data;
         if (data & CRTC_VBLANK_INT) {
-            ati_vga_vblank_irq(s);
+            if (!timer_pending(&s->vblank_timer)) {
+                ati_vga_vblank_irq(s);
+            }
+            ati_vga_update_irq(s);
         } else {
             timer_del(&s->vblank_timer);
             ati_vga_update_irq(s);
