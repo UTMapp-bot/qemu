@@ -50,6 +50,7 @@ struct UNINHostState {
     PCIHostState parent_obj;
 
     uint32_t ofw_addr;
+    bool agp;                   /* main bus: with an AGP bridge */
     qemu_irq irqs[4];
     MemoryRegion pci_mmio;
     MemoryRegion pci_hole;
