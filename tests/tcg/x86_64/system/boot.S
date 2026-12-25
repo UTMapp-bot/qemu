@@ -145,10 +145,8 @@ _exit:	/* output any non-zero result in eax to isa-debug-exit device */
         /* Output a single character to serial port */
         .global __sys_outc
 __sys_outc:
-        pushq %rax
-        mov %rax, %rdx
-	out %al,$0xE9
-        popq %rax
+        mov %edi, %eax
+        out %al, $0xE9
         ret
 
 	/* Interrupt Descriptor Table */
