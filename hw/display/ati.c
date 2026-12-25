@@ -164,6 +164,24 @@ static void ati_cursor_define(ATIVGAState *s)
     qemu_console_set_cursor(s->vga.con, s->cursor);
 }
 
+/*
+ * Tell the display where the cursor is. Guests also hide it by moving it off
+ * the screen, which has to be passed on because a display can draw it at the
+ * position of the host's.
+ */
+static void ati_cursor_update_position(ATIVGAState *s)
+{
+    uint32_t x = s->regs.cur_hv_pos >> 16;
+    uint32_t y = s->regs.cur_hv_pos & 0xffff;
+    bool visible = (s->regs.crtc_gen_cntl & CRTC2_CUR_EN) &&
+                   x < ((s->regs.crtc_h_total_disp >> 16) + 1) * 8 &&
+                   y <= s->regs.crtc_v_total_disp >> 16;
+
+    if (!s->cursor_guest_mode && !(s->regs.cur_offset & BIT(31))) {
+        qemu_console_set_mouse(s->vga.con, x, y, visible);
+    }
+}
+
 /* Alternatively support guest rendered hardware cursor */
 static void ati_cursor_invalidate(VGACommonState *vga)
 {
@@ -626,9 +644,7 @@ static void ati_mm_write(void *opaque, hwaddr addr,
                 if (s->regs.crtc_gen_cntl & CRTC2_CUR_EN) {
                     ati_cursor_define(s);
                 }
-                qemu_console_set_mouse(s->vga.con, s->regs.cur_hv_pos >> 16,
-                                       s->regs.cur_hv_pos & 0xffff,
-                                       (s->regs.crtc_gen_cntl & CRTC2_CUR_EN) != 0);
+                ati_cursor_update_position(s);
             }
         }
         if ((val & (CRTC2_EXT_DISP_EN | CRTC2_EN)) !=
@@ -763,6 +779,7 @@ static void ati_mm_write(void *opaque, hwaddr addr,
         if (s->regs.cur_offset != t) {
             s->regs.cur_offset = t;
             ati_cursor_define(s);
+            ati_cursor_update_position(s);
         }
         break;
     }
@@ -778,11 +795,7 @@ static void ati_mm_write(void *opaque, hwaddr addr,
             s->regs.cur_offset &= ~BIT(31);
             ati_cursor_define(s);
         }
-        if (!s->cursor_guest_mode &&
-            (s->regs.crtc_gen_cntl & CRTC2_CUR_EN) && !(t & BIT(31))) {
-            qemu_console_set_mouse(s->vga.con, s->regs.cur_hv_pos >> 16,
-                                   s->regs.cur_hv_pos & 0xffff, true);
-        }
+        ati_cursor_update_position(s);
         break;
     }
     case CUR_HORZ_VERT_OFF:
@@ -796,6 +809,7 @@ static void ati_mm_write(void *opaque, hwaddr addr,
         } else if (s->regs.cur_offset & BIT(31)) {
             s->regs.cur_offset &= ~BIT(31);
             ati_cursor_define(s);
+            ati_cursor_update_position(s);
         }
         break;
     }
