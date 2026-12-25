@@ -6,7 +6,9 @@
  *   r300_pvs.c    vertex programs: interpreter
  *   r300_us.c     fragment programs: decoder and interpreter
  *   r300_tex.c    texture layout and texel formats
+ *   r300_msl.c    vertex and fragment programs as Metal shader source
  *   r300_soft.c   reference renderer on the CPU
+ *   r300_metal.m  renderer on Apple GPUs
  *
  * Nothing in here knows about the PCI device. Everything that comes out of
  * the register file or guest memory is untrusted: an R300Draw is validated
@@ -420,5 +422,19 @@ typedef struct R300RendererOps {
 } R300RendererOps;
 
 extern const R300RendererOps r300_soft_ops;
+#ifdef CONFIG_DARWIN
+extern const R300RendererOps r300_metal_ops;
+#endif
+
+/* ---- Metal shader source ---- */
+
+/*
+ * A library with a fragment function "f" for the program, and a vertex
+ * function "v" that passes on vertices that have been shaded already.
+ * early_z: test the depth first; needs quad-scoped operations.
+ */
+char *r300_msl_fragment(const R300FsKey *key, bool early_z);
+/* A library with a vertex function "v" that runs the vertex program. */
+char *r300_msl_vertex(const R300VsKey *key);
 
 #endif
