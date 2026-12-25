@@ -12,6 +12,7 @@ are only implementing things for HW accelerated hypervisors.
 
    tcg
    tcg-ops
+   tcg-rcg
    decodetree
    multi-thread-tcg
    tcg-icount
