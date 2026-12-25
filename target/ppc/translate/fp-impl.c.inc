@@ -32,11 +32,15 @@ static void gen_set_cr1_from_fpscr(DisasContext *ctx)
 /***                       Floating-Point arithmetic                       ***/
 static bool do_helper_acb(DisasContext *ctx, arg_A *a,
                           void (*helper)(TCGv_i64, TCGv_ptr, TCGv_i64,
-                                         TCGv_i64, TCGv_i64))
+                                         TCGv_i64, TCGv_i64),
+                          PPCDeferredFpOp host_op)
 {
     TCGv_i64 t0, t1, t2, t3;
     REQUIRE_INSNS_FLAGS(ctx, FLOAT);
     REQUIRE_FPU(ctx);
+    if (!a->rc && rcg_fp(ctx, host_op, a->frt, a->fra, a->frc, a->frb)) {
+        return true;
+    }
     t0 = tcg_temp_new_i64();
     t1 = tcg_temp_new_i64();
     t2 = tcg_temp_new_i64();
@@ -56,11 +60,15 @@ static bool do_helper_acb(DisasContext *ctx, arg_A *a,
 
 static bool do_helper_ab(DisasContext *ctx, arg_A_tab *a,
                          void (*helper)(TCGv_i64, TCGv_ptr, TCGv_i64,
-                                        TCGv_i64))
+                                        TCGv_i64),
+                         PPCDeferredFpOp host_op)
 {
     TCGv_i64 t0, t1, t2;
     REQUIRE_INSNS_FLAGS(ctx, FLOAT);
     REQUIRE_FPU(ctx);
+    if (!a->rc && rcg_fp(ctx, host_op, a->frt, a->fra, a->frb, -1)) {
+        return true;
+    }
     t0 = tcg_temp_new_i64();
     t1 = tcg_temp_new_i64();
     t2 = tcg_temp_new_i64();
@@ -78,11 +86,15 @@ static bool do_helper_ab(DisasContext *ctx, arg_A_tab *a,
 
 static bool do_helper_ac(DisasContext *ctx, arg_A_tac *a,
                          void (*helper)(TCGv_i64, TCGv_ptr, TCGv_i64,
-                                        TCGv_i64))
+                                        TCGv_i64),
+                         PPCDeferredFpOp host_op)
 {
     TCGv_i64 t0, t1, t2;
     REQUIRE_INSNS_FLAGS(ctx, FLOAT);
     REQUIRE_FPU(ctx);
+    if (!a->rc && rcg_fp(ctx, host_op, a->frt, a->fra, a->frc, -1)) {
+        return true;
+    }
     t0 = tcg_temp_new_i64();
     t1 = tcg_temp_new_i64();
     t2 = tcg_temp_new_i64();
@@ -138,12 +150,38 @@ static bool do_helper_bs(DisasContext *ctx, arg_A_tb *a,
     return true;
 }
 
+/* The last two for those that may run as an RCG gadget */
+static bool do_round_convert_rcg(DisasContext *ctx, arg_X_tb_rc *a,
+                                 void (*helper)(TCGv_i64, TCGv_env, TCGv_i64),
+                                 bool set_fprf, PPCDeferredFpOp host_op)
+{
+    REQUIRE_FPU(ctx);
+    if (!a->rc && rcg_fp(ctx, host_op, a->rt, a->rb, -1, -1)) {
+        return true;
+    }
+    return do_round_convert(ctx, a, helper, set_fprf);
+}
+
+static bool do_helper_bs_rcg(DisasContext *ctx, arg_A_tb *a,
+                             void (*helper)(TCGv_i64, TCGv_ptr, TCGv_i64),
+                             PPCDeferredFpOp host_op)
+{
+    REQUIRE_FPU(ctx);
+    if (!a->rc && rcg_fp(ctx, host_op, a->frt, a->frb, -1, -1)) {
+        return true;
+    }
+    return do_helper_bs(ctx, a, helper);
+}
+
 static bool trans_FSEL(DisasContext *ctx, arg_A *a)
 {
     TCGv_i64 t0, t1, t2;
 
     REQUIRE_INSNS_FLAGS(ctx, FLOAT_FSEL);
     REQUIRE_FPU(ctx);
+    if (!a->rc && rcg_fp_move(ctx, RCG(FSEL), a->frt, a->fra, a->frc, a->frb)) {
+        return true;
+    }
 
     t0 = tcg_temp_new_i64();
     t1 = tcg_temp_new_i64();
@@ -162,12 +200,16 @@ static bool trans_FSEL(DisasContext *ctx, arg_A *a)
 }
 
 static bool do_helper_fsqrt(DisasContext *ctx, arg_A_tb *a,
-                            void (*helper)(TCGv_i64, TCGv_ptr, TCGv_i64))
+                            void (*helper)(TCGv_i64, TCGv_ptr, TCGv_i64),
+                            PPCDeferredFpOp host_op)
 {
     TCGv_i64 t0, t1;
 
     REQUIRE_INSNS_FLAGS(ctx, FLOAT_FSQRT);
     REQUIRE_FPU(ctx);
+    if (!a->rc && rcg_fp(ctx, host_op, a->frt, a->frb, -1, -1)) {
+        return true;
+    }
 
     t0 = tcg_temp_new_i64();
     t1 = tcg_temp_new_i64();
@@ -183,51 +225,58 @@ static bool do_helper_fsqrt(DisasContext *ctx, arg_A_tb *a,
     return true;
 }
 
-TRANS(FADD, do_helper_ab, gen_helper_FADD);
-TRANS(FADDS, do_helper_ab, gen_helper_FADDS);
-TRANS(FSUB, do_helper_ab, gen_helper_FSUB);
-TRANS(FSUBS, do_helper_ab, gen_helper_FSUBS);
-TRANS(FDIV, do_helper_ab, gen_helper_FDIV);
-TRANS(FDIVS, do_helper_ab, gen_helper_FDIVS);
-TRANS(FMUL, do_helper_ac, gen_helper_FMUL);
-TRANS(FMULS, do_helper_ac, gen_helper_FMULS);
+TRANS(FADD, do_helper_ab, gen_helper_FADD, PPC_FP_FADD);
+TRANS(FADDS, do_helper_ab, gen_helper_FADDS, PPC_FP_FADDS);
+TRANS(FSUB, do_helper_ab, gen_helper_FSUB, PPC_FP_FSUB);
+TRANS(FSUBS, do_helper_ab, gen_helper_FSUBS, PPC_FP_FSUBS);
+TRANS(FDIV, do_helper_ab, gen_helper_FDIV, PPC_FP_FDIV);
+TRANS(FDIVS, do_helper_ab, gen_helper_FDIVS, PPC_FP_FDIVS);
+TRANS(FMUL, do_helper_ac, gen_helper_FMUL, PPC_FP_FMUL);
+TRANS(FMULS, do_helper_ac, gen_helper_FMULS, PPC_FP_FMULS);
 
-TRANS(FMADD, do_helper_acb, gen_helper_FMADD);
-TRANS(FMADDS, do_helper_acb, gen_helper_FMADDS);
-TRANS(FMSUB, do_helper_acb, gen_helper_FMSUB);
-TRANS(FMSUBS, do_helper_acb, gen_helper_FMSUBS);
+TRANS(FMADD, do_helper_acb, gen_helper_FMADD, PPC_FP_FMADD);
+TRANS(FMADDS, do_helper_acb, gen_helper_FMADDS, PPC_FP_FMADDS);
+TRANS(FMSUB, do_helper_acb, gen_helper_FMSUB, PPC_FP_FMSUB);
+TRANS(FMSUBS, do_helper_acb, gen_helper_FMSUBS, PPC_FP_FMSUBS);
 
-TRANS(FNMADD, do_helper_acb, gen_helper_FNMADD);
-TRANS(FNMADDS, do_helper_acb, gen_helper_FNMADDS);
-TRANS(FNMSUB, do_helper_acb, gen_helper_FNMSUB);
-TRANS(FNMSUBS, do_helper_acb, gen_helper_FNMSUBS);
+TRANS(FNMADD, do_helper_acb, gen_helper_FNMADD, PPC_FP_FNMADD);
+TRANS(FNMADDS, do_helper_acb, gen_helper_FNMADDS, PPC_FP_FNMADDS);
+TRANS(FNMSUB, do_helper_acb, gen_helper_FNMSUB, PPC_FP_FNMSUB);
+TRANS(FNMSUBS, do_helper_acb, gen_helper_FNMSUBS, PPC_FP_FNMSUBS);
 
 TRANS_FLAGS(FLOAT_EXT, FRE, do_helper_bs, gen_helper_FRE);
-TRANS_FLAGS(FLOAT_FRES, FRES, do_helper_bs, gen_helper_FRES);
-TRANS_FLAGS(FLOAT_FRSQRTE, FRSQRTE, do_helper_bs, gen_helper_FRSQRTE);
+TRANS_FLAGS(FLOAT_FRES, FRES, do_helper_bs_rcg, gen_helper_FRES, PPC_FP_FRES);
+TRANS_FLAGS(FLOAT_FRSQRTE, FRSQRTE, do_helper_bs_rcg,
+            gen_helper_FRSQRTE, PPC_FP_FRSQRTE);
 TRANS_FLAGS(FLOAT_FRSQRTES, FRSQRTES, do_helper_bs, gen_helper_FRSQRTES);
 
-TRANS(FSQRT, do_helper_fsqrt, gen_helper_FSQRT);
-TRANS(FSQRTS, do_helper_fsqrt, gen_helper_FSQRTS);
+TRANS(FSQRT, do_helper_fsqrt, gen_helper_FSQRT, PPC_FP_FSQRT);
+TRANS(FSQRTS, do_helper_fsqrt, gen_helper_FSQRTS, PPC_FP_FSQRTS);
 
 /***                     Floating-Point round & convert                    ***/
-TRANS_FLAGS(FLOAT, FRSP, do_round_convert, gen_helper_FRSP, true);
+TRANS_FLAGS(FLOAT, FRSP, do_round_convert_rcg,
+            gen_helper_FRSP, true, PPC_FP_FRSP);
 TRANS_FLAGS(FLOAT_EXT, FRIN, do_round_convert, gen_helper_FRIN, true);
 TRANS_FLAGS(FLOAT_EXT, FRIZ, do_round_convert, gen_helper_FRIZ, true);
 TRANS_FLAGS(FLOAT_EXT, FRIP, do_round_convert, gen_helper_FRIP, true);
 TRANS_FLAGS(FLOAT_EXT, FRIM, do_round_convert, gen_helper_FRIM, true);
 
-TRANS_FLAGS(FLOAT, FCTIW, do_round_convert, gen_helper_FCTIW, false);
+TRANS_FLAGS(FLOAT, FCTIW, do_round_convert_rcg,
+            gen_helper_FCTIW, false, PPC_FP_FCTIW);
 TRANS_FLAGS2(FP_CVT_ISA206, FCTIWU, do_round_convert, gen_helper_FCTIWU, false);
-TRANS_FLAGS(FLOAT, FCTIWZ, do_round_convert, gen_helper_FCTIWZ, false);
+TRANS_FLAGS(FLOAT, FCTIWZ, do_round_convert_rcg,
+            gen_helper_FCTIWZ, false, PPC_FP_FCTIWZ);
 TRANS_FLAGS2(FP_CVT_ISA206, FCTIWUZ, do_round_convert, gen_helper_FCTIWUZ, false);
 
-TRANS_FLAGS2(FP_CVT_S64, FCTID, do_round_convert, gen_helper_FCTID, false);
+TRANS_FLAGS2(FP_CVT_S64, FCTID, do_round_convert_rcg,
+             gen_helper_FCTID, false, PPC_FP_FCTID);
 TRANS_FLAGS2(FP_CVT_ISA206, FCTIDU, do_round_convert, gen_helper_FCTIDU, false);
-TRANS_FLAGS2(FP_CVT_S64, FCTIDZ, do_round_convert, gen_helper_FCTIDZ, false);
+TRANS_FLAGS2(FP_CVT_S64, FCTIDZ, do_round_convert_rcg,
+             gen_helper_FCTIDZ, false, PPC_FP_FCTIDZ);
 TRANS_FLAGS2(FP_CVT_ISA206, FCTIDUZ, do_round_convert, gen_helper_FCTIDUZ, false);
 
-TRANS_FLAGS2(FP_CVT_S64, FCFID, do_round_convert, gen_helper_FCFID, true);
+TRANS_FLAGS2(FP_CVT_S64, FCFID, do_round_convert_rcg,
+             gen_helper_FCFID, true, PPC_FP_FCFID);
 TRANS_FLAGS2(FP_CVT_ISA206, FCFIDS, do_round_convert, gen_helper_FCFIDS, false);
 TRANS_FLAGS2(FP_CVT_ISA206, FCFIDU, do_round_convert, gen_helper_FCFIDU, false);
 TRANS_FLAGS2(FP_CVT_ISA206, FCFIDUS, do_round_convert, gen_helper_FCFIDUS, false);
@@ -259,12 +308,15 @@ static bool trans_FTSQRT(DisasContext *ctx, arg_X_bf_b *a)
 /***                         Floating-Point compare                        ***/
 static bool do_helper_cmp(DisasContext *ctx, arg_X_bf *a,
                           void (*helper)(TCGv_env, TCGv_i64, TCGv_i64,
-                                         TCGv_i32))
+                                         TCGv_i32), int rcg)
 {
     TCGv_i32 crf;
     TCGv_i64 t0, t1;
     REQUIRE_INSNS_FLAGS(ctx, FLOAT);
     REQUIRE_FPU(ctx);
+    if (rcg_fp_compare(ctx, rcg, a->bf, a->ra, a->rb)) {
+        return true;
+    }
     t0 = tcg_temp_new_i64();
     t1 = tcg_temp_new_i64();
     gen_reset_fpstatus();
@@ -276,8 +328,8 @@ static bool do_helper_cmp(DisasContext *ctx, arg_X_bf *a,
     return true;
 }
 
-TRANS(FCMPU, do_helper_cmp, gen_helper_FCMPU);
-TRANS(FCMPO, do_helper_cmp, gen_helper_FCMPO);
+TRANS(FCMPU, do_helper_cmp, gen_helper_FCMPU, RCG(FCMPU));
+TRANS(FCMPO, do_helper_cmp, gen_helper_FCMPO, RCG(FCMPO));
 
 /***                         Floating-point move                           ***/
 
@@ -288,6 +340,9 @@ static bool trans_FMR(DisasContext *ctx, arg_FMR *a)
     TCGv_i64 t0;
     REQUIRE_INSNS_FLAGS(ctx, FLOAT);
     REQUIRE_FPU(ctx);
+    if (!a->rc && rcg_fp_move(ctx, RCG(FMR), a->rt, a->rb, -1, -1)) {
+        return true;
+    }
     t0 = tcg_temp_new_i64();
     get_fpr(t0, a->rb);
     set_fpr(a->rt, t0);
@@ -299,11 +354,14 @@ static bool trans_FMR(DisasContext *ctx, arg_FMR *a)
 
 /* XXX: beware that f{neg, abs, nabs} never checks for NaNs nor update FPSCR */
 static bool do_move_b(DisasContext *ctx, arg_X_tb_rc *a, int64_t val,
-                      void (*tcg_op)(TCGv_i64, TCGv_i64, int64_t))
+                      void (*tcg_op)(TCGv_i64, TCGv_i64, int64_t), int rcg)
 {
     TCGv_i64 t0, t1;
     REQUIRE_INSNS_FLAGS(ctx, FLOAT);
     REQUIRE_FPU(ctx);
+    if (!a->rc && rcg_fp_move(ctx, rcg, a->rt, a->rb, -1, -1)) {
+        return true;
+    }
     t0 = tcg_temp_new_i64();
     t1 = tcg_temp_new_i64();
     get_fpr(t0, a->rb);
@@ -315,9 +373,9 @@ static bool do_move_b(DisasContext *ctx, arg_X_tb_rc *a, int64_t val,
     return true;
 }
 
-TRANS(FNEG, do_move_b, 1ULL << 63, tcg_gen_xori_i64);
-TRANS(FABS, do_move_b, ~(1ULL << 63), tcg_gen_andi_i64);
-TRANS(FNABS, do_move_b, 1ULL << 63, tcg_gen_ori_i64);
+TRANS(FNEG, do_move_b, 1ULL << 63, tcg_gen_xori_i64, RCG(FNEG));
+TRANS(FABS, do_move_b, ~(1ULL << 63), tcg_gen_andi_i64, RCG(FABS));
+TRANS(FNABS, do_move_b, 1ULL << 63, tcg_gen_ori_i64, RCG(FNABS));
 
 /* fcpsgn: PowerPC 2.05 specification */
 /* XXX: beware that fcpsgn never checks for NaNs nor update FPSCR */
@@ -770,23 +828,6 @@ static void gen_lfiwzx(DisasContext *ctx)
     set_fpr(rD(ctx->opcode), t0);
 }
 
-#define GEN_STXF(name, stop, opc2, opc3, type)                                \
-static void glue(gen_, name##x)(DisasContext *ctx)                            \
-{                                                                             \
-    TCGv EA;                                                                  \
-    TCGv_i64 t0;                                                              \
-    if (unlikely(!ctx->fpu_enabled)) {                                        \
-        gen_exception(ctx, POWERPC_EXCP_FPU);                                 \
-        return;                                                               \
-    }                                                                         \
-    gen_set_access_type(ctx, ACCESS_FLOAT);                                   \
-    EA = tcg_temp_new();                                                      \
-    t0 = tcg_temp_new_i64();                                                  \
-    gen_addr_reg_index(ctx, EA);                                              \
-    get_fpr(t0, rS(ctx->opcode));                                             \
-    gen_qemu_##stop(ctx, t0, EA);                                             \
-}
-
 static void gen_qemu_st32fs(DisasContext *ctx, TCGv_i64 src, TCGv addr)
 {
     TCGv_i32 tmp = tcg_temp_new_i32();
@@ -884,10 +925,28 @@ static inline void gen_qemu_st32fiw(DisasContext *ctx, TCGv_i64 arg1, TCGv arg2)
     gen_qemu_st32(ctx, t0, arg2);
 }
 /* stfiwx */
-GEN_STXF(stfiw, st32fiw, 0x17, 0x1E, PPC_FLOAT_STFIWX);
+static void gen_stfiwx(DisasContext *ctx)
+{
+    TCGv EA;
+    TCGv_i64 t0;
+    if (unlikely(!ctx->fpu_enabled)) {
+        gen_exception(ctx, POWERPC_EXCP_FPU);
+        return;
+    }
+    if (rcg_stfiwx(ctx, rS(ctx->opcode), rA(ctx->opcode), rB(ctx->opcode))) {
+        return;
+    }
+    gen_set_access_type(ctx, ACCESS_FLOAT);
+    EA = tcg_temp_new();
+    t0 = tcg_temp_new_i64();
+    gen_addr_reg_index(ctx, EA);
+    get_fpr(t0, rS(ctx->opcode));
+    gen_qemu_st32fiw(ctx, t0, EA);
+}
 
 /*            Floating-point Load/Store Instructions                         */
-static bool do_lsfpsd(DisasContext *ctx, int rt, int ra, TCGv displ,
+/* EA = (ra|0) + rb, or + si if rb is -1 */
+static bool do_lsfpsd(DisasContext *ctx, int rt, int ra, int rb, target_long si,
                       bool update, bool store, bool single)
 {
     TCGv ea;
@@ -898,9 +957,12 @@ static bool do_lsfpsd(DisasContext *ctx, int rt, int ra, TCGv displ,
         gen_invalid(ctx);
         return true;
     }
+    if (rcg_fp_load_store(ctx, store, single, rt, ra, rb, si, update)) {
+        return true;
+    }
     gen_set_access_type(ctx, ACCESS_FLOAT);
     t0 = tcg_temp_new_i64();
-    ea = do_ea_calc(ctx, ra, displ);
+    ea = do_ea_calc(ctx, ra, rb < 0 ? tcg_constant_tl(si) : cpu_gpr[rb]);
     if (store) {
         get_fpr(t0, rt);
         if (single) {
@@ -925,8 +987,7 @@ static bool do_lsfpsd(DisasContext *ctx, int rt, int ra, TCGv displ,
 static bool do_lsfp_D(DisasContext *ctx, arg_D *a, bool update, bool store,
                       bool single)
 {
-    return do_lsfpsd(ctx, a->rt, a->ra, tcg_constant_tl(a->si), update, store,
-                     single);
+    return do_lsfpsd(ctx, a->rt, a->ra, -1, a->si, update, store, single);
 }
 
 static bool do_lsfp_PLS_D(DisasContext *ctx, arg_PLS_D *a, bool update,
@@ -942,7 +1003,7 @@ static bool do_lsfp_PLS_D(DisasContext *ctx, arg_PLS_D *a, bool update,
 static bool do_lsfp_X(DisasContext *ctx, arg_X *a, bool update,
                       bool store, bool single)
 {
-    return do_lsfpsd(ctx, a->rt, a->ra, cpu_gpr[a->rb], update, store, single);
+    return do_lsfpsd(ctx, a->rt, a->ra, a->rb, 0, update, store, single);
 }
 
 TRANS(LFS, do_lsfp_D, false, false, true)

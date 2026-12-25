@@ -894,6 +894,151 @@ void ppc_fpscr_sync_slow(CPUPPCState *env)
     }
     env->fp_deferred.word = 0;
 }
+
+#ifdef CONFIG_TCG_THREADED_INTERPRETER
+typedef union HostDouble {
+    double d;
+    uint64_t ll;
+} HostDouble;
+
+static bool is_finite(HostDouble x)
+{
+    return extract64(x.ll, 52, 11) != 0x7ff;
+}
+
+static bool zero_product(HostDouble a, HostDouble b)
+{
+    return (a.d == 0 || b.d == 0) && is_finite(a) && is_finite(b);
+}
+
+/*
+ * Zeros are common, and take the slow path as they may come from underflow.
+ * If this one is exact, it is a plain result which leaves FPSCR for later.
+ */
+static bool fp_exact_zero(int op, HostDouble a, HostDouble b, HostDouble c,
+                          uint64_t *ret)
+{
+    HostDouble r;
+
+    switch (op) {
+    case PPC_FP_FADDS:
+        r.d = a.d + b.d;
+        if (r.d != 0) {
+            return false;
+        }
+        break;
+    case PPC_FP_FSUBS:
+        r.d = a.d - b.d;
+        if (r.d != 0) {
+            return false;
+        }
+        break;
+    case PPC_FP_FDIV:
+    case PPC_FP_FDIVS:
+        if (a.d != 0 || b.d == 0 || float64_is_any_nan(b.ll)) {
+            return false;
+        }
+        r.d = a.d / b.d;
+        break;
+    case PPC_FP_FRSP:
+        if (a.d != 0) {
+            return false;
+        }
+        r = a;
+        break;
+    case PPC_FP_FMUL:
+    case PPC_FP_FMULS:
+        if (!zero_product(a, b)) {
+            return false;
+        }
+        r.d = a.d * b.d;
+        break;
+    case PPC_FP_FMADDS:
+    case PPC_FP_FMSUBS:
+    case PPC_FP_FNMADDS:
+    case PPC_FP_FNMSUBS:
+        if ((float)c.d != c.d) {
+            return false;
+        }
+        /* fall through */
+    case PPC_FP_FMADD:
+    case PPC_FP_FMSUB:
+    case PPC_FP_FNMADD:
+    case PPC_FP_FNMSUB:
+        if (!zero_product(a, b) || !is_finite(c)) {
+            return false;
+        }
+        if (op == PPC_FP_FMSUB || op == PPC_FP_FMSUBS ||
+            op == PPC_FP_FNMSUB || op == PPC_FP_FNMSUBS) {
+            c.ll ^= 1ull << 63;
+        }
+        r.d = a.d * b.d + c.d;
+        if (op == PPC_FP_FNMADD || op == PPC_FP_FNMADDS ||
+            op == PPC_FP_FNMSUB || op == PPC_FP_FNMSUBS) {
+            r.ll ^= 1ull << 63;
+        }
+        break;
+    default:
+        return false;
+    }
+    *ret = r.ll;
+    return true;
+}
+
+/*
+ * What RCG's gadgets for FP instructions call if the result of the host's FPU
+ * may be wrong, or not all there is to do: does what TCG's ops for the
+ * instruction do. Registers are given by their offsets in env.
+ */
+void HELPER(rcg_fp)(CPUPPCState *env, uint32_t op, uint32_t frt, uint32_t fra,
+                    uint32_t frb, uint32_t frc)
+{
+    bool nb1 = op >= PPC_FP_FRSP;
+    bool nb3 = (op >= PPC_FP_FMADD && op <= PPC_FP_FNMSUB) ||
+               (op >= PPC_FP_FMADDS && op <= PPC_FP_FNMSUBS);
+    HostDouble a = { .ll = *(uint64_t *)((char *)env + fra) };
+    HostDouble b = { .ll = nb1 ? 0 : *(uint64_t *)((char *)env + frb) };
+    HostDouble c = { .ll = nb3 ? *(uint64_t *)((char *)env + frc) : 0 };
+    ppc_vsr_t *t = (ppc_vsr_t *)((char *)env + frt);
+    uint64_t ret;
+
+    if ((env->fp_host & PPC_FP_HOST_ARITH) && fp_exact_zero(op, a, b, c, &ret)) {
+        t->VsrD(0) = ret;
+        t->VsrD(1) = 0;
+        env->fp_deferred.a = a.ll;
+        env->fp_deferred.b = b.ll;
+        env->fp_deferred.c = c.ll;
+        env->fp_deferred.word = 0;
+        env->fp_deferred.op = op;
+        return;
+    }
+    ppc_fpscr_sync(env);
+    ret = run_fp_op(env, op, a.ll, b.ll, c.ll, GETPC());
+    t->VsrD(0) = ret;
+    t->VsrD(1) = 0;
+    if (op < PPC_FP_FCTIW) {
+        HELPER(compute_fprf_float64)(env, ret);
+    }
+    do_float_check_status(env, true, GETPC());
+}
+
+/* The same for fcmpo, if @ordered, and fcmpu. */
+void HELPER(rcg_fcmp)(CPUPPCState *env, uint32_t ordered, uint32_t crf,
+                      uint32_t fra, uint32_t frb)
+{
+    uint64_t a = *(uint64_t *)((char *)env + fra);
+    uint64_t b = *(uint64_t *)((char *)env + frb);
+
+    crf = (crf - offsetof(CPUPPCState, crf)) / sizeof(env->crf[0]);
+    HELPER(reset_fpstatus)(env);
+    if (ordered) {
+        HELPER(FCMPO)(env, a, b, crf);
+    } else {
+        HELPER(FCMPU)(env, a, b, crf);
+    }
+    do_float_check_status(env, true, GETPC());
+}
+#endif /* CONFIG_TCG_THREADED_INTERPRETER */
 #endif /* !CONFIG_USER_ONLY */
 
 uint32_t HELPER(FTDIV)(uint64_t fra, uint64_t frb)
