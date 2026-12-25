@@ -91,6 +91,9 @@ void tlb_set_page(CPUState *cpu, vaddr addr,
                   hwaddr paddr, int prot,
                   int mmu_idx, vaddr size);
 
+/* The largest key of tlb_switch_context(), in bytes */
+#define TLB_CONTEXT_KEY_SIZE 64
+
 #if defined(CONFIG_TCG) && !defined(CONFIG_USER_ONLY)
 /**
  * tlb_flush_page:
@@ -165,15 +168,19 @@ void tlb_flush_page_by_mmuidx_all_cpus_synced(CPUState *cpu, vaddr addr,
                                               MMUIdxMap idxmap);
 
 /**
- * tlb_switch_asid:
+ * tlb_switch_context:
  * @cpu: CPU that changes to another address space
  * @idxmap: bitmap of the MMU indexes whose entries depend on it, which must
  *          be the same in every call
- * @old: the address space that the entries now in the TLB belong to
- * @new: the one that those added from now on will belong to
+ * @old: what identifies the address space that the entries now in the TLB
+ *       belong to, or NULL if they do not all belong to one
+ * @new: the same for the one that those added from now on will belong to
+ * @size: the size of what @old and @new point to, at most TLB_CONTEXT_KEY_SIZE
+ *        and also the same in every call
  *
- * For a guest whose TLB entries are tagged with an address space identifier,
- * so that it does not flush the TLB when it changes from one to another. Ours
+ * For a guest whose TLB entries are tagged with what identifies an address
+ * space, such as an ASID or the content of the segment registers, so that it
+ * does not flush the TLB when it changes from one to another. Ours
  * are not, and would have to be flushed. This puts them aside instead, along
  * with the jump cache, and takes up those of @new again, if they are among the
  * last few put aside.
@@ -182,8 +189,19 @@ void tlb_flush_page_by_mmuidx_all_cpus_synced(CPUState *cpu, vaddr addr,
  * aside, whichever address space they belong to; and what flushes all of an MMU
  * index drops them, but for tlb_flush_asid(). If the address space changes in
  * another way, that must flush the MMU indexes of @idxmap.
+ */
+void tlb_switch_context(CPUState *cpu, MMUIdxMap idxmap, const void *old,
+                        const void *new, size_t size);
+
+/**
+ * tlb_switch_asid:
+ * @cpu: as for tlb_switch_context()
+ * @idxmap: as for tlb_switch_context()
+ * @old: the address space that the entries now in the TLB belong to
+ * @new: the one that those added from now on will belong to
  *
- * An address space is up to two identifiers of 16 bits.
+ * tlb_switch_context() for address spaces that are identified by up to two
+ * identifiers of 16 bits each.
  */
 void tlb_switch_asid(CPUState *cpu, MMUIdxMap idxmap, uint32_t old,
                      uint32_t new);
@@ -215,7 +233,7 @@ void tlb_flush_asid_all_cpus_synced(CPUState *cpu, MMUIdxMap idxmap,
  * tlb_drop_contexts:
  * @cpu: CPU that is the current one, or does not run
  *
- * Forget all entries, also of the jump cache, that tlb_switch_asid() has put
+ * Forget all entries, also of the jump cache, that tlb_switch_context() has put
  * aside.
  */
 void tlb_drop_contexts(CPUState *cpu);
@@ -282,7 +300,21 @@ void tlb_flush_range_by_mmuidx_all_cpus_synced(CPUState *cpu,
                                                vaddr len,
                                                MMUIdxMap idxmap,
                                                unsigned bits);
+
+/**
+ * tlb_flush_data_range_by_mmuidx
+ *
+ * Like tlb_flush_range_by_mmuidx(), for a change of the mapping of a range
+ * through which the guest fetches no code. It leaves the jump cache alone.
+ */
+void tlb_flush_data_range_by_mmuidx(CPUState *cpu, vaddr addr, vaddr len,
+                                    MMUIdxMap idxmap, unsigned bits);
 #else
+static inline void tlb_switch_context(CPUState *cpu, MMUIdxMap idxmap,
+                                      const void *old, const void *new,
+                                      size_t size)
+{
+}
 static inline void tlb_switch_asid(CPUState *cpu, MMUIdxMap idxmap,
                                    uint32_t old, uint32_t new)
 {
@@ -325,6 +357,11 @@ static inline void tlb_flush_page_bits_by_mmuidx(CPUState *cpu,
 static inline void
 tlb_flush_page_bits_by_mmuidx_all_cpus_synced(CPUState *cpu, vaddr addr,
                                               MMUIdxMap idxmap, unsigned bits)
+{
+}
+static inline void tlb_flush_data_range_by_mmuidx(CPUState *cpu, vaddr addr,
+                                                  vaddr len, MMUIdxMap idxmap,
+                                                  unsigned bits)
 {
 }
 static inline void tlb_flush_range_by_mmuidx(CPUState *cpu, vaddr addr,
