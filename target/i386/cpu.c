@@ -8210,8 +8210,12 @@ static uint8_t x86_cpu_get_host_avx10_version(void)
 /*
  * Features that TCG has, but does not offer.
  *
- * PCIDs are only of use for an engine that takes vCPUs from TCG: the TLB of TCG
- * does not have them.
+ * An engine that takes vCPUs from TCG does not have some.  A guest which turned
+ * on one of those with a bit in CR4 or XCR0 would stay on TCG.  The others
+ * would make it go back to TCG for each instruction, which is a lot slower than
+ * what guests do without them.
+ *
+ * PCIDs are of no use without the engine: the TLB of TCG does not have them.
  */
 static uint64_t x86_tcg_hidden_features(FeatureWord w)
 {
@@ -8219,7 +8223,14 @@ static uint64_t x86_tcg_hidden_features(FeatureWord w)
     case FEAT_1_ECX:
         return tcg_handoff ? 0 : CPUID_EXT_PCID;
     case FEAT_7_0_EBX:
-        return tcg_handoff ? 0 : CPUID_7_0_EBX_INVPCID;
+        return tcg_handoff ? CPUID_7_0_EBX_SMAP | CPUID_7_0_EBX_MPX |
+                             CPUID_7_0_EBX_ADX | CPUID_7_0_EBX_SHA_NI :
+                             CPUID_7_0_EBX_INVPCID;
+    case FEAT_7_0_ECX:
+        return tcg_handoff ? CPUID_7_0_ECX_UMIP | CPUID_7_0_ECX_PKU |
+                             CPUID_7_0_ECX_PKS | CPUID_7_0_ECX_LA57 : 0;
+    case FEAT_7_1_EDX:
+        return tcg_handoff ? CPUID_7_1_EDX_APXF : 0;
     default:
         return 0;
     }

@@ -176,22 +176,6 @@ static inline int load_segment(CPUX86State *env, uint32_t *e1_ptr,
     return load_segment_ra(env, e1_ptr, e2_ptr, selector, 0);
 }
 
-static inline unsigned int get_seg_limit(uint32_t e1, uint32_t e2)
-{
-    unsigned int limit;
-
-    limit = (e1 & 0xffff) | (e2 & 0x000f0000);
-    if (e2 & DESC_G_MASK) {
-        limit = (limit << 12) | 0xfff;
-    }
-    return limit;
-}
-
-static inline uint32_t get_seg_base(uint32_t e1, uint32_t e2)
-{
-    return (e1 >> 16) | ((e2 & 0xff) << 16) | (e2 & 0xff000000);
-}
-
 static inline void load_seg_cache_raw_dt(SegmentCache *sc, uint32_t e1,
                                          uint32_t e2)
 {
