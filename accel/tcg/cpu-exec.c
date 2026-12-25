@@ -24,6 +24,7 @@
 #include "hw/core/cpu.h"
 #include "accel/tcg/cpu-loop.h"
 #include "accel/tcg/cpu-ops.h"
+#include "accel/tcg/handoff.h"
 #include "accel/tcg/helper-retaddr.h"
 #include "trace.h"
 #include "disas/disas.h"
@@ -552,7 +553,7 @@ static void cpu_exec_longjmp_cleanup(CPUState *cpu)
 }
 
 #ifndef CONFIG_USER_ONLY
-/* Code can change without TCG noticing: compare it. */
+/* The engine can change code without TCG noticing: compare it. */
 static bool handoff_code_matches(CPUState *cpu, TranslationBlock *tb, vaddr pc)
 {
     const TcgHandoffCode *code = tcg_handoff_code(tb);
@@ -587,9 +588,55 @@ static bool handoff_tb_stale(CPUState *cpu, TranslationBlock *tb, vaddr pc)
     tb_phys_invalidate(tb, -1);
     return true;
 }
+
+/* Guarded TBs are never chained, so this is the TB which has just run. */
+static void handoff_completed_tb(CPUState *cpu, TranslationBlock *tb,
+                                 int tb_exit)
+{
+    if (unlikely(tb_cflags(tb) & CF_HANDOFF_GUARD) &&
+        tb_exit <= TB_EXIT_IDX1) {
+        tcg_handoff->completed_tb(cpu, tb->icount);
+    }
+}
+
+/* Whether the engine takes the vCPU. If not, @cflags are for the next TB. */
+static bool handoff_select(CPUState *cpu, TCGTBCPUState *s, bool exact)
+{
+    bool handoff = false;
+
+    if (unlikely(tcg_handoff)) {
+        s->cflags = tcg_handoff->select_cflags(cpu, s->pc, s->flags, s->cflags,
+                                               exact, &handoff);
+    }
+    return handoff;
+}
+
+/* The same, for a state that has no TB yet and is not guarded either. */
+static bool handoff_wanted(CPUState *cpu, const TCGTBCPUState *s, bool exact)
+{
+    return unlikely(tcg_handoff) && !exact &&
+           !(s->cflags & CF_HANDOFF_GUARD) &&
+           tcg_handoff->want_engine(cpu, s->pc, s->flags);
+}
 #else
 static inline bool handoff_tb_stale(CPUState *cpu, TranslationBlock *tb,
                                     vaddr pc)
+{
+    return false;
+}
+
+static inline void handoff_completed_tb(CPUState *cpu, TranslationBlock *tb,
+                                        int tb_exit)
+{
+}
+
+static inline bool handoff_select(CPUState *cpu, TCGTBCPUState *s, bool exact)
+{
+    return false;
+}
+
+static inline bool handoff_wanted(CPUState *cpu, const TCGTBCPUState *s,
+                                  bool exact)
 {
     return false;
 }
@@ -614,6 +661,11 @@ void cpu_exec_step_atomic(CPUState *cpu)
         /* After 1 insn, return and release the exclusive lock. */
         s.cflags |= CF_NO_GOTO_TB | CF_NO_GOTO_PTR |
                     CF_NOIRQ | CF_STEP_ATOMIC | 1;
+#ifndef CONFIG_USER_ONLY
+        if (unlikely(tcg_handoff)) {
+            s.cflags |= CF_HANDOFF_GUARD;
+        }
+#endif
 
         /*
          * No need to check_for_breakpoints here.
@@ -645,6 +697,7 @@ void cpu_exec_step_atomic(CPUState *cpu)
         trace_exec_tb(tb, s.pc);
         cpu_tb_exec(cpu, tb, &tb_exit);
         cpu_exec_exit(cpu);
+        handoff_completed_tb(cpu, tb, tb_exit);
     } else {
         cpu_exec_longjmp_cleanup(cpu);
     }
@@ -825,6 +878,11 @@ void tcg_kick_vcpu_thread(CPUState *cpu)
      * CPU thread; see kvm_arch_pre_run() for example.
      */
     qatomic_store_release(&cpu->exit_request, true);
+#ifndef CONFIG_USER_ONLY
+    if (unlikely(tcg_handoff)) {
+        tcg_handoff->kick(cpu);
+    }
+#endif
 
     /* Ensure cpu_exec will see the exit request after TCG has exited.  */
     qatomic_store_release(&cpu->neg.icount_decr.u16.high, -1);
@@ -952,8 +1010,11 @@ static inline void cpu_loop_exec_tb(CPUState *cpu, TranslationBlock *tb,
                                     vaddr pc, TranslationBlock **last_tb,
                                     int *tb_exit)
 {
+    TranslationBlock *entered_tb = tb;
+
     trace_exec_tb(tb, pc);
     tb = cpu_tb_exec(cpu, tb, tb_exit);
+    handoff_completed_tb(cpu, entered_tb, *tb_exit);
     if (*tb_exit != TB_EXIT_REQUESTED) {
         *last_tb = tb;
         return;
@@ -1010,6 +1071,7 @@ cpu_exec_loop(CPUState *cpu, SyncClocks *sc)
             TranslationBlock *tb;
             TCGTBCPUState s = cpu->cc->tcg_ops->get_tb_cpu_state(cpu);
             s.cflags = cpu->cflags_next_tb;
+            bool exact = s.cflags != -1;
 
             /*
              * When requested, use an exact setting for cflags for the next
@@ -1022,6 +1084,10 @@ cpu_exec_loop(CPUState *cpu, SyncClocks *sc)
                 s.cflags = curr_cflags(cpu);
             } else {
                 cpu->cflags_next_tb = -1;
+            }
+            if (handoff_select(cpu, &s, exact)) {
+                cpu->exception_index = EXCP_HANDOFF;
+                break;
             }
 
             if (check_for_breakpoints(cpu, s.pc, &s.cflags)) {
@@ -1037,6 +1103,10 @@ cpu_exec_loop(CPUState *cpu, SyncClocks *sc)
                 CPUJumpCache *jc;
                 uint32_t h;
                 bool reused;
+                if (handoff_wanted(cpu, &s, exact)) {
+                    cpu->exception_index = EXCP_HANDOFF;
+                    break;
+                }
 
                 mmap_lock();
                 tb = tb_gen_code(cpu, s, &reused);

@@ -29,6 +29,7 @@
 #include "accel/accel-ops.h"
 #include "accel/accel-cpu-ops.h"
 #include "accel/tcg/cpu-loop.h"
+#include "accel/tcg/handoff.h"
 #include "system/tcg.h"
 #include "system/replay.h"
 #include "exec/icount.h"
@@ -223,6 +224,9 @@ static void tcg_accel_ops_init(AccelClass *ac)
     ops->remove_gdbstub_breakpoint = tcg_remove_gdbstub_breakpoint;
     ops->remove_all_gdbstub_breakpoints = tcg_remove_all_gdbstub_breakpoints;
     ops->update_guest_debug = tcg_update_cflags;
+    if (tcg_handoff) {
+        ops->synchronize_state = tcg_handoff->synchronize_state;
+    }
 }
 
 static void tcg_accel_ops_class_init(ObjectClass *oc, const void *data)

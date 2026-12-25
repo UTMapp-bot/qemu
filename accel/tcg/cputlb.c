@@ -22,6 +22,7 @@
 #include "qemu/target-info.h"
 #include "accel/tcg/cpu-loop.h"
 #include "accel/tcg/cpu-ops.h"
+#include "accel/tcg/handoff.h"
 #include "accel/tcg/iommu.h"
 #include "accel/tcg/probe.h"
 #include "exec/page-protection.h"
@@ -515,6 +516,8 @@ static void tlb_flush_page_by_mmuidx_async_0(CPUState *cpu,
         }
     }
     qemu_spin_unlock(&cpu->neg.tlb.c.lock);
+    qatomic_set(&cpu->neg.tlb.c.page_flush_count,
+                cpu->neg.tlb.c.page_flush_count + 1);
 
     /*
      * Discard jump cache entries for any tb which might potentially
@@ -1299,11 +1302,17 @@ static void notdirty_write(CPUState *cpu, vaddr mem_vaddr, unsigned size,
                            CPUTLBEntryFull *full, uintptr_t retaddr)
 {
     ram_addr_t ram_addr = mem_vaddr + full->xlat_offset;
+    bool keep_clean = false;
 
     trace_memory_notdirty_write_access(mem_vaddr, ram_addr, size);
+    if (unlikely(tcg_handoff)) {
+        /* An engine has pages code-clean to hear of the writes to them. */
+        keep_clean = tcg_handoff->note_write(ram_addr, size, true);
+    }
 
     if (!physical_memory_get_dirty_flag(ram_addr, DIRTY_MEMORY_CODE)) {
-        tb_invalidate_phys_range_fast(cpu, ram_addr, size, retaddr);
+        tb_invalidate_phys_range_fast(cpu, ram_addr, size, retaddr,
+                                      keep_clean);
     }
 
     /*
@@ -1405,7 +1414,16 @@ int probe_access_full_mmu(CPUArchState *env, vaddr addr, int size,
     /* Handle clean RAM pages.  */
     if (unlikely(flags & TLB_NOTDIRTY)) {
         int dirtysize = size == 0 ? 1 : size;
-        notdirty_write(env_cpu(env), addr, dirtysize, *pfull, 0);
+        if (unlikely(tcg_handoff)) {
+            /*
+             * This is a page table walk, which at most sets accessed and dirty
+             * bits. An engine need not drop what it has for the page.
+             */
+            physical_memory_set_dirty_range(addr + (*pfull)->xlat_offset,
+                                            dirtysize, DIRTY_CLIENTS_NOCODE);
+        } else {
+            notdirty_write(env_cpu(env), addr, dirtysize, *pfull, 0);
+        }
         flags &= ~TLB_NOTDIRTY;
     }
 
