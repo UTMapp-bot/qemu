@@ -37,6 +37,7 @@ tests = {
   'test-rcu-simpleq': [],
   'test-rcu-tailq': [],
   'test-rcu-slist': [],
+  'test-hvdbt-write-span': [],
   'test-qdist': [],
   'test-qht': [],
   'test-qtree': [],
