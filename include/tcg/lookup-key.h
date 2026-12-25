@@ -17,6 +17,11 @@
  *   cs_base  the 64-bit word at cs_base_ofs ANDed with cs_base_mask
  *   pc       the 64-bit word at pc_ofs
  *
+ * or if pc32 is set, for a guest whose cs_base and pc are 32-bit words:
+ *
+ *   cs_base  the 32-bit word at cs_base_ofs ANDed with cs_base_mask
+ *   pc       the 32-bit word at pc_ofs plus cs_base, modulo 2^32
+ *
  * That is the case while flags ANDed with mode_mask is mode, and the 32-bit
  * word at zero_ofs ANDed with zero_mask is 0. pc_ofs is 0 until a target sets
  * them.
@@ -42,6 +47,7 @@ typedef struct TCGLookupKey {
     const unsigned *loglevel;
     uint64_t log_mask;
     int64_t io_ofs;
+    bool pc32;
 } TCGLookupKey;
 
 extern TCGLookupKey tcg_lookup_key;

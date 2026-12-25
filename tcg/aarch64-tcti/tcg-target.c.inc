@@ -793,7 +793,8 @@ static void tcg_out_call(TCGContext *s, const tcg_insn_unit *func,
             tcti_rewind(s, tcti_env_args.e[first].start);
         }
         tcti_last_lookup.start = s->code_ptr;
-        tcg_out_gadget(s, gadget_lookup_tb);
+        tcg_out_gadget(s, tcg_lookup_key.pc32 ? gadget_lookup_tb32
+                                              : gadget_lookup_tb);
         tcg_out64(s, (uintptr_t)func);
         tcg_out64(s, (uintptr_t)&tcg_lookup_key);
         tcti_last_lookup.end = s->code_ptr;
@@ -1295,7 +1296,8 @@ static void tcg_out_goto_ptr(TCGContext *s, TCGReg a0)
         !tcti_label_within(s, tcti_last_lookup.start, s->code_ptr)) {
         tcg_debug_assert(!tcg_splitwx_diff);
         *(uint64_t *)tcti_last_lookup.start =
-            (uintptr_t)gadget_lookup_tb_predict;
+            (uintptr_t)(tcg_lookup_key.pc32 ? gadget_lookup_tb32_predict
+                                            : gadget_lookup_tb_predict);
         tcg_out64(s, 0);
         tcti_last_lookup.end = NULL;
         return;
