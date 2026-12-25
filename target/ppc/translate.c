@@ -81,6 +81,12 @@ static TCGv cpu_reserve_val2;
 static TCGv cpu_fpscr;
 static TCGv_i32 cpu_access_type;
 
+/*
+ * Whether the CPUs have SPE, whose upper halves of the GPRs are globals only
+ * then: TCG looks at all globals many times for each TB.
+ */
+bool ppc_translate_spe;
+
 void ppc_translate_init(void)
 {
     int i;
@@ -104,6 +110,9 @@ void ppc_translate_init(void)
                                         offsetof(CPUPPCState, gpr[i]), p);
         p += (i < 10) ? 3 : 4;
         cpu_reg_names_size -= (i < 10) ? 3 : 4;
+        if (!ppc_translate_spe) {
+            continue;
+        }
         snprintf(p, cpu_reg_names_size, "r%dH", i);
         cpu_gprh[i] = tcg_global_mem_new(tcg_env,
                                          offsetof(CPUPPCState, gprh[i]), p);
