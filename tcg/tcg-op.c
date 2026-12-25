@@ -298,6 +298,22 @@ static void rich_replace(TCGOp *prev)
     tcg_op_remove(tcg_ctx, prev);
 }
 
+void tcg_gen_rich_pair(TCGOp *prev, TCGOp *insn_start, const void *gadget,
+                       const uint64_t *words, unsigned nb_words,
+                       unsigned flags,
+                       TCGTemp **outs, unsigned nb_outs,
+                       TCGTemp **ins, unsigned nb_ins)
+{
+    flags |= prev->args[3] | (prev->args[2] + 1) << TCG_RICH_FIRST_SHIFT;
+    g_assert(tcg_last_op() == insn_start && !(flags & TCG_RICH_PURE));
+
+    rich_append(prev, &words, &nb_words, &outs, &nb_outs, &ins, &nb_ins);
+    tcg_gen_rich(gadget, words, nb_words, flags, outs, nb_outs, ins, nb_ins);
+    QTAILQ_REMOVE(&tcg_ctx->ops, insn_start, link);
+    QTAILQ_INSERT_BEFORE(prev, insn_start, link);
+    rich_replace(prev);
+}
+
 void tcg_gen_rich_br_join(TCGOp *prev, const void *gadget,
                           const uint64_t *words, unsigned nb_words,
                           const RCGBranch *br,
