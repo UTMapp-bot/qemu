@@ -157,6 +157,8 @@ static bool patch_reloc(tcg_insn_unit *code_ptr, int type,
 
 #define ALL_GENERAL_REGS  0xffffffffu
 #define ALL_VECTOR_REGS   0xffffffff00000000ull
+/* The first of a pair: not V7, as V8 to V15 are call-saved and not used. */
+#define PAIR_VECTOR_REGS  (ALL_VECTOR_REGS & ~(1ull << TCG_REG_V7))
 
 /* Match a constant valid for addition (12-bit, optionally shifted).  */
 static inline bool is_aimm(uint64_t val)
@@ -586,6 +588,9 @@ typedef enum {
     Isimd_copy_DUP     = 0x0e000400,
     Isimd_copy_INS     = 0x4e001c00,
     Isimd_copy_UMOV    = 0x0e003c00,
+
+    /* AdvSIMD table lookup, two register table */
+    Iqrrr_e_TBL2       = 0x0e002000,
 
     /* AdvSIMD modified immediate */
     Isimd_imm_MOVI     = 0x0f000400,
@@ -3552,6 +3557,11 @@ static void tcg_out_vec_op(TCGContext *s, TCGOpcode opc,
         }
         break;
 
+    case INDEX_op_tbl_vec:
+        /* The table is in two consecutive registers, a1 and a2. */
+        tcg_out_insn(s, qrrr_e, TBL2, 1, 0, a0, a1, args[3]);
+        break;
+        break;
     case INDEX_op_fp1_vec:
         tcg_out_fp1_vec(s, args[2], is_scalar, is_q, vece == MO_64, a0, a1);
         break;
@@ -3607,6 +3617,8 @@ int tcg_can_emit_vec_op(TCGOpcode opc, TCGType type, unsigned vece)
     case INDEX_op_umax_vec:
     case INDEX_op_umin_vec:
         return vece < MO_64;
+    case INDEX_op_tbl_vec:
+        return type == TCG_TYPE_V128 && vece == MO_8;
     case INDEX_op_fp1_vec:
     case INDEX_op_fp2_vec:
     case INDEX_op_fpmadd_vec:
@@ -3736,6 +3748,8 @@ tcg_target_op_def(TCGOpcode op, TCGType type, unsigned flags)
     case INDEX_op_bitsel_vec:
     case INDEX_op_fpmadd_vec:
         return C_O1_I3(w, w, w, w);
+    case INDEX_op_tbl_vec:
+        return C_O1_I3(w, x, p, w);
     case INDEX_op_aa64_sli_vec:
         return C_O1_I2(w, 0, w);
 
