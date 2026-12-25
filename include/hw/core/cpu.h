@@ -372,6 +372,10 @@ typedef union IcountDecr {
  */
 typedef struct CPUNegativeOffsetState {
     CPUTLB tlb;
+#ifdef CONFIG_TCG_THREADED_INTERPRETER
+    /* A guest register that is always 0, and one that ignores writes. */
+    uint64_t rcg_zero, rcg_sink;
+#endif
 #ifdef CONFIG_PLUGIN
     /*
      * The callback pointer are accessed via TCG (see gen_empty_mem_helper).
