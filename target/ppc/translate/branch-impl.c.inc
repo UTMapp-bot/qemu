@@ -67,6 +67,7 @@ static bool bcond_helper(DisasContext *ctx, int type, uint32_t bo, int bi,
     TCGLabel *l1;
     TCGv target;
     target_long bhrb_type = BHRB_TYPE_OTHER;
+    bool rcg;
 
     if (type == BCOND_IM && bh != -1) {
         /* BCOND_IM should never use bh */
@@ -75,6 +76,14 @@ static bool bcond_helper(DisasContext *ctx, int type, uint32_t bo, int bi,
         /* Other BCOND types should never use bd or aa */
         return false;
     }
+
+    l1 = gen_new_label();
+    /*
+     * The gadget also sets CFAR if the branch is taken. With LR to be set it
+     * comes after that, or else first, so that it can join a comparison.
+     */
+    rcg = !lk && (bo & 0x14) != 0x14 && (type != BCOND_CTR || (bo & 0x4)) &&
+          rcg_branch(ctx, bo, bi, l1);
 
     if (type == BCOND_LR || type == BCOND_CTR || type == BCOND_TAR) {
         target = tcg_temp_new();
@@ -96,8 +105,11 @@ static bool bcond_helper(DisasContext *ctx, int type, uint32_t bo, int bi,
         gen_setlr(ctx, ctx->base.pc_next);
         bhrb_type |= BHRB_TYPE_CALL;
     }
-    l1 = gen_new_label();
-    if ((bo & 0x4) == 0) {
+    if (lk) {
+        rcg = (bo & 0x14) != 0x14 && (type != BCOND_CTR || (bo & 0x4)) &&
+              rcg_branch(ctx, bo, bi, l1);
+    }
+    if (!rcg && (bo & 0x4) == 0) {
         /* Decrement and test CTR */
         TCGv temp = tcg_temp_new();
 
@@ -147,7 +159,7 @@ static bool bcond_helper(DisasContext *ctx, int type, uint32_t bo, int bi,
         }
         bhrb_type |= BHRB_TYPE_COND;
     }
-    if ((bo & 0x10) == 0) {
+    if (!rcg && (bo & 0x10) == 0) {
         /* Test CR */
         uint32_t mask = 0x08 >> (bi & 0x03);
         TCGv_i32 temp = tcg_temp_new_i32();
@@ -162,7 +174,9 @@ static bool bcond_helper(DisasContext *ctx, int type, uint32_t bo, int bi,
         bhrb_type |= BHRB_TYPE_COND;
     }
 
-    gen_update_branch_history(ctx, ctx->cia, target, bhrb_type);
+    if (!rcg) {
+        gen_update_branch_history(ctx, ctx->cia, target, bhrb_type);
+    }
 
     if (type == BCOND_IM) {
         target_ulong li = (target_long)((int16_t)(bd));
@@ -172,7 +186,10 @@ static bool bcond_helper(DisasContext *ctx, int type, uint32_t bo, int bi,
             gen_goto_tb(ctx, 0, li);
         }
     } else {
-        if (NARROW_MODE(ctx)) {
+        if (((type == BCOND_CTR && (bo & 0x4)) || (type == BCOND_LR && !lk)) &&
+            rcg_jump_to(ctx, type == BCOND_LR ? RCG(TO_LR) : RCG(TO_CTR))) {
+            /* The gadget has set nip. */
+        } else if (NARROW_MODE(ctx)) {
             tcg_gen_andi_tl(cpu_nip, target, (uint32_t)~3);
         } else {
             tcg_gen_andi_tl(cpu_nip, target, ~3);

@@ -158,14 +158,18 @@ static bool trans_ATTN(DisasContext *ctx, arg_ATTN *a)
 
 static bool trans_MCRF(DisasContext *ctx, arg_MCRF *a)
 {
-    tcg_gen_mov_i32(cpu_crf[a->bf], cpu_crf[a->bfa]);
+    if (!rcg_move_crf(ctx, RCG(MCRF), a->bf, a->bfa, -1, 0)) {
+        tcg_gen_mov_i32(cpu_crf[a->bf], cpu_crf[a->bfa]);
+    }
     return true;
 }
 
 static bool do_mfmsr(DisasContext *ctx, arg_X_t *a)
 {
     REQUIRE_SV(ctx);
-    tcg_gen_mov_tl(cpu_gpr[a->rt], cpu_msr);
+    if (!rcg_move(ctx, a->rt, tcgv_tl_temp(cpu_msr), 0, true)) {
+        tcg_gen_mov_tl(cpu_gpr[a->rt], cpu_msr);
+    }
     return true;
 }
 TRANS_FLAGS(MISC, MFMSR, do_mfmsr)

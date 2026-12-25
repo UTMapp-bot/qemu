@@ -82,6 +82,8 @@ static TCGv cpu_reserve_val2;
 static TCGv cpu_fpscr;
 static TCGv_i32 cpu_access_type;
 
+static void rcg_init_lookup(void);
+
 /*
  * Whether the CPUs have SPE, whose upper halves of the GPRs are globals only
  * then: TCG looks at all globals many times for each TB.
@@ -181,6 +183,7 @@ void ppc_translate_init(void)
     tcg_lookup_key.cs_base_ofs = offsetof(CPUPPCState, hflags);
     tcg_lookup_key.pc_ofs = offsetof(CPUPPCState, nip);
     tcg_lookup_key.pc32 = TARGET_LONG_BITS == 32;
+    rcg_init_lookup();
 }
 
 /* internal defines */
@@ -217,6 +220,8 @@ struct DisasContext {
     bool bhrb_enable;
     ppc_spr_t *spr_cb; /* Needed to check rights for mfspr/mtspr */
     int singlestep_flags;
+    /* RCG: the gadget of the last comparison, or 0, and the CR field it set */
+    uint16_t rcg_compare, rcg_compare_crf;
     uint32_t flags;
     uint64_t insns_flags;
     uint64_t insns_flags2;
@@ -314,6 +319,8 @@ static inline void gen_set_access_type(DisasContext *ctx, int access_type)
         ctx->access_type = access_type;
     }
 }
+
+#include "translate/rcg.c.inc"
 
 static inline void gen_update_nip(DisasContext *ctx, target_ulong nip)
 {
@@ -453,7 +460,9 @@ static void spr_load_dump_spr(int sprn)
 
 void spr_read_generic(DisasContext *ctx, int gprn, int sprn)
 {
-    gen_load_spr(cpu_gpr[gprn], sprn);
+    if (!rcg_move(ctx, gprn, NULL, offsetof(CPUPPCState, spr[sprn]), true)) {
+        gen_load_spr(cpu_gpr[gprn], sprn);
+    }
     spr_load_dump_spr(sprn);
 }
 
@@ -467,7 +476,9 @@ static void spr_store_dump_spr(int sprn)
 
 void spr_write_generic(DisasContext *ctx, int sprn, int gprn)
 {
-    gen_store_spr(sprn, cpu_gpr[gprn]);
+    if (!rcg_move(ctx, gprn, NULL, offsetof(CPUPPCState, spr[sprn]), false)) {
+        gen_store_spr(sprn, cpu_gpr[gprn]);
+    }
     spr_store_dump_spr(sprn);
 }
 
@@ -605,7 +616,11 @@ static void gen_get_xer(DisasContext *ctx, TCGv dst)
 void spr_read_xer(DisasContext *ctx, int gprn, int sprn)
 {
     TCGv dst = cpu_gpr[gprn];
-    gen_get_xer(ctx, dst);
+
+    if (!rcg_one_reg(ctx, is_isa300(ctx) ? RCG64(MFXER_300) : RCG(MFXER),
+                     gprn, -1)) {
+        gen_get_xer(ctx, dst);
+    }
 }
 
 static void gen_set_xer(DisasContext *ctx, TCGv src)
@@ -625,18 +640,25 @@ static void gen_set_xer(DisasContext *ctx, TCGv src)
 void spr_write_xer(DisasContext *ctx, int sprn, int gprn)
 {
     TCGv src = cpu_gpr[gprn];
-    gen_set_xer(ctx, src);
+
+    if (!rcg_one_reg(ctx, RCG(MTXER), -1, gprn)) {
+        gen_set_xer(ctx, src);
+    }
 }
 
 /* LR */
 void spr_read_lr(DisasContext *ctx, int gprn, int sprn)
 {
-    tcg_gen_mov_tl(cpu_gpr[gprn], cpu_lr);
+    if (!rcg_move(ctx, gprn, tcgv_tl_temp(cpu_lr), 0, true)) {
+        tcg_gen_mov_tl(cpu_gpr[gprn], cpu_lr);
+    }
 }
 
 void spr_write_lr(DisasContext *ctx, int sprn, int gprn)
 {
-    tcg_gen_mov_tl(cpu_lr, cpu_gpr[gprn]);
+    if (!rcg_move(ctx, gprn, tcgv_tl_temp(cpu_lr), 0, false)) {
+        tcg_gen_mov_tl(cpu_lr, cpu_gpr[gprn]);
+    }
 }
 
 #if defined(TARGET_PPC64) && !defined(CONFIG_USER_ONLY)
@@ -688,12 +710,16 @@ void spr_write_dawrx1(DisasContext *ctx, int sprn, int gprn)
 /* CTR */
 void spr_read_ctr(DisasContext *ctx, int gprn, int sprn)
 {
-    tcg_gen_mov_tl(cpu_gpr[gprn], cpu_ctr);
+    if (!rcg_move(ctx, gprn, tcgv_tl_temp(cpu_ctr), 0, true)) {
+        tcg_gen_mov_tl(cpu_gpr[gprn], cpu_ctr);
+    }
 }
 
 void spr_write_ctr(DisasContext *ctx, int sprn, int gprn)
 {
-    tcg_gen_mov_tl(cpu_ctr, cpu_gpr[gprn]);
+    if (!rcg_move(ctx, gprn, tcgv_tl_temp(cpu_ctr), 0, false)) {
+        tcg_gen_mov_tl(cpu_ctr, cpu_gpr[gprn]);
+    }
 }
 
 /* User read access to SPR */
@@ -2047,6 +2073,11 @@ static void gen_rlwnm(DisasContext *ctx)
 #endif
     mask = MASK(mb, me);
 
+    if (rcg_rotate(ctx, RCG(RLWNM), Rc(ctx->opcode), rA(ctx->opcode),
+                   rS(ctx->opcode), rB(ctx->opcode), 0, 32, mask)) {
+        return;
+    }
+
 #if defined(TARGET_PPC64)
     if (mask > 0xffffffffu) {
         mask_in_32b = false;
@@ -2117,6 +2148,10 @@ static void gen_rldinm(DisasContext *ctx, int mb, int me, int sh)
     int len = me - mb + 1;
     int rsh = (64 - sh) & 63;
 
+    if (rcg_rotate(ctx, RCG(RLDINM), Rc(ctx->opcode), rA(ctx->opcode),
+                   rS(ctx->opcode), -1, sh, 64, MASK(mb, me))) {
+        return;
+    }
     if (sh != 0 && len > 0 && me == (63 - sh)) {
         tcg_gen_deposit_z_tl(t_ra, t_rs, sh, len);
     } else if (me == 63 && rsh + len <= 64) {
@@ -2170,6 +2205,10 @@ static void gen_rldnm(DisasContext *ctx, int mb, int me)
     TCGv t_rb = cpu_gpr[rB(ctx->opcode)];
     TCGv t0;
 
+    if (rcg_rotate(ctx, RCG(RLDNM), Rc(ctx->opcode), rA(ctx->opcode),
+                   rS(ctx->opcode), rB(ctx->opcode), 0, 64, MASK(mb, me))) {
+        return;
+    }
     t0 = tcg_temp_new();
     tcg_gen_andi_tl(t0, t_rb, 0x3f);
     tcg_gen_rotl_tl(t_ra, t_rs, t0);
@@ -2209,6 +2248,10 @@ static void gen_rldimi(DisasContext *ctx, int mbn, int shn)
     uint32_t mb = MB(ctx->opcode) | (mbn << 5);
     uint32_t me = 63 - sh;
 
+    if (rcg_rotate(ctx, RCG(RLDIMI), Rc(ctx->opcode), rA(ctx->opcode),
+                   rS(ctx->opcode), -1, sh, 64, MASK(mb, me))) {
+        return;
+    }
     if (mb <= me) {
         tcg_gen_deposit_tl(t_ra, t_ra, t_rs, sh, me - mb + 1);
     } else {
@@ -2330,6 +2373,10 @@ static TCGv do_ea_calc_ra(DisasContext *ctx, int ra)
 #define BSWAP_MEMOP(op) ((op) | (ctx->default_tcg_memop_mask ^ MO_BSWAP))
 
 #define GEN_QEMU_LOAD_TL(ldop, op)                                      \
+static G_GNUC_UNUSED inline MemOp glue(memop_, ldop)(DisasContext *ctx) \
+{                                                                       \
+    return op;                                                          \
+}                                                                       \
 static void glue(gen_qemu_, ldop)(DisasContext *ctx,                    \
                                   TCGv val,                             \
                                   TCGv addr)                            \
@@ -2347,6 +2394,11 @@ GEN_QEMU_LOAD_TL(ld16ur, BSWAP_MEMOP(MO_UW))
 GEN_QEMU_LOAD_TL(ld32ur, BSWAP_MEMOP(MO_UL))
 
 #define GEN_QEMU_LOAD_64(ldop, op)                                  \
+static G_GNUC_UNUSED inline \
+MemOp glue(memop_, glue(ldop, _i64))(DisasContext *ctx)             \
+{                                                                   \
+    return op;                                                      \
+}                                                                   \
 static void glue(gen_qemu_, glue(ldop, _i64))(DisasContext *ctx,    \
                                              TCGv_i64 val,          \
                                              TCGv addr)             \
@@ -2403,6 +2455,10 @@ static void glue(gen_, name##x)(DisasContext *ctx)                            \
 {                                                                             \
     TCGv EA;                                                                  \
     chk(ctx);                                                                 \
+    if (rcg_load_store(ctx, false, rD(ctx->opcode), rA(ctx->opcode),          \
+                       rB(ctx->opcode), 0, false, memop_##ldop(ctx))) {       \
+        return;                                                               \
+    }                                                                         \
     gen_set_access_type(ctx, ACCESS_INT);                                     \
     EA = tcg_temp_new();                                                      \
     gen_addr_reg_index(ctx, EA);                                              \
@@ -2694,7 +2750,9 @@ static inline void gen_setlr(DisasContext *ctx, target_ulong nip)
     if (NARROW_MODE(ctx)) {
         nip = (uint32_t)nip;
     }
-    tcg_gen_movi_tl(cpu_lr, nip);
+    if (!rcg_set_lr(ctx, nip)) {
+        tcg_gen_movi_tl(cpu_lr, nip);
+    }
 }
 
 /***                                Trap                                   ***/
@@ -5024,6 +5082,7 @@ static void ppc_tr_init_disas_context(DisasContextBase *dcbase, CPUState *cs)
     ctx->insns_flags = env->insns_flags;
     ctx->insns_flags2 = env->insns_flags2;
     ctx->access_type = -1;
+    ctx->rcg_compare = 0;
     ctx->need_access_type = !mmu_is_64bit(env->mmu_model);
     ctx->le_mode = (hflags >> HFLAGS_LE) & 1;
     ctx->default_tcg_memop_mask = ctx->le_mode ? MO_LE : MO_BE;
