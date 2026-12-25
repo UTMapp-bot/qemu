@@ -66,6 +66,8 @@ STORES = {
     32: ("str {w}, [{addr}, {out}]",  "stlr {w}, [{out}]",  "helper_stl_mmu"),
     64: ("str {x}, [{addr}, {out}]",  "stlr {x}, [{out}]",  "helper_stq_mmu"),
 }
+# The name of the low width bits of a V register.
+V_NAMES = {8: "b", 16: "h", 32: "s", 64: "d", 128: "q"}
 # The instruction that reverses the bytes of the low width bits.
 BSWAPS = {16: "rev16 {w}, {w}", 32: "rev {w}, {w}", 64: "rev {x}, {x}"}
 
@@ -749,6 +751,83 @@ class Body:
                          *self._store_barrier()]),
             f"b {join}b",
         ]
+
+    def load_v(self, regs, addr, width):
+        """ The width bits of guest memory at addr, zero-extended, to a V
+        register, or to each of two the width bits after those of the one
+        before. regs are their numbers. One TLB lookup is for all; the slow
+        path makes an access for each. For guests whose memory order needs
+        no ordered twin, and not where an access of 16 bytes has to be
+        single-copy atomic. """
+        assert not self.spec.ordered, self.spec.name
+        out, names = OUT, [f"{V_NAMES[width]}{n}" for n in regs]
+        miss, join = self._v_fast_path("ld", names, addr, width)
+        wide = width == 128
+        oi, env, hi = "x24", tcti_memory.TMP[0], "x1"
+
+        def result(n, lo, hi):
+            return ([f"fmov d{n}, {lo}"] +
+                    ([f"mov v{n}.d[1], {hi}"] if wide else []))
+
+        helper = "helper_ld16_mmu" if wide else LOADS[width][3]
+        call = [f"mov x0, {env}", f"mov x2, {oi}",
+                f"mov x3, {self.h.retaddr}", f"bl _{helper}"]
+        save, restore = self._save_live([f"q{n}" for n in regs])
+        # The registers of TMP are callee-saved. V registers are not.
+        self.cold += [f"{miss}:", f"mov {out}, {addr}",
+                      self._memop().format(oi), *save,
+                      f"mov {env}, {self.env}", f"mov x1, {out}", *call]
+        if len(regs) == 2:
+            self.cold += ["stp x0, x1, [sp, #-16]!",
+                          f"add x1, {out}, #{width // 8}", *call,
+                          *result(regs[1], "x0", hi),
+                          "ldp x0, x1, [sp], #16"]
+        self.cold += [*result(regs[0], "x0", hi), *restore, f"b {join}b"]
+
+    def store_v(self, regs, addr, width):
+        """ The width bits of one or two V registers to guest memory at addr,
+        the reverse of load_v(). """
+        assert not self.spec.ordered, self.spec.name
+        out, names = OUT, [f"{V_NAMES[width]}{n}" for n in regs]
+        miss, join = self._v_fast_path("st", names, addr, width)
+        wide = width == 128
+        oi, env = "x24", tcti_memory.TMP[0]
+        helper = "helper_st16_mmu" if wide else STORES[width][2]
+
+        def call(n):
+            return [f"fmov x2, d{n}",
+                    *([f"mov x3, v{n}.d[1]"] if wide else []),
+                    f"mov x0, {env}", f"mov x{4 if wide else 3}, {oi}",
+                    f"mov x{5 if wide else 4}, {self.h.retaddr}",
+                    f"bl _{helper}"]
+
+        save, restore = self._save_live()
+        self.cold += [f"{miss}:", f"mov {out}, {addr}",
+                      self._memop().format(oi), *save, f"mov {env}, {self.env}"]
+        if len(regs) == 2:
+            self.cold += [f"str q{regs[1]}, [sp, #-16]!", f"mov x1, {out}",
+                          *call(regs[0]), f"ldr q{regs[1]}, [sp], #16",
+                          f"add x1, {out}, #{width // 8}", *call(regs[1])]
+        else:
+            self.cold += [f"mov x1, {out}", *call(regs[0])]
+        self.cold += [*restore, f"b {join}b"]
+
+    def _v_fast_path(self, insn, names, addr, width):
+        """ The fast path of load_v() and store_v(). Returns miss and join,
+        as _pair_fast_path(). """
+        miss, join = self._labels()
+        write = insn == "st"
+        self.emit(*tcti_memory.create_tlb_fastpath(
+            is_write=write, size=width // 8 * len(names), addr=addr,
+            miss_label=miss, env=self.env, tlb=self.word("tlb"),
+            cmp_operand="tlb_cmp_write" if write else "tlb_cmp_read"))
+        if len(names) == 2:
+            self.emit(f"add {OUT}, {OUT}, {addr}",
+                      f"{insn}p {names[0]}, {names[1]}, [{OUT}]")
+        else:
+            self.emit(f"{insn}r {names[0]}, [{addr}, {OUT}]")
+        self.emit(f"{join}:")
+        return miss, join
 
     def call_helper(self, slow, join, helper, args, store=(), keep=(),
                     raises=False, result=None):
