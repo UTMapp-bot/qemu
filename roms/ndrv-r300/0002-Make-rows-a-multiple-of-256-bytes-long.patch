@@ -1,0 +1,95 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: osy <osy@turing.llc>
+Date: Fri, 25 Dec 2026 13:56:26 -0800
+Subject: [PATCH] Make rows a multiple of 256 bytes long
+
+ATI's drivers for Mac OS X lay out the screen like this, whatever this driver
+says. With widths such as 800 or 1440 pixels their picture was sheared, and
+the pointer, which the CPU draws, was in other rows than the picture.
+
+Assisted-by: Claude:claude-opus-5-6
+---
+ QemuVGADriver/src/DriverQDCalls.c |  2 +-
+ QemuVGADriver/src/QemuEdid.c      |  3 ++-
+ QemuVGADriver/src/QemuVga.c       | 14 ++++++++++++--
+ QemuVGADriver/src/QemuVga.h       |  1 +
+ 4 files changed, 16 insertions(+), 4 deletions(-)
+
+diff --git a/QemuVGADriver/src/DriverQDCalls.c b/QemuVGADriver/src/DriverQDCalls.c
+index fdfc043..447f09e 100644
+--- a/QemuVGADriver/src/DriverQDCalls.c
++++ b/QemuVGADriver/src/DriverQDCalls.c
+@@ -573,7 +573,7 @@ GraphicsCoreGetVideoParams(VDVideoParametersInfoRec *videoParams)
+ 	videoParams->csPageCount = pageCount;
+ 	lprintf("Video Params says %d pages\n", pageCount);
+ 	
+-	rowBytes = width * ((depth + 7) / 8);
++	rowBytes = QemuVga_GetRowBytes(width, depth);
+ 	(videoParams->csVPBlockPtr)->vpBaseOffset 		= 0;			// For us, it's always 0
+ 	(videoParams->csVPBlockPtr)->vpBounds.top 		= 0;			// Always 0
+ 	(videoParams->csVPBlockPtr)->vpBounds.left 		= 0;			// Always 0
+diff --git a/QemuVGADriver/src/QemuEdid.c b/QemuVGADriver/src/QemuEdid.c
+index aeee0b2..b7f79c6 100644
+--- a/QemuVGADriver/src/QemuEdid.c
++++ b/QemuVGADriver/src/QemuEdid.c
+@@ -302,7 +302,8 @@ static void addVModeToList(struct _vMode *vMode)
+     while (*v != NULL) {
+         /* Don't add mode if resulting framebuffer is too
+            large for PCI MMIO space */
+-        if (vMode->width * vMode->height * 4 > GLOBAL.boardFBMappedSize) {
++        if (QemuVga_GetRowBytes(vMode->width, 32) * vMode->height >
++            GLOBAL.boardFBMappedSize) {
+             return;
+         }
+            
+diff --git a/QemuVGADriver/src/QemuVga.c b/QemuVGADriver/src/QemuVga.c
+index 316703d..30bc854 100644
+--- a/QemuVGADriver/src/QemuVga.c
++++ b/QemuVGADriver/src/QemuVga.c
+@@ -316,6 +316,15 @@ OSStatus QemuVga_GetModeInfo(UInt32 index, UInt32 *width, UInt32 *height)
+ 	return noErr;
+ }
+ 
++/*
++ * ATI's drivers for the Radeon lay out the screen with rows that are a multiple
++ * of 256 bytes long. All that draws on the screen has to agree.
++ */
++UInt32 QemuVga_GetRowBytes(UInt32 width, UInt32 depth)
++{
++	return (width * ((depth + 7) / 8) + 255) & ~255UL;
++}
++
+ OSStatus QemuVga_GetModePages(UInt32 index, UInt32 depth,
+ 							  UInt32 *pageSize, UInt32 *pageCount)
+ {
+@@ -325,7 +334,7 @@ OSStatus QemuVga_GetModePages(UInt32 index, UInt32 depth,
+ 		return paramErr;
+ 	width = getVMode(index)->width;
+ 	height = getVMode(index)->height;
+-	pBytes = width * ((depth + 7) / 8) * height;
++	pBytes = QemuVga_GetRowBytes(width, depth) * height;
+ 	if (pageSize)
+ 		*pageSize = pBytes;
+ 	if (pageCount) {
+@@ -357,7 +366,8 @@ OSStatus QemuVga_SetMode(UInt32 mode, UInt32 depth, UInt32 page)
+ 	DispiWriteW(VBE_DISPI_INDEX_XRES,        width);
+ 	DispiWriteW(VBE_DISPI_INDEX_YRES,        height);
+ 	DispiWriteW(VBE_DISPI_INDEX_BANK,        0);
+-	DispiWriteW(VBE_DISPI_INDEX_VIRT_WIDTH,  width);
++	DispiWriteW(VBE_DISPI_INDEX_VIRT_WIDTH,
++				QemuVga_GetRowBytes(width, depth) / ((depth + 7) / 8));
+ 	DispiWriteW(VBE_DISPI_INDEX_VIRT_HEIGHT, height * numPages);
+ 	DispiWriteW(VBE_DISPI_INDEX_X_OFFSET,    0);
+ 	DispiWriteW(VBE_DISPI_INDEX_Y_OFFSET,    height * page);
+diff --git a/QemuVGADriver/src/QemuVga.h b/QemuVGADriver/src/QemuVga.h
+index beba1a3..de66ca4 100644
+--- a/QemuVGADriver/src/QemuVga.h
++++ b/QemuVGADriver/src/QemuVga.h
+@@ -78,6 +78,7 @@ extern OSStatus	QemuVga_SetDepth(UInt32 bpp);
+ extern OSStatus	QemuVga_SetColorEntry(UInt32 index, RGBColor *color);
+ extern OSStatus	QemuVga_GetColorEntry(UInt32 index, RGBColor *color);
+ 
++extern UInt32 QemuVga_GetRowBytes(UInt32 width, UInt32 depth);
+ extern OSStatus QemuVga_GetModePages(UInt32 index, UInt32 depth,
+ 									 UInt32 *pageSize, UInt32 *pageCount);
+ extern OSStatus QemuVga_GetModeInfo(UInt32 index, UInt32 *width, UInt32 *height);
