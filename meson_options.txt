@@ -83,6 +83,8 @@ option('whpx', type: 'feature', value: 'auto',
        description: 'WHPX acceleration support')
 option('hvf', type: 'feature', value: 'auto',
        description: 'HVF acceleration support')
+option('hvdbt', type: 'feature', value: 'auto',
+       description: 'x86-64 engine for TCG on Apple silicon (tcg,hybrid=on)')
 option('hvf_private', type: 'boolean', value: 'false',
        description: 'HVF private features (entitlements required)')
 option('nitro', type: 'feature', value: 'auto',
