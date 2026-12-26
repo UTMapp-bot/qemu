@@ -38,9 +38,13 @@ struct QOHCI_PCI {
 #define HC_CLF              (1 << 1)
 #define HC_UE               (1 << 4)
 #define HC_WD               (1 << 1)
+#define HC_RHSC             (1 << 6)
 #define PORT_CCS            (1 << 0)
 #define PORT_PES            (1 << 1)
 #define PORT_RESET          (1 << 4)
+#define PORT_POWER_ON       (1 << 8)
+#define PORT_POWER_OFF      (1 << 9)
+#define PORT_CSC            (1 << 16)
 #define TD_CC_NA            (15U << 28)
 #define TD_CC(flags)        ((flags) >> 28)
 #define TD_DP_SETUP         (0 << 19)
@@ -510,6 +514,45 @@ static void test_ohci_late_frames(void *obj, void *data,
     guest_free(alloc, t.hcca);
 }
 
+/* A guest can switch the port off for its sleep, and expects the device back */
+static void test_ohci_port_power(void *obj, void *data,
+                                 QGuestAllocator *alloc)
+{
+    OHCITransferTest t;
+    uint32_t status;
+
+    ohci_transfer_init(&t, obj, alloc);
+    ohci_get_device_descriptor(&t);
+
+    ohci_writel(&t, HC_RH_PORT_STATUS, PORT_POWER_OFF);
+    status = ohci_readl(&t, HC_RH_PORT_STATUS);
+    g_assert_cmphex(status & (PORT_CCS | PORT_PES), ==, 0);
+    ohci_writel(&t, HC_RH_PORT_STATUS, PORT_CSC);
+    ohci_writel(&t, HC_INTERRUPT_STATUS, HC_RHSC);
+    ohci_step(&t);
+    g_assert_cmphex(ohci_readl(&t, HC_RH_PORT_STATUS) & PORT_CCS, ==, 0);
+
+    ohci_writel(&t, HC_RH_PORT_STATUS, PORT_POWER_ON);
+    status = ohci_readl(&t, HC_RH_PORT_STATUS);
+    g_assert_cmphex(status & (PORT_CCS | PORT_CSC | PORT_PES), ==,
+                    PORT_CCS | PORT_CSC);
+    g_assert_cmphex(ohci_readl(&t, HC_INTERRUPT_STATUS) & HC_RHSC, ==,
+                    HC_RHSC);
+
+    /* Power for a port that has it changes nothing */
+    ohci_writel(&t, HC_RH_PORT_STATUS, PORT_CSC);
+    ohci_writel(&t, HC_RH_PORT_STATUS, PORT_POWER_ON);
+    g_assert_cmphex(ohci_readl(&t, HC_RH_PORT_STATUS) & PORT_CSC, ==, 0);
+
+    ohci_writel(&t, HC_RH_PORT_STATUS, PORT_RESET);
+    ohci_get_device_descriptor(&t);
+
+    qpci_iounmap(t.pci, t.bar);
+    guest_free(alloc, t.data);
+    guest_free(alloc, t.desc);
+    guest_free(alloc, t.hcca);
+}
+
 static void test_ohci_hotplug(void *obj, void *data, QGuestAllocator *alloc)
 {
     usb_test_hotplug(global_qtest, "ohci", "1", NULL);
@@ -576,6 +619,8 @@ static void register_ohci_pci_test(void)
                  &opts);
     qos_add_test("ohci_pci-long-list", "pci-ohci", test_ohci_long_list, &opts);
     qos_add_test("ohci_pci-late-frames", "pci-ohci", test_ohci_late_frames,
+                 &opts);
+    qos_add_test("ohci_pci-port-power", "pci-ohci", test_ohci_port_power,
                  &opts);
 }
 
