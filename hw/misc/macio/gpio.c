@@ -102,6 +102,8 @@ static void macio_gpio_write(void *opaque, hwaddr addr, uint64_t value,
 {
     MacIOGPIOState *s = opaque;
     uint8_t ibit;
+    hwaddr cpu;
+    bool level;
 
     trace_macio_gpio_write(addr, value);
 
@@ -121,6 +123,15 @@ static void macio_gpio_write(void *opaque, hwaddr addr, uint64_t value,
         }
 
         s->gpio_regs[addr] = value | ibit;
+
+        /* A pull-up makes the pin high if it is not driven */
+        level = !(value & OUT_ENABLE) || (value & OUT_DATA);
+        cpu = addr - s->cpu_reset_gpio;
+        if (s->cpu_reset_gpio && cpu < MACIO_GPIO_MAX_CPUS) {
+            qemu_set_irq(s->cpu_reset[cpu], level);
+        } else if (s->timebase_gpio && addr == s->timebase_gpio) {
+            qemu_set_irq(s->timebase_enable, level);
+        }
     }
 }
 
@@ -164,6 +175,11 @@ static void macio_gpio_init(Object *obj)
         sysbus_init_irq(sbd, &s->gpio_extirqs[i]);
     }
 
+    qdev_init_gpio_out_named(DEVICE(obj), s->cpu_reset, "cpu-reset",
+                             MACIO_GPIO_MAX_CPUS);
+    qdev_init_gpio_out_named(DEVICE(obj), &s->timebase_enable,
+                             "timebase-enable", 1);
+
     memory_region_init_io(&s->gpiomem, OBJECT(s), &macio_gpio_ops, obj,
                           "gpio", 0x30);
     sysbus_init_mmio(sbd, &s->gpiomem);
@@ -194,6 +210,11 @@ static void macio_gpio_nmi(NMIState *n)
     macio_set_gpio(MACIO_GPIO(n), 9, false);
 }
 
+static const Property macio_gpio_properties[] = {
+    DEFINE_PROP_UINT32("cpu-reset-gpio", MacIOGPIOState, cpu_reset_gpio, 0),
+    DEFINE_PROP_UINT32("timebase-gpio", MacIOGPIOState, timebase_gpio, 0),
+};
+
 static void macio_gpio_class_init(ObjectClass *oc, const void *data)
 {
     DeviceClass *dc = DEVICE_CLASS(oc);
@@ -201,6 +222,7 @@ static void macio_gpio_class_init(ObjectClass *oc, const void *data)
 
     device_class_set_legacy_reset(dc, macio_gpio_reset);
     dc->vmsd = &vmstate_macio_gpio;
+    device_class_set_props(dc, macio_gpio_properties);
     nc->raise_nmi = macio_gpio_nmi;
 }
 

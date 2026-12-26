@@ -33,6 +33,8 @@
 #define TYPE_MACIO_GPIO "macio-gpio"
 OBJECT_DECLARE_SIMPLE_TYPE(MacIOGPIOState, MACIO_GPIO)
 
+#define MACIO_GPIO_MAX_CPUS 4
+
 struct MacIOGPIOState {
     /*< private >*/
     SysBusDevice parent;
@@ -42,6 +44,16 @@ struct MacIOGPIOState {
     qemu_irq gpio_extirqs[10];
     uint8_t gpio_levels[8];
     uint8_t gpio_regs[36]; /* XXX Check count */
+
+    /*
+     * The GPIO that is the soft reset of the first CPU, with those of the
+     * others after it, and the one that lets the time base run; 0 if there are
+     * none. Outputs have the level of the pin, so low is active.
+     */
+    uint32_t cpu_reset_gpio;
+    uint32_t timebase_gpio;
+    qemu_irq cpu_reset[MACIO_GPIO_MAX_CPUS];
+    qemu_irq timebase_enable;
 };
 
 void macio_set_gpio(MacIOGPIOState *s, uint32_t gpio, bool state);
