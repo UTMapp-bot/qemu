@@ -979,6 +979,13 @@ specifies the length of the element (if applicable) in log2 8-bit units.
      - | IEEE floating point by element, rounded to nearest even: see
          ``TCGFpOp1``, ``TCGFpOp2`` and ``TCGFpMaddFlags``.  These are optional.
 
+   * - qemu_ld_vec *v0*, *t1*, *memidx*
+
+       qemu_st_vec *v0*, *t1*, *memidx*
+
+     - | As qemu_ld2 and qemu_st2, for a V128 with the 16 bytes as a value in the
+         host's byte order.  The access is not atomic as a whole.  Optional.
+
 **Note 1**: Some shortcuts are defined when the last operand is known to be
 a constant (e.g. addi for add, movi for mov).
 

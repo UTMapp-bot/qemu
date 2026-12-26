@@ -597,6 +597,7 @@ typedef enum {
 
     /* AdvSIMD table lookup, two register table */
     Iqrrr_e_TBL2       = 0x0e002000,
+    Iqrrr_e_EXT8       = 0x2e004000,    /* EXT by 8 bytes */
 
     /* AdvSIMD modified immediate */
     Isimd_imm_MOVI     = 0x0f000400,
@@ -703,6 +704,7 @@ typedef enum {
     Iqrr_e_CMGE0      = 0x2e208800,
     Iqrr_e_CMLE0      = 0x2e209800,
     Iqrr_e_NOT        = 0x2e205800,
+    Iqrr_e_REV64      = 0x0e200800,
     Iqrr_e_ABS        = 0x0e20b800,
     Iqrr_e_NEG        = 0x2e20b800,
     /* ... with the element size, 32 or 64 bits, in bit 22 */
@@ -1726,7 +1728,13 @@ static bool tcg_out_qemu_ld_slow_path(TCGContext *s, TCGLabelQemuLdst *lb)
 
     tcg_out_ld_helper_args(s, lb, &ldst_helper_param);
     tcg_out_call_int(s, qemu_ld_helpers[opc & MO_SIZE]);
-    tcg_out_ld_helper_ret(s, lb, false, &ldst_helper_param);
+    if (lb->type == TCG_TYPE_V128) {
+        /* The helper returns an Int128. */
+        tcg_out_insn(s, simd_copy, INS, 0, lb->datalo_reg, TCG_REG_X0, 8, 0);
+        tcg_out_insn(s, simd_copy, INS, 0, lb->datalo_reg, TCG_REG_X1, 24, 0);
+    } else {
+        tcg_out_ld_helper_ret(s, lb, false, &ldst_helper_param);
+    }
     tcg_out_goto(s, lb->raddr);
     return true;
 }
@@ -1739,6 +1747,15 @@ static bool tcg_out_qemu_st_slow_path(TCGContext *s, TCGLabelQemuLdst *lb)
         return false;
     }
 
+    if (lb->type == TCG_TYPE_V128) {
+        /* The helper takes an Int128. */
+        tcg_out_insn(s, simd_copy, UMOV, 1, TCG_REG_TMP1, lb->datalo_reg, 8, 0);
+        tcg_out_insn(s, simd_copy, UMOV, 1, TCG_REG_TMP2, lb->datalo_reg,
+                     24, 0);
+        lb->type = TCG_TYPE_I128;
+        lb->datalo_reg = TCG_REG_TMP1;
+        lb->datahi_reg = TCG_REG_TMP2;
+    }
     tcg_out_st_helper_args(s, lb, &ldst_helper_param);
     tcg_out_call_int(s, qemu_st_helpers[opc & MO_SIZE]);
     tcg_out_goto(s, lb->raddr);
@@ -2087,6 +2104,41 @@ static const TCGOutOpQemuLdSt2 outop_qemu_st2 = {
     .base.static_constraint = C_O0_I3(rz, rz, r),
     .out = tgen_qemu_st2,
 };
+
+static void tcg_out_qemu_ldst_vec(TCGContext *s, TCGReg data, TCGReg addr_reg,
+                                  MemOpIdx oi, bool is_ld)
+{
+    TCGLabelQemuLdst *ldst;
+    HostAddress h;
+    TCGReg v = data;
+    bool bswap = get_memop(oi) & MO_BSWAP;
+
+    ldst = prepare_host_addr(s, &h, addr_reg, oi, is_ld);
+    /* Without LSE2, only the halves are atomic. */
+    tcg_debug_assert(h.aa.atom < MO_128);
+
+    if (is_ld) {
+        tcg_out_insn_ldst_reg(s, Ildst_imm_LDRVQ, v, h.base,
+                              h.index_ext, h.index);
+    } else if (bswap) {
+        v = TCG_VEC_TMP0;
+    }
+    if (bswap) {
+        /* Reverse the bytes of both halves, and swap these. */
+        tcg_out_insn(s, qrr_e, REV64, 1, 0, v, data);
+        tcg_out_insn(s, qrrr_e, EXT8, 1, 0, v, v, v);
+    }
+    if (!is_ld) {
+        tcg_out_insn_ldst_reg(s, Ildst_imm_STRVQ, v, h.base,
+                              h.index_ext, h.index);
+    }
+
+    if (ldst) {
+        ldst->type = TCG_TYPE_V128;
+        ldst->datalo_reg = data;
+        ldst->raddr = tcg_splitwx_to_rx(s->code_ptr);
+    }
+}
 
 static const tcg_insn_unit *tb_ret_addr;
 
@@ -3603,6 +3655,9 @@ static void tcg_out_vec_op(TCGContext *s, TCGOpcode opc,
             tcg_out_mov(s, TCG_TYPE_I32, a0, TCG_VEC_TMP0);
         }
         break;
+    case INDEX_op_qemu_ld_vec:
+    case INDEX_op_qemu_st_vec:
+        tcg_out_qemu_ldst_vec(s, a0, a1, a2, opc == INDEX_op_qemu_ld_vec);
         break;
     case INDEX_op_fp1_vec:
         tcg_out_fp1_vec(s, args[2], is_scalar, is_q, vece == MO_64, a0, a1);
@@ -3663,6 +3718,9 @@ int tcg_can_emit_vec_op(TCGOpcode opc, TCGType type, unsigned vece)
         return type == TCG_TYPE_V128 && vece == MO_8;
     case INDEX_op_uminv_vec:
         return type == TCG_TYPE_V128 ? vece <= MO_32 : vece != MO_32;
+    case INDEX_op_qemu_ld_vec:
+    case INDEX_op_qemu_st_vec:
+        return type == TCG_TYPE_V128 && vece == MO_128;
     case INDEX_op_fp1_vec:
     case INDEX_op_fp2_vec:
     case INDEX_op_fpmadd_vec:
@@ -3778,8 +3836,10 @@ tcg_target_op_def(TCGOpcode op, TCGType type, unsigned flags)
         return C_O1_I1(r, w);
     case INDEX_op_ld_vec:
     case INDEX_op_dupm_vec:
+    case INDEX_op_qemu_ld_vec:
         return C_O1_I1(w, r);
     case INDEX_op_st_vec:
+    case INDEX_op_qemu_st_vec:
         return C_O0_I2(w, r);
     case INDEX_op_dup_vec:
         return C_O1_I1(w, wr);
