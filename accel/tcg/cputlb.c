@@ -301,7 +301,7 @@ static inline void tlb_n_used_entries_inc(CPUState *cpu, uintptr_t mmu_idx)
  */
 #define TLB_NB_CONTEXTS 7
 /* The most MMU indexes that a target gives to tlb_switch_context(). */
-#define TLB_CONTEXT_MODES 5
+#define TLB_CONTEXT_MODES 6
 
 typedef uint64_t CPUTLBContextKey[TLB_CONTEXT_KEY_SIZE / sizeof(uint64_t)];
 
