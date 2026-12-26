@@ -195,6 +195,7 @@ struct HostFpSlowPath {
     uint32_t opcode;
     target_ulong cia;
     TCGv_i32 val;                   /* lfs: what was loaded */
+    void (*insn)(DisasContext *ctx); /* AltiVec: calls the helper */
     target_ulong nip;               /* the next instruction */
 };
 
@@ -223,6 +224,10 @@ struct DisasContext {
     bool fp_host_cvt;   /* and at least lfs does */
     QSIMPLEQ_HEAD(, HostFpSlowPath) fp_slow_paths;
     bool altivec_enabled;
+    /* The VRs with nothing but normal numbers, zeros and infinities */
+    uint32_t vfp_clean;
+    bool vfp_result_clean;  /* and whether the instruction wrote such a VR */
+    TCGv_vec vfp_tmp[3];    /* for the checks: the temps of a TB are limited */
     bool vsx_enabled;
     bool spe_enabled;
     bool tm_enabled;
@@ -5109,7 +5114,7 @@ static bool decode_legacy(PowerPCCPU *cpu, DisasContext *ctx, uint32_t insn)
 
     /* What is left of the checks of these is whether MSR has them enabled. */
     if ((handler->type & PPC_ALTIVEC) && ctx->altivec_enabled &&
-        rcg_altivec(ctx)) {
+        (rcg_altivec(ctx) || gen_vfp_host(ctx, handler->handler))) {
         return true;
     }
 
@@ -5152,6 +5157,8 @@ static void ppc_tr_init_disas_context(DisasContextBase *dcbase, CPUState *cs)
     ctx->fp_host = ctx->fp_host_cvt && ((hflags >> HFLAGS_FP_HOST) & 1);
     ctx->spe_enabled = (hflags >> HFLAGS_SPE) & 1;
     ctx->altivec_enabled = (hflags >> HFLAGS_VR) & 1;
+    ctx->vfp_clean = 0;
+    ctx->vfp_tmp[0] = NULL;
     ctx->vsx_enabled = (hflags >> HFLAGS_VSX) & 1;
     ctx->tm_enabled = (hflags >> HFLAGS_TM) & 1;
     ctx->gtse = (hflags >> HFLAGS_GTSE) & 1;
@@ -5208,8 +5215,10 @@ static void ppc_tr_translate_insn(DisasContextBase *dcbase, CPUState *cs)
 
     if (!is_prefix_insn(ctx, insn)) {
         ctx->opcode = insn;
+        ctx->vfp_result_clean = false;
         ok = (decode_insn32(ctx, insn) ||
               decode_legacy(cpu, ctx, insn));
+        vfp_track_clean(ctx, insn);
     } else if ((pc & 63) == 0) {
         /*
          * Power v3.1, section 1.9 Exceptions:
