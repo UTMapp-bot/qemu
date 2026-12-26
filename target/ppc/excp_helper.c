@@ -1599,12 +1599,6 @@ static void powerpc_excp_books(PowerPCCPU *cpu, int excp)
              * clear (e.g., see FWNMI in PAPR, NMI injection in QEMU).
              */
             new_msr |= (target_ulong)MSR_HVB;
-        } else {
-            if (FIELD_EX64(env->msr, MSR, POW)) {
-                cpu_abort(env_cpu(env),
-                          "Trying to deliver power-saving system reset "
-                          "exception %d with no HV support\n", excp);
-            }
         }
         break;
     case POWERPC_EXCP_TRACE:     /* Trace exception                          */
