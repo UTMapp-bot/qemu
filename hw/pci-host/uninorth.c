@@ -106,8 +106,7 @@ static uint32_t unin_get_config_reg(uint32_t reg, uint32_t addr)
 static void unin_data_write(void *opaque, hwaddr addr,
                             uint64_t val, unsigned len)
 {
-    UNINHostState *s = opaque;
-    PCIHostState *phb = PCI_HOST_BRIDGE(s);
+    PCIHostState *phb = opaque;
     trace_unin_data_write(addr, len, val);
     pci_data_write(phb->bus,
                    unin_get_config_reg(phb->config_reg, addr),
@@ -117,8 +116,7 @@ static void unin_data_write(void *opaque, hwaddr addr,
 static uint64_t unin_data_read(void *opaque, hwaddr addr,
                                unsigned len)
 {
-    UNINHostState *s = opaque;
-    PCIHostState *phb = PCI_HOST_BRIDGE(s);
+    PCIHostState *phb = opaque;
     uint32_t val;
 
     val = pci_data_read(phb->bus,
@@ -128,7 +126,7 @@ static uint64_t unin_data_read(void *opaque, hwaddr addr,
     return val;
 }
 
-static const MemoryRegionOps unin_data_ops = {
+const MemoryRegionOps unin_data_ops = {
     .read = unin_data_read,
     .write = unin_data_write,
     .endianness = DEVICE_LITTLE_ENDIAN,
