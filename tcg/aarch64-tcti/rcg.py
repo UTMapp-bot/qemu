@@ -1166,9 +1166,10 @@ class Target:
 
     def write_table(self, out):
         """ Writes the translator's table: by default rcg_gadgets[], one
-        RCGGadget for each of gadgets(), indexed by RCG_G_<its name>. """
+        RCGGadget for each of gadgets() but the Pairs, indexed by
+        RCG_G_<its name>. """
         p = lambda *a: print(*a, file=out)
-        specs = list(self.gadgets())
+        specs = [spec for spec in self.gadgets() if not isinstance(spec, Pair)]
         p("enum {")
         for i, spec in enumerate(specs):
             if not spec.ordered:
@@ -1179,10 +1180,10 @@ class Target:
             p(f"    {self.table_entry(spec)},")
         p("};")
 
-    def write_pair_table(self, pairs, out):
-        """ Writes rcg_pairs[], for rcg_pairs_init(). """
+    def write_pair_table(self, pairs, out, name="rcg_pairs"):
+        """ Writes the array called name of pairs, for rcg_pairs_init(). """
         p = lambda *a: print(*a, file=out)
-        p("static const RCGPair rcg_pairs[] = {")
+        p(f"static const RCGPair {name}[] = {{")
         for pair in pairs:
             p(f"    {{ rcg_gadget_{pair.first.name}, "
               f"rcg_gadget_{pair.second.name}, rcg_gadget_{pair.name} }},")
