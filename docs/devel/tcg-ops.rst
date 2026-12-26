@@ -966,6 +966,10 @@ specifies the length of the element (if applicable) in log2 8-bit units.
      - | Look up bytes, with the index *v3*, in the 32 bytes of *v1* and *v2*.
          An index of 32 or more gives 0.  V128 only, and optional.
 
+   * - uminv_vec *t0*, *v1*
+
+     - | *t0*, an I64, = the smallest element of *v1*, unsigned.  Optional.
+
    * - fp1_vec *v0*, *v1*, *op*
 
        fp2_vec *v0*, *v1*, *v2*, *op*

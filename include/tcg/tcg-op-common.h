@@ -543,6 +543,14 @@ QEMU_ARG_NONNULL
 void tcg_gen_tbl_vec(TCGv_vec r, TCGv_vec a, TCGv_vec b, TCGv_vec idx);
 
 /*
+ * r = the smallest element of a, unsigned.  For a V64 and MO_64 that is a
+ * itself.  Not every host has this: use it only where tcg_can_emit_vec_op()
+ * accepts INDEX_op_uminv_vec with the type and vece.
+ */
+QEMU_ARG_NONNULL
+void tcg_gen_uminv_vec(unsigned vece, TCGv_i64 r, TCGv_vec a);
+
+/*
  * IEEE binary floating point on the host's FPU, element by element: doubles
  * for MO_64 and singles for MO_32.  Results are rounded to nearest even, and
  * subnormal numbers are neither flushed nor treated as zero.  Host exception

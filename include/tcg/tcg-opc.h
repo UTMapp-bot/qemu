@@ -205,6 +205,9 @@ DEF(cmpsel_vec, 1, 4, 1, TCG_OPF_VECTOR)
 
 DEF(tbl_vec, 1, 3, 0, TCG_OPF_VECTOR)
 
+/* The output is an I64. */
+DEF(uminv_vec, 1, 1, 0, TCG_OPF_VECTOR)
+
 DEF(fp1_vec, 1, 1, 1, TCG_OPF_VECTOR)
 DEF(fp2_vec, 1, 2, 1, TCG_OPF_VECTOR)
 DEF(fpmadd_vec, 1, 3, 1, TCG_OPF_VECTOR)
