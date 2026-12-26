@@ -763,6 +763,14 @@ void tcg_gen_tbl_vec(TCGv_vec r, TCGv_vec a, TCGv_vec b, TCGv_vec idx)
               tcgv_vec_arg(a), tcgv_vec_arg(b), tcgv_vec_arg(idx));
 }
 
+void tcg_gen_uminv_vec(unsigned vece, TCGv_i64 r, TCGv_vec a)
+{
+    TCGType type = tcgv_vec_temp(a)->base_type;
+
+    tcg_debug_assert(tcg_can_emit_vec_op(INDEX_op_uminv_vec, type, vece) > 0);
+    vec_gen_2(INDEX_op_uminv_vec, type, vece, tcgv_i64_arg(r), tcgv_vec_arg(a));
+}
+
 static void check_fp_vec(TCGv_vec r, unsigned vece)
 {
     tcg_debug_assert(vece == MO_32 || vece == MO_64);
