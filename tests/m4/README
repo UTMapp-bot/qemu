@@ -1,0 +1,8 @@
+Programs for testing the integration branches on a Mac with an M3 or later.
+GUIDE.md says what to run and what to expect.
+
+nested.elf   nested virtualization without an operating system; source nested.c, start.S, link.ld
+paging.elf   page tables and privilege levels of x86-64; source tests/tcg/x86_64/system/paging.c
+random.elf   random x86 instructions, started by random.sh; source random.c
+
+This branch is integrate/all with this directory. It is for testing only.
