@@ -58,6 +58,8 @@ struct USBHIDState {
     char *display;
     uint32_t head;
     USBTabletDesc tablet_desc;
+    char *apple_layout;
+    USBDesc apple_desc;
 };
 
 #define TYPE_USB_HID "usb-hid"
@@ -599,6 +601,21 @@ static const uint8_t qemu_keyboard_hid_report_descriptor[] = {
     0xc0,		/* End Collection */
 };
 
+/*
+ * For apple-layout, the end of the above. The maximum there is -1 for Mac OS X,
+ * which then ignores the keys from 128 on. Those are what a JIS keyboard has
+ * more than others. The minimum is still 0 from before, so there is no need to
+ * repeat it, and the length stays the same.
+ */
+static const uint8_t qemu_apple_keyboard_hid_keys[] = {
+    0x26, 0xff, 0x00,	/*   Logical Maximum (255) */
+    0x05, 0x07,		/*   Usage Page (Key Codes) */
+    0x19, 0x00,		/*   Usage Minimum (0) */
+    0x2a, 0xff, 0x00,	/*   Usage Maximum (255) */
+    0x81, 0x00,		/*   Input (Data, Array) */
+    0xc0,		/* End Collection */
+};
+
 static void usb_hid_changed(HIDState *hs)
 {
     USBHIDState *us = container_of(hs, USBHIDState, hid);
@@ -646,6 +663,12 @@ static void usb_hid_handle_control(USBDevice *dev, USBPacket *p,
                 memcpy(data, qemu_keyboard_hid_report_descriptor,
                        sizeof(qemu_keyboard_hid_report_descriptor));
                 p->actual_length = sizeof(qemu_keyboard_hid_report_descriptor);
+                if (us->apple_layout) {
+                    memcpy(data + p->actual_length -
+                           sizeof(qemu_apple_keyboard_hid_keys),
+                           qemu_apple_keyboard_hid_keys,
+                           sizeof(qemu_apple_keyboard_hid_keys));
+                }
             }
             break;
         default:
@@ -842,7 +865,34 @@ static void usb_mouse_realize(USBDevice *dev, Error **errp)
 
 static void usb_keyboard_realize(USBDevice *dev, Error **errp)
 {
-    usb_hid_initfn(dev, HID_KEYBOARD, &desc_keyboard, &desc_keyboard2, errp);
+    static const struct {
+        const char *name;
+        uint16_t product;
+    } apple_layouts[] = {
+        { "ansi", 0x0220 }, { "iso", 0x0221 }, { "jis", 0x0222 },
+    };
+    USBHIDState *us = USB_HID(dev);
+    int i;
+
+    if (!us->apple_layout) {
+        usb_hid_initfn(dev, HID_KEYBOARD, &desc_keyboard, &desc_keyboard2,
+                       errp);
+        return;
+    }
+    for (i = 0; i < ARRAY_SIZE(apple_layouts); i++) {
+        if (!strcmp(us->apple_layout, apple_layouts[i].name)) {
+            break;
+        }
+    }
+    if (i == ARRAY_SIZE(apple_layouts)) {
+        error_setg(errp, "apple-layout must be ansi, iso or jis");
+        return;
+    }
+    /* The ID of an Apple keyboard with this shape, it is the same otherwise */
+    us->apple_desc = us->usb_version == 1 ? desc_keyboard : desc_keyboard2;
+    us->apple_desc.id.idVendor = 0x05ac;
+    us->apple_desc.id.idProduct = apple_layouts[i].product;
+    usb_hid_initfn(dev, HID_KEYBOARD, &us->apple_desc, &us->apple_desc, errp);
 }
 
 static int usb_ptr_post_load(void *opaque, int version_id)
@@ -951,6 +1001,7 @@ static const TypeInfo usb_mouse_info = {
 static const Property usb_keyboard_properties[] = {
         DEFINE_PROP_UINT32("usb_version", USBHIDState, usb_version, 2),
         DEFINE_PROP_STRING("display", USBHIDState, display),
+        DEFINE_PROP_STRING("apple-layout", USBHIDState, apple_layout),
 };
 
 static void usb_keyboard_class_initfn(ObjectClass *klass, const void *data)
