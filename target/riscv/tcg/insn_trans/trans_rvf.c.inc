@@ -57,10 +57,12 @@ static bool trans_flw(DisasContext *ctx, arg_flw *a)
     }
 
     decode_save_opc(ctx, 0);
-    addr = get_address(ctx, a->rs1, a->imm);
-    dest = cpu_fpr[a->rd];
-    tcg_gen_qemu_ld_i64(dest, addr, ctx->mem_idx, memop);
-    gen_nanbox_s(dest, dest);
+    if (!rcg_fload(ctx, a->rd, a->rs1, a->imm, memop)) {
+        addr = get_address(ctx, a->rs1, a->imm);
+        dest = cpu_fpr[a->rd];
+        tcg_gen_qemu_ld_i64(dest, addr, ctx->mem_idx, memop);
+        gen_nanbox_s(dest, dest);
+    }
 
     mark_fs_dirty(ctx);
     return true;
@@ -83,8 +85,10 @@ static bool trans_fsw(DisasContext *ctx, arg_fsw *a)
     }
 
     decode_save_opc(ctx, 0);
-    addr = get_address(ctx, a->rs1, a->imm);
-    tcg_gen_qemu_st_i64(cpu_fpr[a->rs2], addr, ctx->mem_idx, memop);
+    if (!rcg_fstore(ctx, a->rs2, a->rs1, a->imm, memop)) {
+        addr = get_address(ctx, a->rs1, a->imm);
+        tcg_gen_qemu_st_i64(cpu_fpr[a->rs2], addr, ctx->mem_idx, memop);
+    }
     return true;
 }
 
@@ -104,6 +108,10 @@ static bool trans_fmadd_s(DisasContext *ctx, arg_fmadd_s *a)
 {
     REQUIRE_FPU;
     REQUIRE_ZFINX_OR_F(ctx);
+    if (rcg_f3(ctx, RCG_RM(RCG_G_FMADD_S, a->rm), a->rm, a->rd, a->rs1, a->rs2,
+              a->rs3)) {
+        return true;
+    }
 
     TCGv_i64 dest = dest_fpr(ctx, a->rd);
     TCGv_i64 src1 = get_fpr_hs(ctx, a->rs1);
@@ -121,6 +129,10 @@ static bool trans_fmsub_s(DisasContext *ctx, arg_fmsub_s *a)
 {
     REQUIRE_FPU;
     REQUIRE_ZFINX_OR_F(ctx);
+    if (rcg_f3(ctx, RCG_RM(RCG_G_FMSUB_S, a->rm), a->rm, a->rd, a->rs1, a->rs2,
+              a->rs3)) {
+        return true;
+    }
 
     TCGv_i64 dest = dest_fpr(ctx, a->rd);
     TCGv_i64 src1 = get_fpr_hs(ctx, a->rs1);
@@ -138,6 +150,10 @@ static bool trans_fnmsub_s(DisasContext *ctx, arg_fnmsub_s *a)
 {
     REQUIRE_FPU;
     REQUIRE_ZFINX_OR_F(ctx);
+    if (rcg_f3(ctx, RCG_RM(RCG_G_FNMSUB_S, a->rm), a->rm, a->rd, a->rs1,
+              a->rs2, a->rs3)) {
+        return true;
+    }
 
     TCGv_i64 dest = dest_fpr(ctx, a->rd);
     TCGv_i64 src1 = get_fpr_hs(ctx, a->rs1);
@@ -155,6 +171,10 @@ static bool trans_fnmadd_s(DisasContext *ctx, arg_fnmadd_s *a)
 {
     REQUIRE_FPU;
     REQUIRE_ZFINX_OR_F(ctx);
+    if (rcg_f3(ctx, RCG_RM(RCG_G_FNMADD_S, a->rm), a->rm, a->rd, a->rs1,
+              a->rs2, a->rs3)) {
+        return true;
+    }
 
     TCGv_i64 dest = dest_fpr(ctx, a->rd);
     TCGv_i64 src1 = get_fpr_hs(ctx, a->rs1);
@@ -172,6 +192,10 @@ static bool trans_fadd_s(DisasContext *ctx, arg_fadd_s *a)
 {
     REQUIRE_FPU;
     REQUIRE_ZFINX_OR_F(ctx);
+    if (rcg_f2(ctx, RCG_RM(RCG_G_FADD_S, a->rm), a->rm, a->rd, a->rs1,
+              a->rs2)) {
+        return true;
+    }
 
     TCGv_i64 dest = dest_fpr(ctx, a->rd);
     TCGv_i64 src1 = get_fpr_hs(ctx, a->rs1);
@@ -188,6 +212,10 @@ static bool trans_fsub_s(DisasContext *ctx, arg_fsub_s *a)
 {
     REQUIRE_FPU;
     REQUIRE_ZFINX_OR_F(ctx);
+    if (rcg_f2(ctx, RCG_RM(RCG_G_FSUB_S, a->rm), a->rm, a->rd, a->rs1,
+              a->rs2)) {
+        return true;
+    }
 
     TCGv_i64 dest = dest_fpr(ctx, a->rd);
     TCGv_i64 src1 = get_fpr_hs(ctx, a->rs1);
@@ -204,6 +232,10 @@ static bool trans_fmul_s(DisasContext *ctx, arg_fmul_s *a)
 {
     REQUIRE_FPU;
     REQUIRE_ZFINX_OR_F(ctx);
+    if (rcg_f2(ctx, RCG_RM(RCG_G_FMUL_S, a->rm), a->rm, a->rd, a->rs1,
+              a->rs2)) {
+        return true;
+    }
 
     TCGv_i64 dest = dest_fpr(ctx, a->rd);
     TCGv_i64 src1 = get_fpr_hs(ctx, a->rs1);
@@ -220,6 +252,10 @@ static bool trans_fdiv_s(DisasContext *ctx, arg_fdiv_s *a)
 {
     REQUIRE_FPU;
     REQUIRE_ZFINX_OR_F(ctx);
+    if (rcg_f2(ctx, RCG_RM(RCG_G_FDIV_S, a->rm), a->rm, a->rd, a->rs1,
+              a->rs2)) {
+        return true;
+    }
 
     TCGv_i64 dest = dest_fpr(ctx, a->rd);
     TCGv_i64 src1 = get_fpr_hs(ctx, a->rs1);
@@ -236,6 +272,9 @@ static bool trans_fsqrt_s(DisasContext *ctx, arg_fsqrt_s *a)
 {
     REQUIRE_FPU;
     REQUIRE_ZFINX_OR_F(ctx);
+    if (rcg_f1(ctx, RCG_RM(RCG_G_FSQRT_S, a->rm), a->rm, a->rd, a->rs1)) {
+        return true;
+    }
 
     TCGv_i64 dest = dest_fpr(ctx, a->rd);
     TCGv_i64 src1 = get_fpr_hs(ctx, a->rs1);
@@ -251,6 +290,9 @@ static bool trans_fsgnj_s(DisasContext *ctx, arg_fsgnj_s *a)
 {
     REQUIRE_FPU;
     REQUIRE_ZFINX_OR_F(ctx);
+    if (rcg_fsgnj(ctx, RCG_G_FSGNJ_S, RCG_G_FMV_S, 0, a)) {
+        return true;
+    }
 
     TCGv_i64 dest = dest_fpr(ctx, a->rd);
     TCGv_i64 src1 = get_fpr_hs(ctx, a->rs1);
@@ -288,6 +330,9 @@ static bool trans_fsgnjn_s(DisasContext *ctx, arg_fsgnjn_s *a)
 
     REQUIRE_FPU;
     REQUIRE_ZFINX_OR_F(ctx);
+    if (rcg_fsgnj(ctx, RCG_G_FSGNJN_S, RCG_G_FNEG_S, 0, a)) {
+        return true;
+    }
 
     TCGv_i64 dest = dest_fpr(ctx, a->rd);
     TCGv_i64 src1 = get_fpr_hs(ctx, a->rs1);
@@ -333,6 +378,9 @@ static bool trans_fsgnjx_s(DisasContext *ctx, arg_fsgnjx_s *a)
 
     REQUIRE_FPU;
     REQUIRE_ZFINX_OR_F(ctx);
+    if (rcg_fsgnj(ctx, RCG_G_FSGNJX_S, RCG_G_FABS_S, 0, a)) {
+        return true;
+    }
 
     TCGv_i64 dest = dest_fpr(ctx, a->rd);
     TCGv_i64 src1 = get_fpr_hs(ctx, a->rs1);
@@ -376,6 +424,9 @@ static bool trans_fmin_s(DisasContext *ctx, arg_fmin_s *a)
 {
     REQUIRE_FPU;
     REQUIRE_ZFINX_OR_F(ctx);
+    if (rcg_f2(ctx, RCG_G_FMIN_S, -1, a->rd, a->rs1, a->rs2)) {
+        return true;
+    }
 
     TCGv_i64 dest = dest_fpr(ctx, a->rd);
     TCGv_i64 src1 = get_fpr_hs(ctx, a->rs1);
@@ -391,6 +442,9 @@ static bool trans_fmax_s(DisasContext *ctx, arg_fmax_s *a)
 {
     REQUIRE_FPU;
     REQUIRE_ZFINX_OR_F(ctx);
+    if (rcg_f2(ctx, RCG_G_FMAX_S, -1, a->rd, a->rs1, a->rs2)) {
+        return true;
+    }
 
     TCGv_i64 dest = dest_fpr(ctx, a->rd);
     TCGv_i64 src1 = get_fpr_hs(ctx, a->rs1);
@@ -406,6 +460,10 @@ static bool trans_fcvt_w_s(DisasContext *ctx, arg_fcvt_w_s *a)
 {
     REQUIRE_FPU;
     REQUIRE_ZFINX_OR_F(ctx);
+    if (rcg_x_f(ctx, RCG_RM_ALL(RCG_G_FCVT_W_S, a->rm), a->rm, a->rd, a->rs1,
+               a->rs1)) {
+        return true;
+    }
 
     TCGv dest = dest_gpr(ctx, a->rd);
     TCGv_i64 src1 = get_fpr_hs(ctx, a->rs1);
@@ -420,6 +478,10 @@ static bool trans_fcvt_wu_s(DisasContext *ctx, arg_fcvt_wu_s *a)
 {
     REQUIRE_FPU;
     REQUIRE_ZFINX_OR_F(ctx);
+    if (rcg_x_f(ctx, RCG_RM_ALL(RCG_G_FCVT_WU_S, a->rm), a->rm, a->rd, a->rs1,
+               a->rs1)) {
+        return true;
+    }
 
     TCGv dest = dest_gpr(ctx, a->rd);
     TCGv_i64 src1 = get_fpr_hs(ctx, a->rs1);
@@ -436,6 +498,9 @@ static bool trans_fmv_x_w(DisasContext *ctx, arg_fmv_x_w *a)
     REQUIRE_FPU;
     /* Zfinx explicitly excludes the FMV transfer instructions. */
     REQUIRE_EXT(ctx, RVF);
+    if (rcg_x_f(ctx, RCG_G_SEXT_W, -1, a->rd, a->rs1, a->rs1)) {
+        return true;
+    }
 
     TCGv dest = dest_gpr(ctx, a->rd);
     TCGv_i64 src1 = get_fpr_hs(ctx, a->rs1);
@@ -453,6 +518,9 @@ static bool trans_feq_s(DisasContext *ctx, arg_feq_s *a)
 {
     REQUIRE_FPU;
     REQUIRE_ZFINX_OR_F(ctx);
+    if (rcg_x_f(ctx, RCG_G_FEQ_S, -1, a->rd, a->rs1, a->rs2)) {
+        return true;
+    }
 
     TCGv dest = dest_gpr(ctx, a->rd);
     TCGv_i64 src1 = get_fpr_hs(ctx, a->rs1);
@@ -467,6 +535,9 @@ static bool trans_flt_s(DisasContext *ctx, arg_flt_s *a)
 {
     REQUIRE_FPU;
     REQUIRE_ZFINX_OR_F(ctx);
+    if (rcg_x_f(ctx, RCG_G_FLT_S, -1, a->rd, a->rs1, a->rs2)) {
+        return true;
+    }
 
     TCGv dest = dest_gpr(ctx, a->rd);
     TCGv_i64 src1 = get_fpr_hs(ctx, a->rs1);
@@ -481,6 +552,9 @@ static bool trans_fle_s(DisasContext *ctx, arg_fle_s *a)
 {
     REQUIRE_FPU;
     REQUIRE_ZFINX_OR_F(ctx);
+    if (rcg_x_f(ctx, RCG_G_FLE_S, -1, a->rd, a->rs1, a->rs2)) {
+        return true;
+    }
 
     TCGv dest = dest_gpr(ctx, a->rd);
     TCGv_i64 src1 = get_fpr_hs(ctx, a->rs1);
@@ -508,6 +582,9 @@ static bool trans_fcvt_s_w(DisasContext *ctx, arg_fcvt_s_w *a)
 {
     REQUIRE_FPU;
     REQUIRE_ZFINX_OR_F(ctx);
+    if (rcg_f_x(ctx, RCG_RM(RCG_G_FCVT_S_W, a->rm), a->rm, a->rd, a->rs1)) {
+        return true;
+    }
 
     TCGv_i64 dest = dest_fpr(ctx, a->rd);
     TCGv src = get_gpr(ctx, a->rs1, EXT_SIGN);
@@ -523,6 +600,9 @@ static bool trans_fcvt_s_wu(DisasContext *ctx, arg_fcvt_s_wu *a)
 {
     REQUIRE_FPU;
     REQUIRE_ZFINX_OR_F(ctx);
+    if (rcg_f_x(ctx, RCG_RM(RCG_G_FCVT_S_WU, a->rm), a->rm, a->rd, a->rs1)) {
+        return true;
+    }
 
     TCGv_i64 dest = dest_fpr(ctx, a->rd);
     TCGv src = get_gpr(ctx, a->rs1, EXT_ZERO);
@@ -540,6 +620,9 @@ static bool trans_fmv_w_x(DisasContext *ctx, arg_fmv_w_x *a)
     REQUIRE_FPU;
     /* Zfinx explicitly excludes the FMV transfer instructions. */
     REQUIRE_EXT(ctx, RVF);
+    if (rcg_f_x(ctx, RCG_G_BOX, -1, a->rd, a->rs1)) {
+        return true;
+    }
 
     TCGv_i64 dest = dest_fpr(ctx, a->rd);
     TCGv src = get_gpr(ctx, a->rs1, EXT_ZERO);
@@ -556,6 +639,10 @@ static bool trans_fcvt_l_s(DisasContext *ctx, arg_fcvt_l_s *a)
     REQUIRE_64BIT(ctx);
     REQUIRE_FPU;
     REQUIRE_ZFINX_OR_F(ctx);
+    if (rcg_x_f(ctx, RCG_RM_ALL(RCG_G_FCVT_L_S, a->rm), a->rm, a->rd, a->rs1,
+               a->rs1)) {
+        return true;
+    }
 
     TCGv dest = dest_gpr(ctx, a->rd);
     TCGv_i64 src1 = get_fpr_hs(ctx, a->rs1);
@@ -571,6 +658,10 @@ static bool trans_fcvt_lu_s(DisasContext *ctx, arg_fcvt_lu_s *a)
     REQUIRE_64BIT(ctx);
     REQUIRE_FPU;
     REQUIRE_ZFINX_OR_F(ctx);
+    if (rcg_x_f(ctx, RCG_RM_ALL(RCG_G_FCVT_LU_S, a->rm), a->rm, a->rd, a->rs1,
+               a->rs1)) {
+        return true;
+    }
 
     TCGv dest = dest_gpr(ctx, a->rd);
     TCGv_i64 src1 = get_fpr_hs(ctx, a->rs1);
@@ -586,6 +677,9 @@ static bool trans_fcvt_s_l(DisasContext *ctx, arg_fcvt_s_l *a)
     REQUIRE_64BIT(ctx);
     REQUIRE_FPU;
     REQUIRE_ZFINX_OR_F(ctx);
+    if (rcg_f_x(ctx, RCG_RM(RCG_G_FCVT_S_L, a->rm), a->rm, a->rd, a->rs1)) {
+        return true;
+    }
 
     TCGv_i64 dest = dest_fpr(ctx, a->rd);
     TCGv src = get_gpr(ctx, a->rs1, EXT_SIGN);
@@ -602,6 +696,9 @@ static bool trans_fcvt_s_lu(DisasContext *ctx, arg_fcvt_s_lu *a)
     REQUIRE_64BIT(ctx);
     REQUIRE_FPU;
     REQUIRE_ZFINX_OR_F(ctx);
+    if (rcg_f_x(ctx, RCG_RM(RCG_G_FCVT_S_LU, a->rm), a->rm, a->rd, a->rs1)) {
+        return true;
+    }
 
     TCGv_i64 dest = dest_fpr(ctx, a->rd);
     TCGv src = get_gpr(ctx, a->rs1, EXT_ZERO);
