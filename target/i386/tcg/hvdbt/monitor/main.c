@@ -320,7 +320,8 @@ void monitor_start(void)
     }
     cpu->space = NULL;
     cpu->stepping = false;
-    cpu->stop_wanted = cpu->irq_below_tpr = false;
+    cpu->stop_wanted = false;
+    cpu->kernel->irq_below_tpr = 0;
     /* This costs one call if there is none. */
     irq_waiting_set(true);
     cpu->s.spsr &= SPSR_NZCV | SPSR_SS;
