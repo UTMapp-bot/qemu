@@ -235,6 +235,9 @@ static void adb_bus_reset_hold(Object *obj, ResetType type)
 {
     ADBBusState *adb_bus = ADB_BUS(obj);
 
+    /* A command that resets the machine does not get to its end */
+    adb_bus->autopoll_blocked = false;
+    timer_del(adb_bus->autopoll_timer);
     adb_bus->autopoll_enabled = false;
     adb_bus->autopoll_mask = 0xffff;
     adb_bus->autopoll_rate_ms = 20;
