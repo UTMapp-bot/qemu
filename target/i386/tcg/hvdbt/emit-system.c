@@ -84,14 +84,38 @@ static void emit_sti(const Insn *in)
     patch(already);
 }
 
+/* Windows does this several times for each system call. */
+static void emit_write_cr8(const Insn *in)
+{
+    uint32_t *reserved, *higher, *quiet;
+
+    lsr_imm(1, S0, in->rm, 4);
+    reserved = tr_cc;
+    cbz(1, 1, S0, 0);
+    ldst(1, 8, S0, KERNEL_FIELD(tpr));
+    ldst(0, 8, in->rm, KERNEL_FIELD(tpr));
+    add_reg(1, 1, 0, S0, in->rm, S0, 0);
+    higher = tr_cc;
+    tbz(0, S0, 63, 0);
+    ldst(1, 8, S0, KERNEL_FIELD(irq_below_tpr));
+    quiet = tr_cc;
+    cbz(0, 1, S0, 0);
+    patch(reserved);
+    movimm(S0, 8);
+    mov_reg(1, S1, in->rm);
+    svc_next(SVC_CR_WRITE, in);
+    patch(higher);
+    patch(quiet);
+}
+
 static void emit_mov_cr(const Insn *in)
 {
     if (tr_user) {
         svc(SVC_GP);
     } else if (in->reg == 8 && in->to_reg) {
-        movimm(S0, 8);
-        svc(SVC_CR_READ);
-        mov_reg(1, in->rm, S0);
+        ldst(1, 8, in->rm, KERNEL_FIELD(tpr));
+    } else if (in->reg == 8) {
+        emit_write_cr8(in);
     } else if (!in->to_reg) {
         movimm(S0, in->reg);
         mov_reg(1, S1, in->rm);

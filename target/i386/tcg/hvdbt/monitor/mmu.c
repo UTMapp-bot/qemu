@@ -898,7 +898,7 @@ static bool mmio_emulate(uint64_t gpa, uint64_t va)
     v = rt == 31 ? 0 : cpu->s.x[rt];
     cpu->s.call[3] = bits == 64 ? v : v & ((1ULL << bits) - 1);
     monitor_call(CALL_MMIO);
-    cpu->irq_below_tpr = true;          /* It may have been the APIC. */
+    cpu->kernel->irq_below_tpr = true;  /* It may have been the APIC. */
     if (opc) {
         v = cpu->s.call[0];
         if (opc >= 2) {

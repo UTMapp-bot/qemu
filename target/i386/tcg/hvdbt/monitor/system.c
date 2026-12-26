@@ -319,27 +319,15 @@ static void cr_write(void)
             fault_gp(0);
             return;
         }
-        changed = v < cpu->s.tpr;
-        cpu->s.tpr = v;
-        if (changed && cpu->irq_below_tpr) {
-            irq_waiting_set(true);
-            go_to(rip_next());
-        }
+        /* EL0 has set it, and asks because of irq_below_tpr. */
+        irq_waiting_set(true);
+        go_to(rip_next());
         break;
     default:
         raise(EXC_UD, rip_here());
         return;
     }
     kernel_page_update();
-}
-
-static void cr_read(void)
-{
-    if (cpu->s.cpl) {
-        fault_gp(0);
-    } else {
-        cpu->s.x[R_S0] = cpu->s.tpr;
-    }
 }
 
 static uint64_t *msr_find(uint32_t msr)
@@ -452,7 +440,7 @@ static void msr_write(void)
         cpu->s.call[0] = msr;
         cpu->s.call[1] = v;
         monitor_call(CALL_APIC_WRITE);
-        cpu->irq_below_tpr = true;      /* maybe */
+        cpu->kernel->irq_below_tpr = true;      /* maybe */
         if (!cpu->s.call[0]) {
             fault_gp(0);
         }
@@ -605,7 +593,7 @@ static void port_io(bool out)
     cpu->s.call[2] = out;
     cpu->s.call[3] = out ? (uint32_t)cpu->s.x[R_S2] : 0;
     monitor_call(CALL_PORT);
-    cpu->irq_below_tpr = true;          /* maybe, as after CALL_MMIO */
+    cpu->kernel->irq_below_tpr = true;  /* maybe, as after CALL_MMIO */
     if (!out) {
         cpu->s.x[R_S0] = cpu->s.call[0];
     }
@@ -1059,9 +1047,6 @@ void system_request(uint32_t number)
         break;
     case SVC_POPF:
         popf();
-        break;
-    case SVC_CR_READ:
-        cr_read();
         break;
     case SVC_CR_WRITE:
         cr_write();
