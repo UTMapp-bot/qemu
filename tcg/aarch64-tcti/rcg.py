@@ -1127,7 +1127,8 @@ class Target:
             instructions += sum(1 for line in lines
                                 if not line.endswith(":") and
                                 not line.startswith("."))
-            print(f"void rcg_gadget_{name}(void);", file=f)
+            print(f'void rcg_gadget_{name}(void) RCG_SYMBOL("{name}");',
+                  file=f)
             print(f"__attribute__((naked)) void rcg_gadget_{name}(void)",
                   file=f)
             print("{\n    asm(", file=f)
@@ -1157,7 +1158,8 @@ class Target:
                   f"{i + 1 + len(MEMORY_WORDS)}{bit},")
             p("};\n")
             for spec in self.all_gadgets():
-                p(f"void rcg_gadget_{self.full_name(spec)}(void);")
+                name = self.full_name(spec)
+                p(f'void rcg_gadget_{name}(void) RCG_SYMBOL("{name}");')
             p("")
             self.write_table(out)
 
@@ -1214,9 +1216,10 @@ class Target:
         names = {}
         for line in open(nm):
             parts = line.split()
-            if (len(parts) == 3 and
-                    parts[2].lstrip("_").startswith("rcg_gadget_")):
-                names[int(parts[0], 16)] = parts[2].lstrip("_")[11:]
+            m = re.fullmatch(r"\w*?rcg_gadget_(\w+)", parts[-1]) \
+                if len(parts) == 3 else None
+            if m:
+                names[int(parts[0], 16)] = m[1]
         picked = []
         for line in open(trace):
             m = re.search(r"rcg_(?:insn pc 0x[0-9a-f]+|jumps) gadget "
