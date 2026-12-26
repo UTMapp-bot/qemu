@@ -1,0 +1,27 @@
+OpenBIOS for powermac7_3
+========================
+
+pc-bios/openbios-ppc-g5 is the PowerPC firmware of the powermac7_3 machine, the
+Power Mac G5. It is made of
+
+ * OpenBIOS at the commit of the submodule roms/openbios,
+   e5ac46dd24e6216c36aa80462af25457e7029440
+ * ../openbios-r300/0002-pci-add-the-ATI-Radeon-9700-of-QEMU.patch
+ * 0001 to 0003, fixes by cat7 from https://github.com/cat7/openbios, the
+   commits ce4373f, b3b40fe and a part of de698b8
+ * 0004-ppc-support-the-U3-machine-of-QEMU-as-a-PowerMac7-3.patch, which is
+   based on the work of cat7 in the same repository
+
+To build it, with a compiler for PowerPC and toke from fcode-utils:
+
+  git -C roms/openbios am --keep-cr ../openbios-r300/0002-*.patch \
+      ../openbios-g5/*.patch
+  cd roms/openbios
+  CROSS_COMPILE=powerpc-linux-gnu- ./config/scripts/switch-arch qemu-ppc
+  make
+  cp obj-ppc/openbios-qemu.elf ../../pc-bios/openbios-ppc-g5
+
+The image here was built on macOS with clang and lld, which need
+HOSTARCH=aarch64 for switch-arch.
+
+OpenBIOS is licensed under the GNU GPL version 2.
