@@ -1000,35 +1000,111 @@ static bool do_csr_post(DisasContext *ctx)
     return true;
 }
 
+/* With icount, a CSR access is the last instruction of its TB. */
+static void gen_csr_io_start(DisasContext *ctx)
+{
+    if (tb_cflags(ctx->base.tb) & CF_USE_ICOUNT) {
+        translator_io_start(&ctx->base);
+    }
+}
+
+/*
+ * Goes on after a change of state that needs the main loop at most for an
+ * interrupt that it has enabled. The pc is up to date.
+ */
+static void gen_lookup_after_interrupts(DisasContext *ctx)
+{
+    if (tb_cflags(ctx->base.tb) & CF_USE_ICOUNT) {
+        exit_tb(ctx);
+        return;
+    }
+#ifndef CONFIG_USER_ONLY
+    gen_helper_exit_for_interrupt(tcg_env);
+#endif
+    lookup_and_goto_ptr(ctx);
+}
+
+/*
+ * Goes on after an access to @csr, which was only read, or written: at most
+ * the bits in @clears have become 0, or for -1 it may be any change. Few of the
+ * accesses that a kernel makes all the time need the main loop.
+ */
+static bool do_csr_post_access(DisasContext *ctx, int csr, bool read_only,
+                               target_ulong clears)
+{
+    if (tb_cflags(ctx->base.tb) & CF_USE_ICOUNT) {
+        return do_csr_post(ctx);
+    }
+    if (!read_only) {
+        switch (csr) {
+        case CSR_SSCRATCH:
+        case CSR_SEPC:
+        case CSR_SCAUSE:
+        case CSR_STVAL:
+        case CSR_MSCRATCH:
+        case CSR_MEPC:
+        case CSR_MCAUSE:
+        case CSR_MTVAL:
+            /* Only instructions that name them, and traps, look at these. */
+            break;
+        case CSR_FFLAGS:
+        case CSR_FRM:
+        case CSR_FCSR:
+            decode_save_opc(ctx, 0);
+            gen_update_pc(ctx, ctx->cur_insn_len);
+            lookup_and_goto_ptr(ctx);
+            ctx->base.is_jmp = DISAS_NORETURN;
+            return true;
+        case CSR_SSTATUS:
+        case CSR_MSTATUS:
+            /* Turning interrupts off changes nothing for the translator. */
+            if (!(clears & ~(target_ulong)(MSTATUS_SIE | MSTATUS_MIE))) {
+                break;
+            }
+            decode_save_opc(ctx, 0);
+            gen_update_pc(ctx, ctx->cur_insn_len);
+            gen_lookup_after_interrupts(ctx);
+            ctx->base.is_jmp = DISAS_NORETURN;
+            return true;
+        default:
+            return do_csr_post(ctx);
+        }
+    }
+    decode_save_opc(ctx, 0);
+    return true;
+}
+
 static bool do_csrr(DisasContext *ctx, int rd, int rc)
 {
     TCGv dest = dest_gpr(ctx, rd);
     TCGv_i32 csr = tcg_constant_i32(rc);
 
-    translator_io_start(&ctx->base);
+    gen_csr_io_start(ctx);
     gen_helper_csrr(dest, tcg_env, csr);
     gen_set_gpr(ctx, rd, dest);
-    return do_csr_post(ctx);
+    return do_csr_post_access(ctx, rc, true, 0);
 }
 
 static bool do_csrw(DisasContext *ctx, int rc, TCGv src)
 {
     TCGv_i32 csr = tcg_constant_i32(rc);
 
-    translator_io_start(&ctx->base);
+    gen_csr_io_start(ctx);
     gen_helper_csrw(tcg_env, csr, src);
-    return do_csr_post(ctx);
+    return do_csr_post_access(ctx, rc, false, -1);
 }
 
-static bool do_csrrw(DisasContext *ctx, int rd, int rc, TCGv src, TCGv mask)
+/* @clears has the bits that this may clear if it can do nothing else, or -1. */
+static bool do_csrrw(DisasContext *ctx, int rd, int rc, TCGv src, TCGv mask,
+                     target_ulong clears)
 {
     TCGv dest = dest_gpr(ctx, rd);
     TCGv_i32 csr = tcg_constant_i32(rc);
 
-    translator_io_start(&ctx->base);
+    gen_csr_io_start(ctx);
     gen_helper_csrrw(dest, tcg_env, csr, src, mask);
     gen_set_gpr(ctx, rd, dest);
-    return do_csr_post(ctx);
+    return do_csr_post_access(ctx, rc, false, clears);
 }
 
 static bool do_csrr_i128(DisasContext *ctx, int rd, int rc)
@@ -1087,7 +1163,7 @@ static bool trans_csrrw(DisasContext *ctx, arg_csrrw *a)
 
         TCGv mask = tcg_constant_tl(xl == MXL_RV32 ? UINT32_MAX :
                                                      (target_ulong)-1);
-        return do_csrrw(ctx, a->rd, a->csr, src, mask);
+        return do_csrrw(ctx, a->rd, a->csr, src, mask, -1);
     } else {
         TCGv srcl = get_gpr(ctx, a->rs1, EXT_NONE);
         TCGv srch = get_gprh(ctx, a->rs1);
@@ -1121,7 +1197,7 @@ static bool trans_csrrs(DisasContext *ctx, arg_csrrs *a)
 
         TCGv ones = tcg_constant_tl(-1);
         TCGv mask = get_gpr(ctx, a->rs1, EXT_ZERO);
-        return do_csrrw(ctx, a->rd, a->csr, ones, mask);
+        return do_csrrw(ctx, a->rd, a->csr, ones, mask, -1);
     } else {
         if (a->rs1 == 0) {
             return do_csrr_i128(ctx, a->rd, a->csr);
@@ -1149,7 +1225,7 @@ static bool trans_csrrc(DisasContext *ctx, arg_csrrc *a)
         }
 
         TCGv mask = get_gpr(ctx, a->rs1, EXT_ZERO);
-        return do_csrrw(ctx, a->rd, a->csr, ctx->zero, mask);
+        return do_csrrw(ctx, a->rd, a->csr, ctx->zero, mask, -1);
     } else {
         if (a->rs1 == 0) {
             return do_csrr_i128(ctx, a->rd, a->csr);
@@ -1178,7 +1254,7 @@ static bool trans_csrrwi(DisasContext *ctx, arg_csrrwi *a)
 
         TCGv mask = tcg_constant_tl(xl == MXL_RV32 ? UINT32_MAX :
                                                      (target_ulong)-1);
-        return do_csrrw(ctx, a->rd, a->csr, src, mask);
+        return do_csrrw(ctx, a->rd, a->csr, src, mask, -1);
     } else {
         TCGv src = tcg_constant_tl(a->rs1);
 
@@ -1211,7 +1287,7 @@ static bool trans_csrrsi(DisasContext *ctx, arg_csrrsi *a)
 
         TCGv ones = tcg_constant_tl(-1);
         TCGv mask = tcg_constant_tl(a->rs1);
-        return do_csrrw(ctx, a->rd, a->csr, ones, mask);
+        return do_csrrw(ctx, a->rd, a->csr, ones, mask, -1);
     } else {
         if (a->rs1 == 0) {
             return do_csrr_i128(ctx, a->rd, a->csr);
@@ -1238,7 +1314,7 @@ static bool trans_csrrci(DisasContext *ctx, arg_csrrci * a)
         }
 
         TCGv mask = tcg_constant_tl(a->rs1);
-        return do_csrrw(ctx, a->rd, a->csr, ctx->zero, mask);
+        return do_csrrw(ctx, a->rd, a->csr, ctx->zero, mask, a->rs1);
     } else {
         if (a->rs1 == 0) {
             return do_csrr_i128(ctx, a->rd, a->csr);
