@@ -19,10 +19,13 @@
 
 #include "qemu/osdep.h"
 #include "qemu/main-loop.h"
+#include "qemu/log.h"
+
 #include "cpu.h"
 #include "exec/helper-proto.h"
 #include "accel/tcg/cpu-ldst.h"
 #include "accel/tcg/cpu-loop.h"
+#include "accel/tcg/handoff.h"
 #include "system/address-spaces.h"
 #include "system/memory.h"
 #include "exec/cputlb.h"
@@ -74,8 +77,43 @@ target_ulong HELPER(read_cr8)(CPUX86State *env)
     }
 }
 
+/* The MMU indexes whose entries depend on CR3 */
+#define CR3_IDXMAP ((1 << MMU_KSMAP64_IDX) | (1 << MMU_KSMAP32_IDX) | \
+                    (1 << MMU_USER64_IDX) | (1 << MMU_USER32_IDX) | \
+                    (1 << MMU_KNOSMAP64_IDX) | (1 << MMU_KNOSMAP32_IDX))
+
+/*
+ * Whether the TLB of QEMU keeps the entries of several PCIDs.  An engine that
+ * takes vCPUs from TCG only learns of flushes that are for all of them.
+ */
+static bool tlb_has_pcids(CPUX86State *env)
+{
+    return (env->cr[4] & CR4_PCIDE_MASK) && !tcg_handoff &&
+           !(env->hflags & (HF_SMM_MASK | HF_GUEST_MASK));
+}
+
+/* Writes CR3 while CR4.PCIDE is set; @keep is bit 63 of what was written. */
+static void write_cr3_pcid(CPUX86State *env, target_ulong new_cr3, bool keep)
+{
+    CPUState *cs = env_cpu(env);
+    uint32_t old = env->cr[3] & 0xfff, new = new_cr3 & 0xfff;
+
+    env->cr[3] = new_cr3;
+    qemu_log_mask(CPU_LOG_MMU, "CR3 update: CR3=" TARGET_FMT_lx "%s\n",
+                  new_cr3, keep ? ", TLB kept" : "");
+    if (!keep) {
+        tlb_flush_asid(cs, CR3_IDXMAP, new);
+    }
+    if (old != new) {
+        /* Twice, for tlb_flush_asid() to find either half. */
+        tlb_switch_asid(cs, CR3_IDXMAP, old * 0x10001, new * 0x10001);
+    }
+}
+
 void HELPER(write_crN)(CPUX86State *env, int reg, target_ulong t0)
 {
+    bool keep = false;
+
     switch (reg) {
     case 0:
         /*
@@ -94,10 +132,8 @@ void HELPER(write_crN)(CPUX86State *env, int reg, target_ulong t0)
         break;
     case 3:
         if (env->cr[4] & CR4_PCIDE_MASK) {
-            /*
-             * Bit 63 asks to keep what the TLB has for this PCID.  There are no
-             * PCIDs in the TLB of QEMU, which is flushed each time.
-             */
+            /* Bit 63 asks to keep what the TLB has for this PCID. */
+            keep = (uint64_t)t0 >> 63;
             t0 &= ~(1ULL << 63);
         }
         if ((env->efer & MSR_EFER_LMA) &&
@@ -107,7 +143,11 @@ void HELPER(write_crN)(CPUX86State *env, int reg, target_ulong t0)
         if (!(env->efer & MSR_EFER_LMA)) {
             t0 &= 0xffffffffUL;
         }
-        cpu_x86_update_cr3(env, t0);
+        if (tlb_has_pcids(env)) {
+            write_cr3_pcid(env, t0, keep);
+        } else {
+            cpu_x86_update_cr3(env, t0);
+        }
         break;
     case 4:
         if (t0 & cr4_reserved_bits(env)) {
@@ -521,7 +561,6 @@ void HELPER(flush_page)(CPUX86State *env, target_ulong addr)
     tlb_flush_page(env_cpu(env), addr);
 }
 
-/* There are no PCIDs in the TLB of QEMU, so all types flush all of it. */
 void HELPER(invpcid)(CPUX86State *env, target_ulong type, target_ulong addr)
 {
     uint64_t pcid = cpu_ldq_le_data_ra(env, addr, GETPC());
@@ -534,7 +573,14 @@ void HELPER(invpcid)(CPUX86State *env, target_ulong type, target_ulong addr)
          (int64_t)(va << 16) >> 16 != (int64_t)va)) {
         raise_exception_ra(env, EXCP0D_GPF, GETPC());
     }
-    tlb_flush(env_cpu(env));
+    if (type == 0 && tlb_has_pcids(env)) {
+        /* This flushes the page for all PCIDs, which is allowed. */
+        tlb_flush_page(env_cpu(env), va);
+    } else if (type == 1 && tlb_has_pcids(env)) {
+        tlb_flush_asid(env_cpu(env), CR3_IDXMAP, pcid);
+    } else {
+        tlb_flush(env_cpu(env));
+    }
 }
 
 G_NORETURN void HELPER(hlt)(CPUX86State *env)
