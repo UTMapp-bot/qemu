@@ -634,6 +634,65 @@ static void test_moving_table(void)
     write_cr4(cr4);
 }
 
+/*
+ * Many PCIDs in turn, each of them with one of two address spaces: more than
+ * a TLB may keep, so that some are dropped and others are not.
+ */
+static void test_many_pcids(bool has_invpcid)
+{
+    uint64_t cr4 = read_cr4(), va = USER + 6 * 4096, last = 0;
+    uint32_t x = 1;
+
+    for (int i = 0; i < 2; i++) {
+        *(uint64_t *)kernel(data[3 + i]) = 100 + i;
+        *(uint64_t *)kernel(&pt[i][6]) = phys(data[3 + i]) | P | U;
+    }
+    write_cr3(phys(pml4[0]));
+    write_cr4(cr4 | CR4_PCIDE);
+    for (uint64_t pcid = 1; pcid <= 12; pcid++) {
+        write_cr3(phys(pml4[pcid & 1]) | pcid);
+        attempt(op_read, 3, va, 0);
+    }
+    for (int i = 0; i < 600; i++) {
+        uint64_t pcid, n;
+
+        x = x * 1103515245 + 12345;
+        pcid = (x >> 16) % 12 + 1;
+        n = pcid & 1;
+        write_cr3(phys(pml4[n]) | pcid | CR3_NOFLUSH);
+        attempt(op_read, i & 2 ? 3 : 0, va, 0);
+        check(result.vector == DONE && result.rax == 100 + n +
+              (n ? last & 1 : 0), "many PCIDs", i & 2 ? 3 : 0, i);
+        if (i % 50 == 49) {
+            /* The page of all odd ones changes, and each is told so. */
+            last++;
+            *(uint64_t *)kernel(&pt[1][6]) = phys(data[4 + (last & 1)]) |
+                                             P | U;
+            *(uint64_t *)kernel(data[5]) = 102;
+            for (pcid = 1; pcid <= 12; pcid += 2) {
+                if (has_invpcid) {
+                    invpcid(last & 2 ? 1 : 0, pcid, va);
+                } else {
+                    write_cr3(phys(pml4[1]) | pcid);
+                }
+            }
+        }
+    }
+    write_cr3(phys(pml4[1]) | 1);
+    attempt(op_read, 3, va, 0);
+    write_cr3(phys(pml4[0]));
+    /* This drops what there is for all of them. */
+    write_cr4(cr4);
+    *(uint64_t *)kernel(&pt[1][6]) = 0;
+    write_cr4(cr4 | CR4_PCIDE);
+    write_cr3(phys(pml4[1]) | 1 | CR3_NOFLUSH);
+    attempt(op_read, 3, va, 0);
+    check(result.vector == PF, "PCIDs turned off and on", 3, 0);
+    write_cr3(phys(pml4[0]));
+    write_cr4(cr4);
+    *(uint64_t *)kernel(&pt[0][6]) = 0;
+}
+
 static void test_code_changes(void)
 {
     uint8_t *page = kernel(data[5]);
@@ -812,6 +871,7 @@ int main(void)
         if (b7 & 1 << 10) {
             test_moving_table();
         }
+        test_many_pcids(b7 & 1 << 10);
     }
     test_code_changes();
     test_privileged();
