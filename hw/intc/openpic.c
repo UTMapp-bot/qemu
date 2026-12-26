@@ -321,6 +321,55 @@ static void IRQ_local_pipe(OpenPICState *opp, int n_CPU, int n_IRQ,
     }
 }
 
+/*
+ * A KeyLargo gives an interrupt of a device to one of the destinations, and
+ * those of the timers and between the CPUs to all of them.
+ */
+static bool openpic_is_distributed(OpenPICState *opp, int n_IRQ)
+{
+    return opp->model == OPENPIC_MODEL_KEYLARGO && n_IRQ < KEYLARGO_MAX_EXT;
+}
+
+/*
+ * Set last_cpu to the one that a new interrupt goes to: the one that still
+ * handles the previous interrupt of the source, the next one in turn that can
+ * take it now, or the next one. Returns false if there is no destination.
+ */
+static bool openpic_choose_cpu(OpenPICState *opp, int n_IRQ)
+{
+    IRQSource *src = &opp->src[n_IRQ];
+    int priority = IVPR_PRIORITY(src->ivpr);
+    int found = -1, ready = -1, next = -1;
+    int i, cpu;
+
+    for (i = 1; i <= opp->nb_cpus; i++) {
+        cpu = (src->last_cpu + i) % opp->nb_cpus;
+        if (!(src->destmask & (1u << cpu))) {
+            continue;
+        }
+        if (test_bit(n_IRQ, opp->dst[cpu].servicing.queue)) {
+            found = cpu;
+            break;
+        }
+        IRQ_get_next(opp, &opp->dst[cpu].servicing);
+        if (ready < 0 && priority > opp->dst[cpu].ctpr &&
+            priority > opp->dst[cpu].servicing.priority) {
+            ready = cpu;
+        }
+        if (next < 0) {
+            next = cpu;
+        }
+    }
+    if (found < 0) {
+        found = ready < 0 ? next : ready;
+    }
+    if (found < 0) {
+        return false;
+    }
+    src->last_cpu = found;
+    return true;
+}
+
 /* update pic state because registers for n_IRQ have changed value */
 static void openpic_update_irq(OpenPICState *opp, int n_IRQ)
 {
@@ -363,23 +412,16 @@ static void openpic_update_irq(OpenPICState *opp, int n_IRQ)
     if (src->destmask == (1 << src->last_cpu)) {
         /* Only one CPU is allowed to receive this IRQ */
         IRQ_local_pipe(opp, src->last_cpu, n_IRQ, active, was_active);
-    } else if (!(src->ivpr & IVPR_MODE_MASK)) {
+    } else if (openpic_is_distributed(opp, n_IRQ)) {
+        /* An active interrupt stays with the CPU that it went to */
+        if (was_active || openpic_choose_cpu(opp, n_IRQ)) {
+            IRQ_local_pipe(opp, src->last_cpu, n_IRQ, active, was_active);
+        }
+    } else {
         /* Directed delivery mode */
         for (i = 0; i < opp->nb_cpus; i++) {
             if (src->destmask & (1 << i)) {
                 IRQ_local_pipe(opp, i, n_IRQ, active, was_active);
-            }
-        }
-    } else {
-        /* Distributed delivery mode */
-        for (i = src->last_cpu + 1; i != src->last_cpu; i++) {
-            if (i == opp->nb_cpus) {
-                i = 0;
-            }
-            if (src->destmask & (1 << i)) {
-                IRQ_local_pipe(opp, i, n_IRQ, active, was_active);
-                src->last_cpu = i;
-                break;
             }
         }
     }
