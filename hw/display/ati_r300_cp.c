@@ -38,14 +38,13 @@ bool ati_r300_to_vram(ATIR300State *s, uint32_t addr, uint32_t *off,
  * Bus master access to RAM. Everything else is refused, as the usual functions
  * would take the BQL for it: device registers, but also a write to ROM.
  */
-static bool bus_rw(ATIR300State *s, dma_addr_t bus, uint8_t *buf, uint32_t len,
-                   bool write)
+static bool bus_rw(dma_addr_t bus, uint8_t *buf, uint32_t len, bool write)
 {
-    AddressSpace *as = pci_get_address_space(PCI_DEVICE(s));
-
     while (len) {
         MemoryRegionCache cache;
-        int64_t n = address_space_cache_init(&cache, as, bus, len, write);
+        int64_t n = address_space_cache_init(&cache,
+                                             &address_space_memory, bus, len,
+                                             write);
         bool ok = n > 0 && cache.ptr;
 
         if (ok && write) {
@@ -65,11 +64,26 @@ static bool bus_rw(ATIR300State *s, dma_addr_t bus, uint8_t *buf, uint32_t len,
     return true;
 }
 
+/* The address of system memory for one of PCI, up to the end of a page */
+static bool pci_translate(ATIR300State *s, dma_addr_t *addr, bool write)
+{
+    AddressSpace *as = pci_get_address_space(PCI_DEVICE(s));
+    IOMMUTLBEntry entry;
+
+    RCU_READ_LOCK_GUARD();
+    entry = address_space_get_iotlb_entry(as, *addr, write,
+                                          MEMTXATTRS_UNSPECIFIED);
+    *addr = entry.translated_addr | (*addr & entry.addr_mask);
+    return entry.perm != IOMMU_NONE;
+}
+
 /*
- * Bus address of a card address that is not video memory. The card has a
- * page table of its own; AGP addresses go through the one of the bridge.
+ * Address in system memory of a card address that is not video memory. The card
+ * has a page table of its own; AGP addresses go through the one of the bridge,
+ * and not through an IOMMU.
  */
-static bool bus_translate(ATIR300State *s, uint32_t addr, dma_addr_t *bus)
+static bool bus_translate(ATIR300State *s, uint32_t addr, bool write,
+                          dma_addr_t *bus)
 {
     const uint32_t *regs = s->r3.regs;
     uint32_t agp = regs[R_MC_AGP_LOCATION / 4], pte;
@@ -80,20 +94,21 @@ static bool bus_translate(ATIR300State *s, uint32_t addr, dma_addr_t *bus)
         uint32_t table = regs[R_AIC_PT_BASE_R300 / 4] ?:
                          regs[R_AIC_PT_BASE / 4];
 
-        if (!bus_rw(s, (dma_addr_t)table + ((addr - lo) >> 12) * 4,
-                    (uint8_t *)&pte, 4, false)) {
+        *bus = (dma_addr_t)table + ((addr - lo) >> 12) * 4;
+        if (!pci_translate(s, bus, false) ||
+            !bus_rw(*bus, (uint8_t *)&pte, 4, false)) {
             return false;
         }
         pte = le32_to_cpu(pte) & ~0xfffu;
         *bus = pte | (addr & 0xfff);
-        return pte != 0;
+        return pte != 0 && pci_translate(s, bus, write);
     }
     if (agp && addr >= agp << 16 && addr <= (agp | 0xffff)) {
         return agp_translate(s->agp_bridge,
                              regs[R_AGP_BASE / 4] + (addr - (agp << 16)), bus);
     }
     *bus = addr;
-    return true;
+    return pci_translate(s, bus, write);
 }
 
 static bool mc_rw(ATIR300State *s, uint32_t addr, uint8_t *buf, uint32_t len,
@@ -113,8 +128,8 @@ static bool mc_rw(ATIR300State *s, uint32_t addr, uint8_t *buf, uint32_t len,
             } else {
                 memcpy(buf, s->vram_ptr + off, n);
             }
-        } else if (!bus_translate(s, addr, &bus) ||
-                   !bus_rw(s, bus, buf, n, write)) {
+        } else if (!bus_translate(s, addr, write, &bus) ||
+                   !bus_rw(bus, buf, n, write)) {
             qemu_log_mask(LOG_GUEST_ERROR, "ati-r300: %s of unmapped card "
                           "address 0x%08x\n", write ? "write" : "read", addr);
             return false;

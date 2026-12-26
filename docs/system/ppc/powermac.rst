@@ -15,7 +15,7 @@ QEMU emulates the following PowerMac peripherals:
 
  *  UniNorth or Grackle PCI Bridge
  *  PCI VGA compatible card with VESA Bochs Extensions
- *  ATI Radeon 9700 with 3D acceleration (``mac99`` only, see below)
+ *  ATI Radeon 9700 with 3D acceleration (not on ``g3beige``, see below)
  *  2 PMAC IDE interfaces with hard disk and CD-ROM support
  *  NE2000 PCI adapters
  *  Non Volatile RAM
@@ -122,6 +122,10 @@ an AGP bus::
 
   qemu-system-ppc -M mac99,via=pmu,agp=on -bios openbios-ppc-r300 \
       -vga none -device ati-radeon-9700 ...
+
+The firmware of the Power Mac G5 knows the card already::
+
+  qemu-system-ppc64 -M powermac7_3 -vga none -device ati-radeon-9700 ...
 
 The card brings its own boot driver for Mac OS, ``qemu_vga_r300.ndrv``, which
 replaces ``qemu_vga.ndrv``.
