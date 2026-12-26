@@ -21,6 +21,14 @@ QEMU emulates the following PowerMac peripherals:
  *  VIA-CUDA with ADB keyboard and mouse.
 
 
+Mouse pointer of Mac OS 9
+-------------------------
+
+Mac OS 9 draws the pointer into the picture, so each movement is an update of
+the screen. With ``-device VGA,mac-accel=on`` the guest gets another video
+driver, ``qemu_vga_accel.ndrv``, which leaves the pointer to the display of the
+host. The driver also offers more resolutions. Mac OS X keeps its own pointer.
+
 Missing devices
 ---------------
 

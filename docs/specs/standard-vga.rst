@@ -92,3 +92,31 @@ Likewise applies to the pci variant only for obvious reasons.
   framebuffer endianness register.
   - ``0xbebebebe`` indicates big endian.
   - ``0x1e1e1e1e`` indicates little endian.
+``0800 - 0fff``
+  Hardware cursor for the video driver of Mac OS 9 ("PVMAC"), only of ``VGA``
+  with ``mac-accel=on``. The registers are 32bit, little endian. It is there if
+  the ID is right.
+``0800``
+  ID, reads ``0x50564d43`` (``'PVMC'``).
+``0804``
+  version, reads 1.
+``0808``
+  capabilities. Bit 0: hardware cursor.
+``080c``
+  status. Bit 1 is set if the last cursor was rejected; bits 8-15 hold the
+  reason (1: size, 2: hotspot).
+``0810``
+  cursor control. Bit 0: cursor visible.
+``0814``
+  position of the hotspot on the screen: x in bits 0-15, y in bits 16-31
+  (signed).
+``0818``
+  hotspot in the image: x in bits 0-15, y in bits 16-31.
+``081c``
+  width and height of the image: 32 or 64.
+``0820``
+  writing any value takes over the image, the size and the hotspot. The pixels
+  are 32bit, with the bytes in the order A, R, G, B.
+``0824``
+  offset of the image in the framebuffer memory (read only). It has the last
+  16 KiB, which the guest must not use for anything else.
