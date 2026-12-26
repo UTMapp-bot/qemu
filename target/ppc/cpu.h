@@ -1319,7 +1319,6 @@ typedef enum PPCDeferredFpOp {
 
 typedef struct PPCDeferredFp {
     uint64_t a, b, c;           /* the operands, a * b + c for fmadd */
-    uint64_t scratch;           /* moves values between host registers */
     union {
         uint32_t word;          /* 0: nothing is pending */
         struct {
