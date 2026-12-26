@@ -19,3 +19,5 @@ if 'qemu-m68k' in emulators
     }
   }
 endif
+
+subdir('system')
