@@ -170,6 +170,11 @@ typedef struct DisasContext {
 #define DISAS_JUMP             DISAS_TARGET_3
 
 /*
+ * The same for jumps that load CS, and may change the CPU mode with it.
+ */
+#define DISAS_JUMP_FAR         DISAS_TARGET_5
+
+/*
  * EIP has already been updated.  Use updated value of
  * EFLAGS.TF to determine singlestep trap (SYSCALL/SYSRET).
  */
@@ -1924,7 +1929,7 @@ static void gen_far_call(DisasContext *s)
                               tcg_constant_i32(s->dflag - 1),
                               eip_next_i32(s));
     }
-    s->base.is_jmp = DISAS_JUMP;
+    s->base.is_jmp = DISAS_JUMP_FAR;
 }
 
 static void gen_far_jmp(DisasContext *s)
@@ -1938,7 +1943,7 @@ static void gen_far_jmp(DisasContext *s)
         gen_op_movl_seg_real(s, R_CS, s->T1);
         gen_op_jmp_v(s, s->T0);
     }
-    s->base.is_jmp = DISAS_JUMP;
+    s->base.is_jmp = DISAS_JUMP_FAR;
 }
 
 static void gen_svm_check_intercept(DisasContext *s, uint32_t type)
@@ -2093,6 +2098,32 @@ static void gen_bnd_jmp(DisasContext *s)
     }
 }
 
+/* Look for the TB at the new EIP, after a jump that did not load CS.  */
+static void gen_lookup_near_jump(DisasContext *s)
+{
+    uint32_t flags = s->base.tb->flags;
+    TCGv_i64 pc;
+
+    /*
+     * The flags that select the next TB have to be those of this one.  Most
+     * of what changes them ends a TB, but not the instructions that load bound
+     * registers, nor what gen_eob() and gen_bnd_jmp() do.
+     */
+    if (s->flags != flags || (flags & (HF_RF_MASK | HF_MPX_IU_MASK))) {
+        tcg_gen_lookup_and_goto_ptr();
+        return;
+    }
+
+    /* As in x86_get_tb_cpu_state() */
+    pc = tcg_temp_new_i64();
+    tcg_gen_extu_tl_i64(pc, cpu_eip);
+    if (!CODE64(s)) {
+        tcg_gen_addi_i64(pc, pc, s->cs_base);
+        tcg_gen_ext32u_i64(pc, pc);
+    }
+    translator_lookup_and_goto_ptr(&s->base, pc);
+}
+
 /*
  * Generate an end of block, including common tasks such as generating
  * single step traps, resetting the RF flag, and handling the interrupt
@@ -2122,9 +2153,12 @@ gen_eob(DisasContext *s, int mode)
         tcg_gen_exit_tb(NULL, 0);
     } else if (s->flags & HF_TF_MASK) {
         gen_helper_single_step(tcg_env);
-    } else if (mode == DISAS_JUMP &&
-               /* give irqs a chance to happen */
-               !inhibit_reset) {
+    } else if (inhibit_reset) {
+        /* give irqs a chance to happen */
+        tcg_gen_exit_tb(NULL, 0);
+    } else if (mode == DISAS_JUMP) {
+        gen_lookup_near_jump(s);
+    } else if (mode == DISAS_JUMP_FAR) {
         tcg_gen_lookup_and_goto_ptr();
     } else {
         tcg_gen_exit_tb(NULL, 0);
@@ -3802,6 +3836,7 @@ static void i386_tr_tb_stop(DisasContextBase *dcbase, CPUState *cpu)
     case DISAS_EOB_ONLY:
     case DISAS_EOB_RECHECK_TF:
     case DISAS_JUMP:
+    case DISAS_JUMP_FAR:
         gen_eob(dc, dc->base.is_jmp);
         break;
     default:
