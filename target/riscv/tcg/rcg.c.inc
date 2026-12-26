@@ -198,7 +198,7 @@ static bool rcg_mem(DisasContext *ctx, int g, TCGTemp *dest, TCGTemp *src,
     static const uint16_t align_ops[RCG_G_SD + 1] = {
         [RCG_G_LH] = RCG_G_LH_ALIGN, [RCG_G_LHU] = RCG_G_LHU_ALIGN,
         [RCG_G_LW] = RCG_G_LW_ALIGN, [RCG_G_LWU] = RCG_G_LWU_ALIGN,
-        [RCG_G_LD] = RCG_G_LD_ALIGN,
+        [RCG_G_LD] = RCG_G_LD_ALIGN, [RCG_G_FLW] = RCG_G_FLW_ALIGN,
         [RCG_G_SH] = RCG_G_SH_ALIGN, [RCG_G_SW] = RCG_G_SW_ALIGN,
         [RCG_G_SD] = RCG_G_SD_ALIGN,
     };
@@ -262,6 +262,22 @@ static bool rcg_store(DisasContext *ctx, arg_sb *a, MemOp memop)
     return (memop & MO_SIZE) <= MO_64 &&
            rcg_mem(ctx, rcg_store_ops[memop & MO_SIZE], NULL,
                    rcg_gpr_temp(a->rs2), a->rs1, a->imm, memop);
+}
+
+/* FLW and FLD */
+static bool rcg_fload(DisasContext *ctx, int rd, int rs1, target_long imm,
+                      MemOp memop)
+{
+    return rcg_mem(ctx, (memop & MO_SIZE) == MO_32 ? RCG_G_FLW : RCG_G_LD,
+                   tcgv_i64_temp(cpu_fpr[rd]), NULL, rs1, imm, memop);
+}
+
+/* FSW and FSD */
+static bool rcg_fstore(DisasContext *ctx, int rs2, int rs1, target_long imm,
+                       MemOp memop)
+{
+    return rcg_mem(ctx, rcg_store_ops[memop & MO_SIZE], NULL,
+                   tcgv_i64_temp(cpu_fpr[rs2]), rs1, imm, memop);
 }
 
 /* A branch to @l if @cond holds */
@@ -392,6 +408,132 @@ static bool rcg_jalr(DisasContext *ctx, arg_jalr *a)
     return true;
 }
 
+/*
+ * The rounding mode of a gadget that rounds. Any other that is static is
+ * TCG's.
+ */
+#define RCG_RM(op, rm) \
+    ((rm) == RISCV_FRM_DYN ? op##_DYN : (rm) == RISCV_FRM_RNE ? op##_RNE : -1)
+/* That of one that is exact, but illegal if the rounding mode is not valid */
+#define RCG_RM_ANY(op, rm) \
+    ((rm) == RISCV_FRM_DYN ? op##_DYN : (rm) <= RISCV_FRM_RMM ? op##_ANY : -1)
+/* Whether that one sets it */
+#define RCG_RM_SET(rm) ((rm) == RISCV_FRM_DYN ? RISCV_FRM_DYN : -1)
+/* That of one with a gadget for each */
+#define RCG_RM_ALL(op, rm)              \
+    ((rm) == RISCV_FRM_DYN ? op##_DYN : \
+     (rm) == RISCV_FRM_RNE ? op##_RNE : \
+     (rm) == RISCV_FRM_RTZ ? op##_RTZ : \
+     (rm) == RISCV_FRM_RDN ? op##_RDN : \
+     (rm) == RISCV_FRM_RUP ? op##_RUP : \
+     (rm) == RISCV_FRM_RMM ? op##_RMM : -1)
+
+/*
+ * The floating-point gadget @g, or none if it is negative. dest and the
+ * sources that it has are the globals of registers, of either file; NULL for
+ * a source is x0. The gadget may set the rounding mode @rm, or none if it is
+ * negative.
+ */
+static bool rcg_fp(DisasContext *ctx, int g, int rm, TCGTemp *dest,
+                   TCGTemp *src1, TCGTemp *src2, TCGTemp *src3)
+{
+    const struct {
+        unsigned word;
+        TCGTemp *ts;
+    } srcs[] = {
+        { RCG_W_S1, src1 }, { RCG_W_S2, src2 }, { RCG_W_S3, src3 },
+    };
+    RCGInsn r = { .raises = rm >= 0 };
+
+    /* With Zfinx, the registers and the boxes are others. */
+    if (g < 0 || !rcg_ok(ctx) || ctx->cfg_ptr->ext_zfinx) {
+        return false;
+    }
+    if (rm >= 0) {
+        /* For the illegal instruction exception of a reserved frm */
+        decode_save_opc(ctx, 0);
+        if (ctx->frm != rm) {
+            ctx->frm = -1;
+        }
+    }
+    if (dest) {
+        rcg_word_out(&r, RCG_W_D, dest);
+    } else {
+        rcg_word(&r, RCG_W_D, RCG_SINK_OFS);
+    }
+    for (int i = 0; i < ARRAY_SIZE(srcs); i++) {
+        if (srcs[i].ts) {
+            rcg_word_in(&r, srcs[i].word, srcs[i].ts);
+        } else {
+            rcg_word(&r, srcs[i].word, RCG_ZERO_OFS);
+        }
+    }
+    rcg_emit(ctx, g, &r);
+    return true;
+}
+
+#define FPR(reg) tcgv_i64_temp(cpu_fpr[reg])
+
+/* rd = op(rs1, rs2, rs3), all of them f registers */
+static bool rcg_f3(DisasContext *ctx, int g, int rm, int rd, int rs1, int rs2,
+                   int rs3)
+{
+    if (!rcg_fp(ctx, g, rm, FPR(rd), FPR(rs1), FPR(rs2), FPR(rs3))) {
+        return false;
+    }
+    mark_fs_dirty(ctx);
+    return true;
+}
+
+static bool rcg_f2(DisasContext *ctx, int g, int rm, int rd, int rs1, int rs2)
+{
+    return rcg_f3(ctx, g, rm, rd, rs1, rs2, rs2);
+}
+
+static bool rcg_f1(DisasContext *ctx, int g, int rm, int rd, int rs1)
+{
+    return rcg_f3(ctx, g, rm, rd, rs1, rs1, rs1);
+}
+
+/* An f register from an x register */
+static bool rcg_f_x(DisasContext *ctx, int g, int rm, int rd, int rs1)
+{
+    if (!rcg_fp(ctx, g, rm, FPR(rd), rcg_gpr_temp(rs1), NULL, NULL)) {
+        return false;
+    }
+    mark_fs_dirty(ctx);
+    return true;
+}
+
+/* An x register from one or two f registers */
+static bool rcg_x_f(DisasContext *ctx, int g, int rm, int rd, int rs1, int rs2)
+{
+    return rcg_fp(ctx, g, rm, rcg_gpr_temp(rd), FPR(rs1), FPR(rs2), NULL);
+}
+
+/*
+ * FSGNJ and its kin: @g for two registers, or if they are the same @one, with
+ * the immediate @imm if it takes one.
+ */
+static bool rcg_fsgnj(DisasContext *ctx, int g, int one, target_long imm,
+                      arg_r *a)
+{
+    RCGInsn r = { };
+    bool same = a->rs1 == a->rs2;
+
+    if (!rcg_ok(ctx) || ctx->cfg_ptr->ext_zfinx) {
+        return false;
+    }
+    rcg_word_out(&r, RCG_W_D, FPR(a->rd));
+    rcg_word_in(&r, RCG_W_S1, FPR(a->rs1));
+    rcg_word_in(&r, RCG_W_S2, FPR(a->rs2));
+    rcg_word(&r, RCG_W_IMM, imm);
+    rcg_emit(ctx, same ? one : g, &r);
+    mark_fs_dirty(ctx);
+    return true;
+}
+#undef FPR
+
 /* Traces the instructions that have no gadget, by their opcode. */
 static void rcg_trace_declined(DisasContext *ctx)
 {
@@ -425,6 +567,14 @@ static void rcg_trace_declined(DisasContext *ctx)
 #define rcg_bit(...) false
 #define rcg_load(...) false
 #define rcg_store(...) false
+#define rcg_fload(...) false
+#define rcg_fstore(...) false
 #define rcg_branch(...) false
 #define rcg_jalr(...) false
+#define rcg_f3(...) false
+#define rcg_f2(...) false
+#define rcg_f1(...) false
+#define rcg_f_x(...) false
+#define rcg_x_f(...) false
+#define rcg_fsgnj(...) false
 #endif

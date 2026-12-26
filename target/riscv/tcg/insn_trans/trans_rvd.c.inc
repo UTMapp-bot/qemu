@@ -66,8 +66,10 @@ static bool trans_fld(DisasContext *ctx, arg_fld *a)
     }
 
     decode_save_opc(ctx, 0);
-    addr = get_address(ctx, a->rs1, a->imm);
-    tcg_gen_qemu_ld_i64(cpu_fpr[a->rd], addr, ctx->mem_idx, memop);
+    if (!rcg_fload(ctx, a->rd, a->rs1, a->imm, memop)) {
+        addr = get_address(ctx, a->rs1, a->imm);
+        tcg_gen_qemu_ld_i64(cpu_fpr[a->rd], addr, ctx->mem_idx, memop);
+    }
 
     mark_fs_dirty(ctx);
     return true;
@@ -94,8 +96,10 @@ static bool trans_fsd(DisasContext *ctx, arg_fsd *a)
     }
 
     decode_save_opc(ctx, 0);
-    addr = get_address(ctx, a->rs1, a->imm);
-    tcg_gen_qemu_st_i64(cpu_fpr[a->rs2], addr, ctx->mem_idx, memop);
+    if (!rcg_fstore(ctx, a->rs2, a->rs1, a->imm, memop)) {
+        addr = get_address(ctx, a->rs1, a->imm);
+        tcg_gen_qemu_st_i64(cpu_fpr[a->rs2], addr, ctx->mem_idx, memop);
+    }
     return true;
 }
 
@@ -116,6 +120,10 @@ static bool trans_fmadd_d(DisasContext *ctx, arg_fmadd_d *a)
     REQUIRE_FPU;
     REQUIRE_ZDINX_OR_D(ctx);
     REQUIRE_EVEN(ctx, a->rd | a->rs1 | a->rs2 | a->rs3);
+    if (rcg_f3(ctx, RCG_RM(RCG_G_FMADD_D, a->rm), a->rm, a->rd, a->rs1, a->rs2,
+              a->rs3)) {
+        return true;
+    }
 
     TCGv_i64 dest = dest_fpr(ctx, a->rd);
     TCGv_i64 src1 = get_fpr_d(ctx, a->rs1);
@@ -134,6 +142,10 @@ static bool trans_fmsub_d(DisasContext *ctx, arg_fmsub_d *a)
     REQUIRE_FPU;
     REQUIRE_ZDINX_OR_D(ctx);
     REQUIRE_EVEN(ctx, a->rd | a->rs1 | a->rs2 | a->rs3);
+    if (rcg_f3(ctx, RCG_RM(RCG_G_FMSUB_D, a->rm), a->rm, a->rd, a->rs1, a->rs2,
+              a->rs3)) {
+        return true;
+    }
 
     TCGv_i64 dest = dest_fpr(ctx, a->rd);
     TCGv_i64 src1 = get_fpr_d(ctx, a->rs1);
@@ -152,6 +164,10 @@ static bool trans_fnmsub_d(DisasContext *ctx, arg_fnmsub_d *a)
     REQUIRE_FPU;
     REQUIRE_ZDINX_OR_D(ctx);
     REQUIRE_EVEN(ctx, a->rd | a->rs1 | a->rs2 | a->rs3);
+    if (rcg_f3(ctx, RCG_RM(RCG_G_FNMSUB_D, a->rm), a->rm, a->rd, a->rs1,
+              a->rs2, a->rs3)) {
+        return true;
+    }
 
     TCGv_i64 dest = dest_fpr(ctx, a->rd);
     TCGv_i64 src1 = get_fpr_d(ctx, a->rs1);
@@ -170,6 +186,10 @@ static bool trans_fnmadd_d(DisasContext *ctx, arg_fnmadd_d *a)
     REQUIRE_FPU;
     REQUIRE_ZDINX_OR_D(ctx);
     REQUIRE_EVEN(ctx, a->rd | a->rs1 | a->rs2 | a->rs3);
+    if (rcg_f3(ctx, RCG_RM(RCG_G_FNMADD_D, a->rm), a->rm, a->rd, a->rs1,
+              a->rs2, a->rs3)) {
+        return true;
+    }
 
     TCGv_i64 dest = dest_fpr(ctx, a->rd);
     TCGv_i64 src1 = get_fpr_d(ctx, a->rs1);
@@ -188,6 +208,10 @@ static bool trans_fadd_d(DisasContext *ctx, arg_fadd_d *a)
     REQUIRE_FPU;
     REQUIRE_ZDINX_OR_D(ctx);
     REQUIRE_EVEN(ctx, a->rd | a->rs1 | a->rs2);
+    if (rcg_f2(ctx, RCG_RM(RCG_G_FADD_D, a->rm), a->rm, a->rd, a->rs1,
+              a->rs2)) {
+        return true;
+    }
 
     TCGv_i64 dest = dest_fpr(ctx, a->rd);
     TCGv_i64 src1 = get_fpr_d(ctx, a->rs1);
@@ -205,6 +229,10 @@ static bool trans_fsub_d(DisasContext *ctx, arg_fsub_d *a)
     REQUIRE_FPU;
     REQUIRE_ZDINX_OR_D(ctx);
     REQUIRE_EVEN(ctx, a->rd | a->rs1 | a->rs2);
+    if (rcg_f2(ctx, RCG_RM(RCG_G_FSUB_D, a->rm), a->rm, a->rd, a->rs1,
+              a->rs2)) {
+        return true;
+    }
 
     TCGv_i64 dest = dest_fpr(ctx, a->rd);
     TCGv_i64 src1 = get_fpr_d(ctx, a->rs1);
@@ -222,6 +250,10 @@ static bool trans_fmul_d(DisasContext *ctx, arg_fmul_d *a)
     REQUIRE_FPU;
     REQUIRE_ZDINX_OR_D(ctx);
     REQUIRE_EVEN(ctx, a->rd | a->rs1 | a->rs2);
+    if (rcg_f2(ctx, RCG_RM(RCG_G_FMUL_D, a->rm), a->rm, a->rd, a->rs1,
+              a->rs2)) {
+        return true;
+    }
 
     TCGv_i64 dest = dest_fpr(ctx, a->rd);
     TCGv_i64 src1 = get_fpr_d(ctx, a->rs1);
@@ -239,6 +271,10 @@ static bool trans_fdiv_d(DisasContext *ctx, arg_fdiv_d *a)
     REQUIRE_FPU;
     REQUIRE_ZDINX_OR_D(ctx);
     REQUIRE_EVEN(ctx, a->rd | a->rs1 | a->rs2);
+    if (rcg_f2(ctx, RCG_RM(RCG_G_FDIV_D, a->rm), a->rm, a->rd, a->rs1,
+              a->rs2)) {
+        return true;
+    }
 
     TCGv_i64 dest = dest_fpr(ctx, a->rd);
     TCGv_i64 src1 = get_fpr_d(ctx, a->rs1);
@@ -256,6 +292,9 @@ static bool trans_fsqrt_d(DisasContext *ctx, arg_fsqrt_d *a)
     REQUIRE_FPU;
     REQUIRE_ZDINX_OR_D(ctx);
     REQUIRE_EVEN(ctx, a->rd | a->rs1);
+    if (rcg_f1(ctx, RCG_RM(RCG_G_FSQRT_D, a->rm), a->rm, a->rd, a->rs1)) {
+        return true;
+    }
 
     TCGv_i64 dest = dest_fpr(ctx, a->rd);
     TCGv_i64 src1 = get_fpr_d(ctx, a->rs1);
@@ -272,6 +311,9 @@ static bool trans_fsgnj_d(DisasContext *ctx, arg_fsgnj_d *a)
     REQUIRE_FPU;
     REQUIRE_ZDINX_OR_D(ctx);
     REQUIRE_EVEN(ctx, a->rd | a->rs1 | a->rs2);
+    if (rcg_fsgnj(ctx, RCG_G_FSGNJ_D, RCG_G_MV, 0, a)) {
+        return true;
+    }
 
     TCGv_i64 dest = dest_fpr(ctx, a->rd);
     if (a->rs1 == a->rs2) { /* FMOV */
@@ -291,6 +333,9 @@ static bool trans_fsgnjn_d(DisasContext *ctx, arg_fsgnjn_d *a)
     REQUIRE_FPU;
     REQUIRE_ZDINX_OR_D(ctx);
     REQUIRE_EVEN(ctx, a->rd | a->rs1 | a->rs2);
+    if (rcg_fsgnj(ctx, RCG_G_FSGNJN_D, RCG_G_XORI, INT64_MIN, a)) {
+        return true;
+    }
 
     TCGv_i64 dest = dest_fpr(ctx, a->rd);
     TCGv_i64 src1 = get_fpr_d(ctx, a->rs1);
@@ -313,6 +358,9 @@ static bool trans_fsgnjx_d(DisasContext *ctx, arg_fsgnjx_d *a)
     REQUIRE_FPU;
     REQUIRE_ZDINX_OR_D(ctx);
     REQUIRE_EVEN(ctx, a->rd | a->rs1 | a->rs2);
+    if (rcg_fsgnj(ctx, RCG_G_FSGNJX_D, RCG_G_ANDI, INT64_MAX, a)) {
+        return true;
+    }
 
     TCGv_i64 dest = dest_fpr(ctx, a->rd);
     TCGv_i64 src1 = get_fpr_d(ctx, a->rs1);
@@ -335,6 +383,9 @@ static bool trans_fmin_d(DisasContext *ctx, arg_fmin_d *a)
     REQUIRE_FPU;
     REQUIRE_ZDINX_OR_D(ctx);
     REQUIRE_EVEN(ctx, a->rd | a->rs1 | a->rs2);
+    if (rcg_f2(ctx, RCG_G_FMIN_D, -1, a->rd, a->rs1, a->rs2)) {
+        return true;
+    }
 
     TCGv_i64 dest = dest_fpr(ctx, a->rd);
     TCGv_i64 src1 = get_fpr_d(ctx, a->rs1);
@@ -351,6 +402,9 @@ static bool trans_fmax_d(DisasContext *ctx, arg_fmax_d *a)
     REQUIRE_FPU;
     REQUIRE_ZDINX_OR_D(ctx);
     REQUIRE_EVEN(ctx, a->rd | a->rs1 | a->rs2);
+    if (rcg_f2(ctx, RCG_G_FMAX_D, -1, a->rd, a->rs1, a->rs2)) {
+        return true;
+    }
 
     TCGv_i64 dest = dest_fpr(ctx, a->rd);
     TCGv_i64 src1 = get_fpr_d(ctx, a->rs1);
@@ -367,6 +421,9 @@ static bool trans_fcvt_s_d(DisasContext *ctx, arg_fcvt_s_d *a)
     REQUIRE_FPU;
     REQUIRE_ZDINX_OR_D(ctx);
     REQUIRE_EVEN(ctx, a->rs1);
+    if (rcg_f1(ctx, RCG_RM(RCG_G_FCVT_S_D, a->rm), a->rm, a->rd, a->rs1)) {
+        return true;
+    }
 
     TCGv_i64 dest = dest_fpr(ctx, a->rd);
     TCGv_i64 src1 = get_fpr_d(ctx, a->rs1);
@@ -383,6 +440,10 @@ static bool trans_fcvt_d_s(DisasContext *ctx, arg_fcvt_d_s *a)
     REQUIRE_FPU;
     REQUIRE_ZDINX_OR_D(ctx);
     REQUIRE_EVEN(ctx, a->rd);
+    if (rcg_f1(ctx, RCG_RM_ANY(RCG_G_FCVT_D_S, a->rm), RCG_RM_SET(a->rm),
+               a->rd, a->rs1)) {
+        return true;
+    }
 
     TCGv_i64 dest = dest_fpr(ctx, a->rd);
     TCGv_i64 src1 = get_fpr_hs(ctx, a->rs1);
@@ -399,6 +460,9 @@ static bool trans_feq_d(DisasContext *ctx, arg_feq_d *a)
     REQUIRE_FPU;
     REQUIRE_ZDINX_OR_D(ctx);
     REQUIRE_EVEN(ctx, a->rs1 | a->rs2);
+    if (rcg_x_f(ctx, RCG_G_FEQ_D, -1, a->rd, a->rs1, a->rs2)) {
+        return true;
+    }
 
     TCGv dest = dest_gpr(ctx, a->rd);
     TCGv_i64 src1 = get_fpr_d(ctx, a->rs1);
@@ -414,6 +478,9 @@ static bool trans_flt_d(DisasContext *ctx, arg_flt_d *a)
     REQUIRE_FPU;
     REQUIRE_ZDINX_OR_D(ctx);
     REQUIRE_EVEN(ctx, a->rs1 | a->rs2);
+    if (rcg_x_f(ctx, RCG_G_FLT_D, -1, a->rd, a->rs1, a->rs2)) {
+        return true;
+    }
 
     TCGv dest = dest_gpr(ctx, a->rd);
     TCGv_i64 src1 = get_fpr_d(ctx, a->rs1);
@@ -429,6 +496,9 @@ static bool trans_fle_d(DisasContext *ctx, arg_fle_d *a)
     REQUIRE_FPU;
     REQUIRE_ZDINX_OR_D(ctx);
     REQUIRE_EVEN(ctx, a->rs1 | a->rs2);
+    if (rcg_x_f(ctx, RCG_G_FLE_D, -1, a->rd, a->rs1, a->rs2)) {
+        return true;
+    }
 
     TCGv dest = dest_gpr(ctx, a->rd);
     TCGv_i64 src1 = get_fpr_d(ctx, a->rs1);
@@ -458,6 +528,10 @@ static bool trans_fcvt_w_d(DisasContext *ctx, arg_fcvt_w_d *a)
     REQUIRE_FPU;
     REQUIRE_ZDINX_OR_D(ctx);
     REQUIRE_EVEN(ctx, a->rs1);
+    if (rcg_x_f(ctx, RCG_RM_ALL(RCG_G_FCVT_W_D, a->rm), a->rm, a->rd, a->rs1,
+               a->rs1)) {
+        return true;
+    }
 
     TCGv dest = dest_gpr(ctx, a->rd);
     TCGv_i64 src1 = get_fpr_d(ctx, a->rs1);
@@ -473,6 +547,10 @@ static bool trans_fcvt_wu_d(DisasContext *ctx, arg_fcvt_wu_d *a)
     REQUIRE_FPU;
     REQUIRE_ZDINX_OR_D(ctx);
     REQUIRE_EVEN(ctx, a->rs1);
+    if (rcg_x_f(ctx, RCG_RM_ALL(RCG_G_FCVT_WU_D, a->rm), a->rm, a->rd, a->rs1,
+               a->rs1)) {
+        return true;
+    }
 
     TCGv dest = dest_gpr(ctx, a->rd);
     TCGv_i64 src1 = get_fpr_d(ctx, a->rs1);
@@ -488,6 +566,10 @@ static bool trans_fcvt_d_w(DisasContext *ctx, arg_fcvt_d_w *a)
     REQUIRE_FPU;
     REQUIRE_ZDINX_OR_D(ctx);
     REQUIRE_EVEN(ctx, a->rd);
+    if (rcg_f_x(ctx, RCG_RM_ANY(RCG_G_FCVT_D_W, a->rm),
+                RCG_RM_SET(a->rm), a->rd, a->rs1)) {
+        return true;
+    }
 
     TCGv_i64 dest = dest_fpr(ctx, a->rd);
     TCGv src = get_gpr(ctx, a->rs1, EXT_SIGN);
@@ -505,6 +587,10 @@ static bool trans_fcvt_d_wu(DisasContext *ctx, arg_fcvt_d_wu *a)
     REQUIRE_FPU;
     REQUIRE_ZDINX_OR_D(ctx);
     REQUIRE_EVEN(ctx, a->rd);
+    if (rcg_f_x(ctx, RCG_RM_ANY(RCG_G_FCVT_D_WU, a->rm),
+                RCG_RM_SET(a->rm), a->rd, a->rs1)) {
+        return true;
+    }
 
     TCGv_i64 dest = dest_fpr(ctx, a->rd);
     TCGv src = get_gpr(ctx, a->rs1, EXT_ZERO);
@@ -523,6 +609,10 @@ static bool trans_fcvt_l_d(DisasContext *ctx, arg_fcvt_l_d *a)
     REQUIRE_FPU;
     REQUIRE_ZDINX_OR_D(ctx);
     REQUIRE_EVEN(ctx, a->rs1);
+    if (rcg_x_f(ctx, RCG_RM_ALL(RCG_G_FCVT_L_D, a->rm), a->rm, a->rd, a->rs1,
+               a->rs1)) {
+        return true;
+    }
 
     TCGv dest = dest_gpr(ctx, a->rd);
     TCGv_i64 src1 = get_fpr_d(ctx, a->rs1);
@@ -539,6 +629,10 @@ static bool trans_fcvt_lu_d(DisasContext *ctx, arg_fcvt_lu_d *a)
     REQUIRE_FPU;
     REQUIRE_ZDINX_OR_D(ctx);
     REQUIRE_EVEN(ctx, a->rs1);
+    if (rcg_x_f(ctx, RCG_RM_ALL(RCG_G_FCVT_LU_D, a->rm), a->rm, a->rd, a->rs1,
+               a->rs1)) {
+        return true;
+    }
 
     TCGv dest = dest_gpr(ctx, a->rd);
     TCGv_i64 src1 = get_fpr_d(ctx, a->rs1);
@@ -554,6 +648,9 @@ static bool trans_fmv_x_d(DisasContext *ctx, arg_fmv_x_d *a)
     REQUIRE_64BIT(ctx);
     REQUIRE_FPU;
     REQUIRE_EXT(ctx, RVD);
+    if (rcg_x_f(ctx, RCG_G_MV, -1, a->rd, a->rs1, a->rs1)) {
+        return true;
+    }
 
 #ifdef TARGET_RISCV64
     gen_set_gpr(ctx, a->rd, cpu_fpr[a->rs1]);
@@ -569,6 +666,9 @@ static bool trans_fcvt_d_l(DisasContext *ctx, arg_fcvt_d_l *a)
     REQUIRE_FPU;
     REQUIRE_ZDINX_OR_D(ctx);
     REQUIRE_EVEN(ctx, a->rd);
+    if (rcg_f_x(ctx, RCG_RM(RCG_G_FCVT_D_L, a->rm), a->rm, a->rd, a->rs1)) {
+        return true;
+    }
 
     TCGv_i64 dest = dest_fpr(ctx, a->rd);
     TCGv src = get_gpr(ctx, a->rs1, EXT_SIGN);
@@ -587,6 +687,9 @@ static bool trans_fcvt_d_lu(DisasContext *ctx, arg_fcvt_d_lu *a)
     REQUIRE_FPU;
     REQUIRE_ZDINX_OR_D(ctx);
     REQUIRE_EVEN(ctx, a->rd);
+    if (rcg_f_x(ctx, RCG_RM(RCG_G_FCVT_D_LU, a->rm), a->rm, a->rd, a->rs1)) {
+        return true;
+    }
 
     TCGv_i64 dest = dest_fpr(ctx, a->rd);
     TCGv src = get_gpr(ctx, a->rs1, EXT_ZERO);
@@ -604,6 +707,9 @@ static bool trans_fmv_d_x(DisasContext *ctx, arg_fmv_d_x *a)
     REQUIRE_64BIT(ctx);
     REQUIRE_FPU;
     REQUIRE_EXT(ctx, RVD);
+    if (rcg_f_x(ctx, RCG_G_MV, -1, a->rd, a->rs1)) {
+        return true;
+    }
 
 #ifdef TARGET_RISCV64
     tcg_gen_mov_tl(cpu_fpr[a->rd], get_gpr(ctx, a->rs1, EXT_NONE));
