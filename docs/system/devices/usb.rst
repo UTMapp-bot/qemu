@@ -176,6 +176,10 @@ option or the ``device_add`` monitor command. Available devices are:
 
 ``usb-kbd``
    Standard USB keyboard. Will override the PS/2 keyboard (if present).
+   ``apple-layout=ansi`` (or ``iso``, ``jis``) gives it the USB ID of an Apple
+   keyboard of that shape. Mac OS X from 10.5 on then does not ask the user to
+   identify it, but takes F1 to F12 for the keys with symbols of that keyboard.
+   Mac OS X 10.4 does not know these keyboards.
 
 ``usb-serial,chardev=id``
    Serial converter. This emulates an FTDI FT232BM chip connected to
