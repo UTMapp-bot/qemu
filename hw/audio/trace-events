@@ -62,3 +62,12 @@ virtio_snd_handle_event(void) "event queue callback called"
 virtio_snd_pcm_stream_flush(uint32_t stream) "flushing stream %"PRIu32
 virtio_snd_handle_tx_xfer(void) "tx queue callback called"
 virtio_snd_handle_rx_xfer(void) "rx queue callback called"
+
+# k2_i2s.c
+k2_fcr_write(uint64_t addr, uint64_t val) "addr 0x%"PRIx64" val 0x%08"PRIx64
+k2_i2s_read(uint64_t addr, uint32_t val) "addr 0x%"PRIx64" val 0x%08x"
+k2_i2s_write(uint64_t addr, uint64_t val) "addr 0x%"PRIx64" val 0x%08"PRIx64
+k2_i2s_tx(uint64_t addr, int len, uint32_t rate) "addr 0x%"PRIx64" len %d rate %u"
+
+# tas3004.c
+tas3004_write(uint8_t reg, uint8_t pos, uint8_t val) "reg 0x%02x byte %u val 0x%02x"

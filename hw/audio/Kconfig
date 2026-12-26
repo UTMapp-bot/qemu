@@ -54,3 +54,7 @@ config VIRTIO_SND
 
 config SCREAMER
     bool
+
+config K2_I2S
+    bool
+    select I2C
