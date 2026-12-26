@@ -34,7 +34,6 @@
 
 #define CODE_WORDS          (CODE_BYTES / 4)
 #define FIRST_WORD          (STUBS_BYTES / 4)
-#define INSN_NOP            0xd503201f
 
 #define TICKS_TO_NS(t)      ((t) * 125 / 3)
 #define NS_TO_TICKS(n)      ((n) * 3 / 125)

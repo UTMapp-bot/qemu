@@ -963,7 +963,7 @@ static void local_page_add(uint64_t va)
             return;
         }
     }
-    if (cpu->local_count == 64) {
+    if (cpu->local_count == LOCAL_PAGES) {
         cpu->local_overflows++;
         kernel_tree_flush();
         mmu_activate();
@@ -1243,6 +1243,8 @@ void mmu_activate(void)
     SpacePair *pair = pair_get(cpu->s.cr3);
     Space *space = cpu->s.cpl == 3 ? &pair->user : &pair->kernel;
     CodeMap *map = space_map(space);
+    uint64_t *window;
+    bool changed = false;
 
     if (cpu->map != map) {
         if (cpu->map) {
@@ -1259,8 +1261,11 @@ void mmu_activate(void)
         map_clear(map);
     }
     map_mode_check(map);
-    root_of(space, false)[HVDBT_WINDOW >> 39] =
-        to_ipa(map_memory(map, 0)) | A_VALID | A_TABLE;
+    window = &root_of(space, false)[HVDBT_WINDOW >> 39];
+    if (*window != (to_ipa(map_memory(map, 0)) | A_VALID | A_TABLE)) {
+        *window = to_ipa(map_memory(map, 0)) | A_VALID | A_TABLE;
+        changed = true;
+    }
     if (space->stale) {
         space_revalidate(space);
     }
@@ -1269,8 +1274,15 @@ void mmu_activate(void)
     }
     if (!space->asid) {
         space->asid = asid_new();
+        changed = true;
     }
-    dsb_ishst();
+    if (changed) {
+        /*
+         * Not always, as it waits for all earlier writes of the guest, too.
+         * What only adds entries needs none: the next fault finds them.
+         */
+        dsb_ishst();
+    }
     WRITE_SYSREG(ttbr1_el1, empty);
     isb();
     WRITE_SYSREG(ttbr0_el1, to_ipa(root_of(space, false)) |
@@ -1301,12 +1313,30 @@ static void pair_flush(SpacePair *pair)
     }
 }
 
-/* Pages of the kernel's half that belong to the address space */
+/* Whether an entry for a page that is not global is right for this CR3 */
+static bool local_page_valid(uint64_t va, uint32_t index)
+{
+    uint64_t key = leaf_meta[index / 512].key;
+    Walk w;
+
+    return !(key & KEY_LARGE) && mmu_walk_upper(va, &w) &&
+           leaf_key(&cpu->pairs[0].kernel, true, &w) == key &&
+           entry_matches(READ_ONCE(*leaf_entry(index)),
+                         READ_ONCE(((uint64_t *)RAM(w.entry_gpa))[index % 512]),
+                         key & ~KEY_GLOBAL);
+}
+
+/*
+ * After a change of CR3, or a flush: pages of the kernel's half that are not
+ * global.  If there are only a few most of them are the same as before, and it
+ * takes less time to look than to have them fault again.
+ */
 static void local_pages_flush(void)
 {
+    uint32_t count = cpu->local_count, kept = 0;
     bool any = false;
 
-    for (uint32_t i = 0; i < cpu->local_count; i++) {
+    for (uint32_t i = 0; i < count; i++) {
         uint64_t va = cpu->local_page[i];
         uint64_t *slot = leaf_slot(&cpu->pairs[0].kernel, va);
         uint32_t index;
@@ -1315,17 +1345,22 @@ static void local_pages_flush(void)
             continue;
         }
         index = leaf_number(*slot) * 512 + (va >> 12 & 511);
-        if (READ_ONCE(*leaf_entry(index))) {
-            entry_remove(index);
-            dsb_ishst();
-            tlbi_page(va);
-            any = true;
+        if (!READ_ONCE(*leaf_entry(index))) {
+            continue;
         }
+        if (count <= LOCAL_PAGES_KEPT && local_page_valid(va, index)) {
+            cpu->local_page[kept++] = va;
+            continue;
+        }
+        entry_remove(index);
+        dsb_ishst();
+        tlbi_page(va);
+        any = true;
     }
-    if (cpu->local_count) {
+    if (count) {
         /* Tables which are not linked now can have some, too. */
         cpu->kernel_flushed = ++cpu->epoch;
-        cpu->local_count = 0;
+        cpu->local_count = kept;
     }
     if (any) {
         dsb_ish();
@@ -1344,15 +1379,15 @@ void mmu_write_cr3(uint64_t v)
     bool keep = (cpu->s.cr4 & CR4_PCIDE) && (v & CR3_NOFLUSH);
     uint64_t cr3 = v & ~CR3_NOFLUSH;
 
-    if (cr3 != cpu->s.cr3 || !keep) {
+    bool same = cr3 == cpu->s.cr3;
+
+    cpu->s.cr3 = cr3;
+    if (!keep && (cpu->s.cr4 & CR4_PCIDE)) {
+        mmu_flush_pcid(cr3 & 0xfff);
+    } else if (!keep || !same) {
         local_pages_flush();
         maps_check_shared();
-    }
-    cpu->s.cr3 = cr3;
-    if (!keep) {
-        if (cpu->s.cr4 & CR4_PCIDE) {
-            mmu_flush_pcid(cr3 & 0xfff);
-        } else {
+        if (!keep) {
             /* Others are flushed when they get into CR3 again. */
             pair_flush(pair_get(cr3));
         }

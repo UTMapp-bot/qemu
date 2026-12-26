@@ -161,7 +161,8 @@ entries with what the guest's page tables have now, removes those that differ,
 and keeps the rest and the ASID.  Otherwise it empties the space.
 
 Entries for pages with the global bit are in one tree for all kernel spaces of
-the vCPU.  Pages without it can be in there, too, until the next CR3 write.  A
+the vCPU.  Pages without it can be in there, too.  After a CR3 write they are
+compared with the new page tables if they are few, and removed otherwise.  A
 kernel that has more than a few of these does not share anything between address
 spaces (page table isolation), and then each kernel space has its own tree.
 

@@ -491,20 +491,21 @@ void do_syscall(void)
 
 void do_sysret(void)
 {
-    uint64_t here = rip_here(), rip = cpu->s.x[1], rflags = cpu->s.x[11];
+    /* rip_here() takes a while, so it is only used for errors. */
+    uint64_t rip = cpu->s.x[1], rflags = cpu->s.x[11];
     bool op64 = cpu->s.x[R_S0] & 1;
     uint16_t base = cpu->s.star >> 48;
 
     if (!(cpu->s.efer & EFER_SCE)) {
-        raise(EXC_UD, here);
+        raise(EXC_UD, rip_here());
         return;
     }
     if (cpu->s.cpl || (op64 && !canonical(rip))) {
-        raise_error(EXC_GP, 0, here);
+        raise_error(EXC_GP, 0, rip_here());
         return;
     }
     if ((!op64 && hvdbt_segments_bad(cpu->s.seg_bad, 3)) || (rflags & FL_TF)) {
-        fall_back(here, rflags);
+        fall_back(rip_here(), rflags);
     }
     selectors_set((base + (op64 ? 16 : 0)) | 3, (base + 8) | 3);
     rflags_set((rflags & 0x3c7fd7) | FL_FIXED);
