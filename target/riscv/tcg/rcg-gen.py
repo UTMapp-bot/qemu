@@ -24,6 +24,7 @@ The options are those of every target's generator (see rcg.py).
 
 import functools
 import os
+import random
 import sys
 
 # The source tree's root, three levels above this file.
@@ -785,6 +786,342 @@ class RISCV(rcg.Target):
         for name, pairs in self.pairs().items():
             self.write_pair_table(pairs, out, name)
 
+
+#
+# The cases of the tests in tests/tcg/riscv64/system: each is a kind, for how
+# the test sets its operands, which are a1, a2 and fa1, fa2, fa3, and the
+# instructions.
+#
+
+
+def mnemonic(name):
+    """ The assembler's name of an instruction whose name here is name. """
+    return name.replace("_", ".")
+
+
+def int_insns():
+    """ Every integer instruction with its operands to be filled in, and how
+    many registers it reads. """
+    for name in RR:
+        yield mnemonic(name) + " {d}, {n}, {m}", 2
+    small = (0, 1, -1, 255, 2047, -2048)
+    for name, imms in {
+            **dict.fromkeys(("addi", "andi", "ori", "xori", "slti", "sltiu",
+                             "addiw"), small),
+            **dict.fromkeys(("slli", "srli", "srai", "rori", "slli_uw",
+                             "bexti", "bseti", "bclri", "binvi"),
+                            (0, 1, 31, 32, 33, 63)),
+            **dict.fromkeys(("slliw", "srliw", "sraiw", "roriw"),
+                            (0, 1, 15, 31))}.items():
+        for imm in imms:
+            yield f"{mnemonic(name)} {{d}}, {{n}}, {imm}", 1
+    for name in ("clz", "clzw", "ctz", "ctzw", "cpop", "cpopw", "sext.b",
+                 "sext.h", "zext.h", "rev8", "orc.b", "mv", "sext.w"):
+        yield name + " {d}, {n}", 1
+
+
+def int_cases():
+    for insn, count in int_insns():
+        for d, s1, s2 in (("a0", "a1", "a2"), ("a1", "a1", "a2"),
+                          ("a2", "a1", "a2"), ("a0", "a1", "a1"),
+                          ("a0", "zero", "a2"), ("a0", "a1", "zero"),
+                          ("zero", "a1", "a2")):
+            if count == 2 or s2 == "a2":
+                yield "INT", insn.format(d=d, n=s1, m=s2)
+    # Constants, and what an ADDI after one makes of it
+    for insn in ("lui a0, 0x12345", "lui a0, 0x80000", "li a0, -5",
+                 "auipc a0, 0", "auipc a0, 0xfffff", "li a0, 1"):
+        yield "INT", insn
+        for more in ("addi a0, a0, -1", "addiw a0, a0, -1",
+                     "addiw a0, a0, 2047", "addi a2, a0, 5",
+                     "addi a0, a0, 3; addi a0, a0, 3", "addiw a0, a0, 0",
+                     "nop; addi a0, a0, 7"):
+            yield "INT", f"{insn}; {more}"
+
+
+def branch_cases():
+    """ Branches and jumps, each with both ways in its page, and with one in
+    another. """
+    after = "addi a3, a3, 1; 1: addi a4, a4, 3"
+    pairs = ("a1, a2", "a1, zero", "zero, a2", "a1, a1")
+    insns = [f"{name} {regs}, 1f; {after}"
+             for name in BRANCHES for regs in pairs]
+    for first, branch in BRANCH_PAIRS:
+        for d in "a1", "a5":
+            insn = {"addi": f"addi {d}, a1, 1", "andi": f"andi {d}, a1, 0x88",
+                    "sb": "sb a1, 0(a3)"}[first]
+            both = "" if branch in BRANCHES_ZERO else ", a2"
+            insns.append(f"{insn}; {branch} {d}{both}, 1f; {after}")
+    insns += [
+        f"j 1f; {after}", f"jal a0, 1f; {after}",
+        # Indirect ones, to an even and an odd address and with an offset
+        f"la a5, 1f; jr a5; {after}", f"la a5, 1f; jalr a0, 0(a5); {after}",
+        f"la a5, 1f; jr 1(a5); {after}", f"la a5, 1f; jalr a5, 0(a5); {after}",
+        f"la a5, 1f - 1000; jalr a0, 1000(a5); {after}",
+        # A target that depends on the operands
+        "la a5, 1f; andi a6, a1, 4; add a5, a5, a6; jr a5; "
+        "1: addi a3, a3, 1; addi a4, a4, 3",
+        # AUIPC and JALR, as a call is
+        f"auipc a0, 0; jalr a0, 12(a0); {after}",
+        f"auipc a0, 0; jalr a6, 12(a0); {after}",
+    ]
+    for insn in insns:
+        yield "BRANCH", insn
+        # The target is the first instruction of a page.
+        size = 4 * (insn.split("1: ")[0].count(";") + insn.count("la "))
+        yield "BRANCH", f".space {4096 - size}; {insn}"
+    # With Zicfilp, which these turn on with mseccfg.MLPE for good, an indirect
+    # jump must go to an LPAD, if it is through other registers than ra, t0, t2.
+    for insn in ("la a5, 1f; jr a5", "auipc a5, 0; jalr a0, 12(a5)",
+                 "auipc a5, 0; jalr a5, 12(a5)", "auipc t0, 0; jalr a0, 12(t0)",
+                 "auipc t2, 0; jalr a0, 12(t2)"):
+        for target in ("addi a3, a3, 1", "lpad 0", "lpad 1"):
+            yield "BRANCH", (f"csrs 0x747, t5; {insn}; addi a4, a4, 1; "
+                             f"1: {target.replace('lpad', 'auipc zero,')}; "
+                             "addi a4, a4, 3")
+
+
+def fp_insns():
+    """ Every floating-point instruction, and whether it rounds. """
+    for fmt in FORMATS:
+        for op, (_, count, _) in ARITH.items():
+            yield (f"{op}.{fmt} fa0, " +
+                   ", ".join(("fa1", "fa2", "fa3")[:count]), True)
+        for op in COMPARE:
+            yield f"{op}.{fmt} a0, fa1, fa2", False
+        for op in (*MINMAX, *SIGNS):
+            yield f"{op}.{fmt} fa0, fa1, fa2", False
+        for op in SIGNS:
+            yield f"{op}.{fmt} fa0, fa1, fa1", False
+        yield f"fclass.{fmt} a0, fa1", False
+        for to in TO_INT:
+            yield f"fcvt.{to}.{fmt} a0, fa1", True
+            yield f"fcvt.{fmt}.{to} fa0, a1", True
+    yield "fcvt.s.d fa0, fa1", True
+    yield "fcvt.d.s fa0, fa1", True
+    for insn in ("fmv.x.w a0, fa1", "fmv.w.x fa0, a1", "fmv.x.d a0, fa1",
+                 "fmv.d.x fa0, a1"):
+        yield insn, False
+
+
+def fp_cases():
+    for insn, rounds in fp_insns():
+        single = ".s" in insn.split()[0] and not insn.startswith("fcvt.s.d")
+        kind = "F32" if single else "F64"
+        if not rounds:
+            yield kind, insn
+            continue
+        for rm in ROUNDING:
+            # An exact conversion's rounding mode is in no assembler's syntax.
+            if insn.startswith(("fcvt.d.w", "fcvt.d.s")):
+                case = exact_insn(insn, rm)
+            else:
+                case = f"{insn}, {rm}"
+            yield kind + "_DYN" * (rm == "dyn"), case
+    # Destinations that are operands
+    for insn in ("fadd.d fa1, fa1, fa2", "fmadd.d fa3, fa1, fa2, fa3",
+                 "fmul.s fa2, fa1, fa2", "fcvt.w.d zero, fa1, rtz"):
+        yield "F32" if ".s" in insn else "F64", insn
+    # Two rounding modes in one TB, of which TCG keeps track
+    yield "F64_DYN", ("fcvt.w.d a0, fa1, rtz; fadd.d fa0, fa1, fa2; "
+                      "fclass.d a2, fa0; fdiv.d fa0, fa1, fa2, rtz; "
+                      "fcvt.l.d a4, fa1, rtz; fsub.d fa3, fa1, fa2, rup; "
+                      "fadd.d fa4, fa1, fa2")
+    # The same with an operand that is not boxed in between
+    for rm in ROUNDING:
+        yield "F64_DYN" if rm == "dyn" else "F64", (
+            f"fdiv.d fa0, fa2, fa3, {rm}; {exact_insn('fcvt.d.s fa0', rm)}; "
+            f"fdiv.d fa4, fa2, fa3, {rm}; fdiv.d fa5, fa2, fa3")
+    # mstatus.FS from Initial to Dirty, also where the next TB is another
+    for insn in ("fadd.d fa0, fa1, fa2", "fld fa0, 0(a3)", "fmv.d fa0, fa1",
+                 "fsgnj.s fa0, fa1, fa2", "fcvt.d.w fa0, a1", "fmv.x.d a0, fa1",
+                 "fmv.d.x fa0, a1", "fsd fa1, 0(a3)", "flw fa0, 0(a3)"):
+        yield "F64", f"csrc mstatus, t6; {insn}; csrr a7, mstatus"
+        yield "F64", (f"csrc mstatus, t6; {insn}; la a5, 1f; jr a5; 1: "
+                      "fadd.d fa2, fa2, fa3; csrr a7, mstatus")
+
+
+def exact_insn(insn, rm):
+    """ FCVT.D.W, FCVT.D.WU or FCVT.D.S with a rounding mode, as a number. """
+    name = insn.split()[0]
+    funct7, rs2 = {"fcvt.d.w": (0x69, 0), "fcvt.d.wu": (0x69, 1),
+                   "fcvt.d.s": (0x21, 0)}[name]
+    source = 11  # a1 or fa1; and fa0
+    word = funct7 << 25 | rs2 << 20 | source << 15 | 10 << 7 | 0x53
+    return f".4byte {word:#x} | {ROUNDING[rm][0]} << 12 # {name}"
+
+
+def memory_insns():
+    """ Every load and store, at an offset from a3, with its size and whether
+    it is a store. """
+    for name, (width, _) in LOADS.items():
+        yield name, "fa0" if name == "flw" else "a0", width // 8, False
+    yield "fld", "fa0", 8, False
+    for name, width in STORES.items():
+        yield name, "a1", width // 8, True
+    yield "fsw", "fa1", 4, True
+    yield "fsd", "fa1", 8, True
+
+
+def memory_cases():
+    for name, reg, size, store in memory_insns():
+        for ofs in (0, 5, -8, 2047):
+            yield "MEM", f"{name} {reg}, {ofs}(a3)"
+        if store:
+            yield "MEM", f"{name} {'f' * (reg[0] == 'f')}a3, 0(a3)"
+            if reg == "a1":
+                yield "MEM", f"{name} zero, 8(a3)"
+        elif reg == "a0":
+            yield "MEM", f"{name} a3, 0(a3)"
+            yield "MEM", f"{name} zero, 0(a3)"
+    for _, insns in two_cases():
+        yield "MEM", insns
+
+
+def two_cases():
+    """ Two accesses in a row, of which one gadget may do both. """
+    for regs in (("ld", "a0", "a1"), ("ld", "a0", "a0"), ("ld", "a3", "a0"),
+                 ("ld", "a0", "a3"), ("ld", "zero", "a0"), ("ld", "a0", "zero"),
+                 ("sd", "a1", "a2"), ("sd", "a3", "a1"), ("sd", "a1", "zero"),
+                 ("fld", "fa0", "fa1"), ("fsd", "fa1", "fa2")):
+        op, first, second = regs
+        for one, two in ((0, 8), (8, 0), (0, 0), (0, 16), (3, 11)):
+            yield (op, f"{op} {first}, {one}(a3); {op} {second}, {two}(a3)")
+    for insn in ("ld a0, 0(a3); sd a0, 8(a3)", "sd a1, 0(a3); ld a0, 8(a3)",
+                 "sd a1, 0(a3); ld a0, 0(a3)", "ld a0, 0(a3); ld a2, 0(a4)",
+                 "ld a0, 0(a3); ld a2, 8(a3); ld a4, 16(a3); ld a5, 24(a3)",
+                 "sd a1, 24(a3); sd a2, 16(a3); sd a1, 8(a3); sd a3, 0(a3)",
+                 "addi a0, a1, 1; sd a0, 0(a3)", "addi a3, a3, 1; sd a3, 0(a3)",
+                 "addi a0, a1, 1; sb a0, 0(a3)", "ld a0, 0(a3); addi a3, a3, 8",
+                 "ld a3, 0(a3); addi a3, a3, 8", "sd a1, 0(a3); addi a3, a3, 8",
+                 "add a3, a3, a4; ld a0, 0(a3)",
+                 "add a3, a3, a4; lbu a0, 0(a3)",
+                 "lbu a0, 0(a3); add a0, a0, a1",
+                 "lbu a0, 0(a3); lbu a2, 1(a3)",
+                 "lbu a3, 0(a3); add a0, a3, a1",
+                 "sb a1, 0(a3); bne a1, a2, 1f; addi a4, a4, 1; 1:"):
+        yield "sd" if "sd" in insn or "sb" in insn else "ld", insn
+
+
+def pair_cases():
+    """ The pairs of PAIRS, with nothing in common, and with the second reading
+    or writing what the first wrote. """
+    def insn(name, d, n, m):
+        if name in LOADS:
+            return f"{name} {d}, 0({'a5' if n == 'a5' else 'a3'})"
+        if name in STORES:
+            return f"{name} {n}, 0(a3)"
+        operands = ([d, n, m] if name in RR else [d, n] if name in RX else
+                    [d, n, "7"])
+        return f"{mnemonic(name)} {', '.join(operands)}"
+
+    for first, second in PAIRS:
+        for one, two in ((("a0", "a1", "a2"), ("a4", "a2", "a1")),
+                         (("a5", "a1", "a2"), ("a4", "a5", "a5")),
+                         (("a5", "a1", "a2"), ("a5", "a1", "a5")),
+                         (("a1", "a1", "a1"), ("a1", "a1", "a1"))):
+            before = ""
+            if second in LOADS and two[1] == "a5":
+                # An address for the second
+                before, one = "li a2, 8; ", (one[0], "a3", "a2")
+            yield "INT", (before + insn(first, *one) + "; " +
+                          insn(second, *two))
+
+
+def fault_cases():
+    """ Each is with the size of the memory it accesses, whether it stores, and
+    whether it is one instruction. """
+    for name, reg, size, store in memory_insns():
+        yield f"{size}, {str(store).lower()}, true", f"{name} {reg}, 0(a3)"
+        if reg == "a0":
+            yield f"{size}, false, true", f"{name} a3, 0(a3)"
+    for op, insns in two_cases():
+        yield f"32, {str('s' in op).lower()}, false", insns
+
+
+def program_cases():
+    """ Random programs, whose instructions read what others wrote. """
+    rng = random.Random(1)
+    ints = list(int_insns())
+    fps = [insn for insn, _ in fp_insns()]
+    regs = ["a0", "a1", "a2", "a4", "a5", "s2", "s3", "zero"]
+
+    def fill(insn):
+        return insn.format(d=rng.choice(regs), n=rng.choice(regs),
+                           m=rng.choice(regs))
+
+    for _ in range(400):
+        lines = []
+        for _ in range(rng.randrange(5, 40)):
+            what = rng.random()
+            if what < 0.55:
+                insn, _ = rng.choice(ints)
+                lines.append(fill(insn))
+            elif what < 0.65:
+                d = rng.choice(regs[:-1])
+                lines.append(f"lui {d}, {rng.randrange(1 << 20)}")
+                lines.append(f"addi {rng.choice(regs[:-1])}, {d}, "
+                             f"{rng.randrange(-2048, 2048)}")
+            elif what < 0.8:
+                name, reg, _, store = rng.choice(list(memory_insns()))
+                if reg[0] == "a":
+                    reg = rng.choice(regs)
+                # An address within the memory: a3 keeps its start.
+                lines.append(f"andi a7, {rng.choice(regs)}, 0x7f")
+                lines.append("add a7, a7, a3")
+                lines.append(f"{name} {reg}, {rng.randrange(-32, 32)}(a7)")
+            elif what < 0.9:
+                insn = rng.choice(fps)
+                for old in ("fa3", "fa2", "fa1"):
+                    insn = insn.replace(old, rng.choice(("fa0", "fa1", "fa2",
+                                                         "fa3")))
+                lines.append(insn)
+            else:
+                # Over the next instructions
+                lines.append(f"{rng.choice(list(BRANCHES))} "
+                             f"{rng.choice(regs)}, {rng.choice(regs)}, 1f")
+                insn, _ = rng.choice(ints)
+                lines.append(fill(insn))
+                lines.append("1:")
+        yield "PROGRAM", "; ".join(lines)
+
+
+def write_cases(cases, out, rvc=False):
+    def macros(case, name):
+        # The test itself is built for any RV64GC.
+        lines = [f"extern const char {name}[];",
+                 'asm("    .text\\n"',
+                 '    "    .option push\\n"',
+                 '    "    .option arch, +zba, +zbb, +zbs, +zicond\\n"']
+        if not rvc:
+            lines.append('    "    .option norvc\\n"')
+        if ".space" in case[1]:
+            lines.append('    "    .balign 4096\\n"')
+        insns = case[1].split("; ")
+        if insns[0].startswith(".space"):
+            lines.append(f'    "    {insns.pop(0)}\\n"')
+        lines.append(f'    "    .balign 4\\n{name}:\\n"')
+        lines += [f'    "    {insn}\\n"' for insn in insns]
+        return [*lines, '    "    j rcg_leave\\n"',
+                '    "    .option pop\\n");']
+
+    rcg.write_cases(cases, out, "rcg_case_", macros,
+                    lambda case, name: f'"{case[1][:60]}", {name}, {case[0]}')
+
+
+def insn_cases():
+    yield from int_cases()
+    yield from pair_cases()
+    yield from fp_cases()
+    yield from memory_cases()
+
+
+RISCV.tests = {
+    "insns": lambda out: write_cases(insn_cases(), out),
+    "branches": lambda out: write_cases(branch_cases(), out),
+    "programs": lambda out: write_cases(program_cases(), out, rvc=True),
+    "faults": lambda out: write_cases(fault_cases(), out),
+}
 
 if __name__ == "__main__":
     rcg.main(RISCV(), __doc__)
