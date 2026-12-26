@@ -140,31 +140,58 @@ static inline void rcg_map(int i, int how)
 
 #else
 
+#ifdef RCG_POWERMAC_G5
+
+/* A 32-bit program for a 64-bit CPU: its AGP bus has the same two devices. */
+#define RCG_IO          0xf0000000
+#define RCG_PCI_ADDR    0xf0800000
+#define RCG_PCI_DATA    0xf0c00000
+#define RCG_MMIO        0x91000000
+#define RCG_SERIAL      0x1000
+
+#else
+
+#define RCG_IO          0x80000000
+#define RCG_PCI_ADDR    0x80000cf8
+#define RCG_PCI_DATA    0x80000cfc
+#define RCG_MMIO        0xc1000000
+#define RCG_SERIAL      0x3f8
+
+#endif
+
 /* The ISA bus's ports: a serial port at 0x3f8, and the machine's own. */
 static inline void rcg_outb(ulong port, uint8_t v)
 {
-    asm volatile("stbx %0, 0, %1; eieio" : : "r"(v), "r"(0x80000000 + port));
+    asm volatile("stbx %0, 0, %1; eieio" : : "r"(v), "r"(RCG_IO + port));
+}
+
+static inline void rcg_pci_config(int slot, int reg, uint32_t v)
+{
+    /* On bus 0 */
+    asm volatile("stwbrx %0, 0, %1; eieio; stwbrx %2, 0, %3; eieio"
+                 : : "r"(1u << 31 | slot << 11 | reg), "r"(RCG_PCI_ADDR),
+                     "r"(v), "r"(RCG_PCI_DATA));
 }
 
 static inline void rcg_putc(char c)
 {
-    rcg_outb(0x3f8, c);
-}
-
-static inline void rcg_pci_config(int reg, uint32_t v)
-{
-    /* Slot 4 of bus 0 */
-    asm volatile("stwbrx %0, 0, %1; eieio; stwbrx %2, 0, %3; eieio"
-                 : : "r"(1u << 31 | 4 << 11 | reg), "r"(0x80000cf8),
-                     "r"(v), "r"(0x80000cfc));
+#ifdef RCG_POWERMAC_G5
+    rcg_pci_config(5, 0x10, RCG_SERIAL);        /* BAR 0 */
+    rcg_pci_config(5, 4, 1);                    /* I/O accesses on */
+#endif
+    rcg_outb(RCG_SERIAL, c);
 }
 
 /* A pvpanic device ends QEMU: with -action panic=exit-failure if it panics. */
 static inline void __attribute__((noreturn)) rcg_exit(bool ok)
 {
-    rcg_pci_config(0x10, 0x01000000);           /* BAR 0 */
-    rcg_pci_config(4, 2);                       /* memory accesses on */
-    *(volatile uint8_t *)0xc1000000 = ok ? 4 : 1;
+#ifdef RCG_POWERMAC_G5
+    rcg_pci_config(4, 0x10, RCG_MMIO);          /* BAR 0 */
+#else
+    rcg_pci_config(4, 0x10, RCG_MMIO - 0xc0000000);
+#endif
+    rcg_pci_config(4, 4, 2);                    /* memory accesses on */
+    *(volatile uint8_t *)RCG_MMIO = ok ? 4 : 1;
     asm volatile("eieio");
     for (;;) {
     }
