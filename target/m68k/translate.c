@@ -1400,7 +1400,7 @@ static void gen_jmp_tb(DisasContext *s, int n, target_ulong dest,
         tcg_gen_exit_tb(s->base.tb, n);
     } else {
         gen_jmp_im(s, dest);
-        tcg_gen_exit_tb(NULL, 0);
+        tcg_gen_lookup_and_goto_ptr();
     }
     s->base.is_jmp = DISAS_NORETURN;
 }
