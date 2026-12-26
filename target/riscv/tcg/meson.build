@@ -27,4 +27,14 @@ riscv_system_ss.add(files(
   'th_csr.c',
 ))
 
-
+# RCG's gadgets for TCTI, and rcg-table.c.inc, the table rcg.c.inc picks them
+# from. The files must match RISCV.files in rcg-gen.py.
+if get_option('tcg_threaded_interpreter')
+  riscv_ss.add(when: 'TARGET_RISCV64', if_true:
+    custom_target('rcg-gadgets-riscv',
+                  output: ['rcg-table.c.inc', 'rcg_gadgets_int.c',
+                           'rcg_gadgets_mem.c'],
+                  input: files('rcg-gen.py'),
+                  depend_files: rcg_modules,
+                  command: [python, '@INPUT@', '--gadgets', '@OUTDIR@']))
+endif

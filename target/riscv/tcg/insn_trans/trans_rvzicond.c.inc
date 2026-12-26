@@ -44,12 +44,14 @@ static bool trans_czero_eqz(DisasContext *ctx, arg_r *a)
 {
     REQUIRE_ZICOND(ctx);
 
-    return gen_logic(ctx, a, gen_czero_eqz);
+    return rcg_rr(ctx, RCG_G_CZERO_EQZ, a) ||
+           gen_logic(ctx, a, gen_czero_eqz);
 }
 
 static bool trans_czero_nez(DisasContext *ctx, arg_r *a)
 {
     REQUIRE_ZICOND(ctx);
 
-    return gen_logic(ctx, a, gen_czero_nez);
+    return rcg_rr(ctx, RCG_G_CZERO_NEZ, a) ||
+           gen_logic(ctx, a, gen_czero_nez);
 }
