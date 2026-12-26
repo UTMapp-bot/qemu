@@ -1069,6 +1069,7 @@ static XHCIStreamContext *xhci_find_stream(XHCIEPContext *epctx,
         sctx->sct = sct;
         base = xhci_addr64(ctx[0] & ~0xf, ctx[1]);
         xhci_ring_init(epctx->xhci, &sctx->ring, base);
+        sctx->ring.ccs = ctx[0] & 1;
     }
     return sctx;
 }
@@ -1076,7 +1077,6 @@ static XHCIStreamContext *xhci_find_stream(XHCIEPContext *epctx,
 static void xhci_set_ep_state(XHCIState *xhci, XHCIEPContext *epctx,
                               XHCIStreamContext *sctx, uint32_t state)
 {
-    XHCIRing *ring = NULL;
     uint32_t ctx[5];
     uint32_t ctx2[2];
 
@@ -1086,8 +1086,8 @@ static void xhci_set_ep_state(XHCIState *xhci, XHCIEPContext *epctx,
 
     /* update ring dequeue ptr */
     if (epctx->nr_pstreams) {
+        /* That of the endpoint points to the stream contexts, and stays. */
         if (sctx != NULL) {
-            ring = &sctx->ring;
             xhci_dma_read_u32s(xhci, sctx->pctx, ctx2, sizeof(ctx2));
             ctx2[0] &= 0xe;
             ctx2[0] |= sctx->ring.dequeue | sctx->ring.ccs;
@@ -1095,11 +1095,8 @@ static void xhci_set_ep_state(XHCIState *xhci, XHCIEPContext *epctx,
             xhci_dma_write_u32s(xhci, sctx->pctx, ctx2, sizeof(ctx2));
         }
     } else {
-        ring = &epctx->ring;
-    }
-    if (ring) {
-        ctx[2] = ring->dequeue | ring->ccs;
-        ctx[3] = (ring->dequeue >> 16) >> 16;
+        ctx[2] = epctx->ring.dequeue | epctx->ring.ccs;
+        ctx[3] = (epctx->ring.dequeue >> 16) >> 16;
 
         DPRINTF("xhci: set epctx: " DMA_ADDR_FMT " state=%d dequeue=%08x%08x\n",
                 epctx->pctx, state, ctx[3], ctx[2]);
