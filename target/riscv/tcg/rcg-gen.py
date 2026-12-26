@@ -34,7 +34,8 @@ SRC = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "..")
 sys.dont_write_bytecode = True
 sys.path.insert(0, os.path.join(SRC, "tcg", "aarch64-tcti"))
 import rcg  # noqa: E402
-from rcg import A, ADDR, B, R, T, w  # noqa: E402
+import tcti_memory  # noqa: E402
+from rcg import A, ADDR, B, OUT, R, T, w  # noqa: E402
 
 WR = w(R)
 
@@ -217,6 +218,26 @@ ROUNDING = {"rne": (0, "n"), "rtz": (1, "z"), "rdn": (2, "m"), "rup": (3, "p"),
 
 TO_INT = ("w", "wu", "l", "lu")
 
+# Neighbors that one gadget runs together: those that are most often run in
+# Linux guests, by a compiler, a compressor, Python and short processes.
+PAIRS = (
+    ("mv", "mv"), ("add", "add"), ("slli", "srli"), ("slli", "add"),
+    ("add", "lbu"), ("lbu", "add"), ("addi", "sd"), ("addi", "sb"),
+    ("ld", "addi"), ("sd", "addi"), ("add", "ld"), ("lbu", "lbu"),
+    ("addi", "addi"), ("add", "addi"), ("or", "or"), ("srliw", "slliw"),
+    ("slliw", "srliw"), ("slliw", "or"), ("or", "xor"), ("srli", "add"),
+    ("slli", "or"), ("or", "lbu"), ("lbu", "slli"), ("addw", "addw"),
+    ("lw", "lw"), ("ld", "mv"), ("mv", "ld"), ("xor", "xor"),
+    ("srliw", "srliw"), ("or", "addw"), ("sb", "addi"), ("add", "lw"),
+    ("ld", "add"), ("slli", "slli"), ("srliw", "or"), ("xor", "or"),
+)
+# The same of an instruction and the branch after it.
+BRANCH_PAIRS = (
+    ("addi", "bltu"), ("addi", "beq"), ("addi", "bne"), ("andi", "bnez"),
+    ("andi", "beqz"), ("sb", "bne"),
+)
+
+
 class Insn(rcg.Gadget):
     """ An instruction's gadget: body(g) writes it with the Body g. """
 
@@ -226,7 +247,20 @@ class Insn(rcg.Gadget):
     def __init__(self, name, words, body, **kw):
         self.body = body
         self.file = kw.pop("file", "int")
+        # The branch that this joins to first
+        self.branch = kw.pop("branch", None)
         super().__init__(name, words, **kw)
+
+
+class Adjacent(rcg.Pair):
+    """ Two LDs or two SDs with the same base, the second of the 8 bytes after
+    those of the first or, with down, before. Functions save registers so. The
+    first of two LDs does not load the base. """
+
+    def __init__(self, first, second, down):
+        super().__init__(first, second)
+        self.name += "_down" if down else "_up"
+        self.down = down
 
 
 class RISCVBody(rcg.Body):
@@ -331,13 +365,13 @@ def lines_body(lines, words):
     return body
 
 
-def branch_body(cond, zero):
+def branch_body(cond, zero, words=("s1", "s2")):
     def body(g):
-        g.read_env(A, "s1")
+        g.read_env(A, words[0])
         if zero:
             g.emit(f"cmp {A}, #0")
         else:
-            g.read_env(B, "s2")
+            g.read_env(B, words[1])
             g.emit(f"cmp {A}, {B}")
         g.branch(cond)
     return body
@@ -366,6 +400,39 @@ def store_body(width, align):
         g.read_env(A, "s2", 64 if width == 64 else 32)
         g.store(A, ADDR, width, align=align)
     return body
+
+
+def adjacent_body(g, pair):
+    """ Makes one lookup for both accesses. If it misses, or they are not all
+    in one page, each does its own. """
+    store = pair.stores
+    slow = "90"
+    g.set_aside(slow)
+    # In A is what is at the lower address.
+    low, first, second = ("2ofs", B, A) if pair.down else ("ofs", A, B)
+    g.emit(f"ldr {ADDR}, [{g.env}, {g.word('s1')}]",
+           f"add {ADDR}, {ADDR}, {g.word(low)}")
+    if store:
+        g.emit(f"ldr {first}, [{g.env}, {g.word('s2')}]",
+               f"ldr {second}, [{g.env}, {g.word('2s2')}]")
+    if pair.ordered:
+        # LDAPR and STLR are atomic, and do not fault, if aligned.
+        g.emit(".arch_extension rcpc", f"tst {ADDR}, #7", f"b.ne {slow}f")
+    g.emit(*tcti_memory.create_tlb_fastpath(
+        is_write=store, size=16, addr=ADDR, miss_label=slow, env=g.env,
+        tlb=g.word("tlb"),
+        cmp_operand="tlb_cmp_write" if store else "tlb_cmp_read"),
+        f"add {OUT}, {OUT}, {ADDR}")
+    if pair.ordered:
+        insn = "stlr" if store else "ldapr"
+        g.emit(f"add {T}, {OUT}, #8")
+        at = {A: OUT, B: T}
+        g.emit(*(f"{insn} {reg}, [{at[reg]}]" for reg in (first, second)))
+    else:
+        g.emit(f"{'stp' if store else 'ldp'} {A}, {B}, [{OUT}]")
+    if not store:
+        g.write_env(first, "d")
+        g.write_env(second, "2d")
 
 
 def pc_body(g):
@@ -537,11 +604,12 @@ def fp_convert_body(fmt, rm):
 
 
 class RISCV(rcg.Target):
-    files = ("int", "mem", "fp")
+    files = ("int", "mem", "fp", "pair")
     # imm is any 64 bits, and ofs the displacement of a load or a store.
-    word_names = ("d", "s1", "s2", "s3", "ofs", "imm", "flags", "cs_base",
-                  *rcg.LOOKUP_WORDS)
-    narrow = ("d", "s1", "s2", "s3", "ofs")
+    # n1 and n2 are the operands of a branch that is the second of a pair.
+    word_names = ("d", "s1", "s2", "s3", "ofs", "imm", "n1", "n2", "flags",
+                  "cs_base", *rcg.LOOKUP_WORDS)
+    narrow = ("d", "s1", "s2", "s3", "ofs", "n1", "n2")
     body_class = RISCVBody
     operands = {
         "pc": "offsetof(CPURISCVState, pc)",
@@ -589,6 +657,55 @@ class RISCV(rcg.Target):
 
         yield from self.memory_gadgets()
         yield from self.fp_gadgets()
+        yield from self.branch_pairs()
+        for pairs in self.pairs().values():
+            yield from pairs
+
+    def by_name(self):
+        """ The gadgets that are in a pair, by their names. """
+        by_name = {spec.name: spec for spec in self.memory_gadgets()}
+        for name, lines in {**RR, **RI, **RX}.items():
+            words = ["d", "s1", *(["s2"] if name in RR else
+                                  ["imm"] if name in RI else [])]
+            by_name[name] = Insn(name, words, lines_body(lines, words))
+        return by_name
+
+    def branch_pairs(self):
+        """ The gadgets for BRANCH_PAIRS, which also do the jump. """
+        def joined(first, name):
+            zero = name in BRANCHES_ZERO
+            words = ["n1"] if zero else ["n1", "n2"]
+            branch = branch_body({**BRANCHES, **BRANCHES_ZERO}[name], zero,
+                                 words)
+
+            def body(g):
+                first.body(g)
+                branch(g)
+            return Insn(f"{first.name}_{name}", [*first.words, *words], body,
+                        file="pair", first=first, branches=True,
+                        ordered=first.ordered, branch=name)
+
+        by_name = self.by_name()
+        for first, name in BRANCH_PAIRS:
+            yield joined(by_name[first], name)
+            if first + "_ord" in by_name:
+                yield joined(by_name[first + "_ord"], name)
+
+    def pairs(self):
+        """ The Pairs, by the name of the array for them. """
+        by_name = self.by_name()
+        tables = {"rcg_pairs": [], "rcg_pairs_up": [], "rcg_pairs_down": []}
+        for suffix in ("", "_ord"):
+            for names in PAIRS:
+                pair = [by_name.get(name + suffix) or by_name[name]
+                        for name in names]
+                if not suffix or any(spec.ordered for spec in pair):
+                    tables["rcg_pairs"].append(rcg.Pair(*pair))
+            for name in ("ld", "sd"):
+                spec = by_name[name + suffix]
+                tables["rcg_pairs_up"].append(Adjacent(spec, spec, False))
+                tables["rcg_pairs_down"].append(Adjacent(spec, spec, True))
+        return tables
 
     def memory_gadgets(self):
         def forms(name, words, body, width, **kw):
@@ -644,10 +761,29 @@ class RISCV(rcg.Target):
                            fp_convert_body(fmt, rm))
 
     def file(self, spec):
-        return spec.file
+        return "pair" if isinstance(spec, rcg.Pair) else spec.file
 
     def write(self, g):
         g.spec.body(g)
+
+    def write_pair(self, g, pair):
+        if isinstance(pair, Adjacent):
+            adjacent_body(g, pair)
+
+    def write_table(self, out):
+        super().write_table(out)
+        index = {spec.name: i for i, spec in enumerate(
+            spec for spec in self.gadgets() if not isinstance(spec, rcg.Pair))}
+        print("static const struct {\n    const void *first;\n"
+              "    int branch;\n    const RCGGadget *both;\n"
+              "} rcg_branch_pairs[] = {", file=out)
+        for spec in self.branch_pairs():
+            print(f"    {{ rcg_gadget_{spec.first.name}, "
+                  f"RCG_G_{spec.branch.upper()}, "
+                  f"&rcg_gadgets[{index[spec.name]}] }},", file=out)
+        print("};\n", file=out)
+        for name, pairs in self.pairs().items():
+            self.write_pair_table(pairs, out, name)
 
 
 if __name__ == "__main__":

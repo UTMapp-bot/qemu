@@ -137,6 +137,13 @@ typedef struct DisasContext {
         int rd;
         bool pcrel;
     } rcg_li;
+    /* The last load or store of RCG's, which ends at end: see rcg_mem() */
+    struct {
+        target_long imm;
+        vaddr end;
+        int g, rs1;
+        bool base_changed;
+    } rcg_mem;
     /* Whether RCG has emitted a gadget for this instruction */
     bool rcg_done;
 } DisasContext;
@@ -1391,6 +1398,7 @@ static void riscv_tr_init_disas_context(DisasContextBase *dcbase, CPUState *cs)
     ctx->virt_inst_excp = false;
     ctx->decoders = cpu->decoders;
     ctx->rcg_li.rd = 0;
+    ctx->rcg_mem.end = -1;
     ctx->rcg_done = false;
     ctx->mo_endianness = FIELD_EX64(ext_tb_flags, EXT_TB_FLAGS, BIG_ENDIAN)
                          ? MO_BE : MO_LE;
@@ -1497,6 +1505,8 @@ void riscv_translate_code(CPUState *cs, TranslationBlock *tb,
 void riscv_translate_init(void)
 {
     int i;
+
+    rcg_init();
 
     /*
      * cpu_gpr[0] is a placeholder for the zero register. Do not use it.
