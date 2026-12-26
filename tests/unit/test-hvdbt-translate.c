@@ -148,9 +148,54 @@ static void test_long(void)
     g_assert_cmphex(code[1], ==, INSN_SVC(SVC_FALLBACK));
 }
 
+/* As translated code does it: the code, or 0 */
+static uint64_t lookup(const LookupEntry *table, uint64_t rip)
+{
+    uint32_t index = hvdbt_lookup_index(rip);
+
+    for (uint32_t i = 0; i < LOOKUP_WAYS; i++) {
+        if (table[index ^ i].rip == rip) {
+            return table[index ^ i].code;
+        }
+    }
+    return 0;
+}
+
+/* Addresses that share a place do not push each other out. */
+static void test_lookup(void)
+{
+    g_autofree LookupEntry *table = g_new0(LookupEntry, LOOKUP_ENTRIES);
+
+    for (int kernel = 0; kernel < 2; kernel++) {
+        uint64_t rip[LOOKUP_WAYS], base = kernel ? 0xfffff80000000000 : 0;
+        uint64_t next = base + 0x1000;
+
+        for (int i = 0; i < LOOKUP_WAYS; i++) {
+            while (hvdbt_lookup_index(next) != 0x123) {
+                next++;
+            }
+            rip[i] = next++;
+            hvdbt_lookup_set(table, rip[i], 0x123, i + 1);
+            for (int k = 0; k <= i; k++) {
+                g_assert_cmpuint(lookup(table, rip[k]), ==, k + 1);
+            }
+        }
+        /* An entry in its first place stays there if there is a choice. */
+        while (hvdbt_lookup_index(next) != (0x123 ^ 1)) {
+            next++;
+        }
+        hvdbt_lookup_set(table, next, 0x123 ^ 1, 99);
+        hvdbt_lookup_set(table, rip[0], 0x123, 100);
+        g_assert_cmphex(table[0x123].rip, ==, rip[0]);
+        g_assert_cmphex(table[0x123 ^ 1].rip, ==, next);
+        memset(table, 0, LOOKUP_ENTRIES * sizeof(*table));
+    }
+}
+
 int main(int argc, char **argv)
 {
     g_test_init(&argc, &argv, NULL);
+    g_test_add_func("/hvdbt/lookup", test_lookup);
     g_test_add_func("/hvdbt/translate/random", test_random);
     g_test_add_func("/hvdbt/translate/long", test_long);
     return g_test_run();

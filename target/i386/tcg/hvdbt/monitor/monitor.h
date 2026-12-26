@@ -134,11 +134,13 @@ typedef struct Space {
 /* Pages that a lookup table has code of */
 #define MAP_PAGES 1024
 #define MAP_LARGE 16
+#define MAP_LOCAL 64
 typedef struct CodeMap {
     uint64_t page[MAP_PAGES];   /* address, bit 0: global */
     uint32_t frame[MAP_PAGES];
     uint16_t find[2 * MAP_PAGES]; /* hash table of indices, plus 1 */
     uint32_t count, local_count;
+    uint16_t local[MAP_LOCAL];  /* the first of those that are not global */
     uint64_t large[MAP_LARGE];  /* large pages: address, and the level */
     uint32_t large_count;       /* can be more than there is room for */
     uint64_t rstack;            /* R_RS while it is not in use */
@@ -149,11 +151,21 @@ typedef struct CodeMap {
 
 enum { CHECK_NOTHING, CHECK_LOCAL, CHECK_ALL, CHECK_EMPTY };
 
+/* A word of the code cache, 0 if there is none, and the block that has it */
+#define FOUND_BLOCKS 64
+typedef struct FoundBlock {
+    uint32_t word, block;
+} FoundBlock;
+
 typedef struct SpacePair {
     uint64_t cr3;               /* with PCID; ~0: free */
     uint64_t used;
     Space user, kernel;
 } SpacePair;
+
+/* Pages that are not global in the tree for global ones */
+#define LOCAL_PAGES 64
+#define LOCAL_PAGES_KEPT 16             /* after a flush */
 
 typedef struct MonitorCpu {
     HvdbtCpu s;                 /* first: the host and entry.S know this one */
@@ -185,7 +197,7 @@ typedef struct MonitorCpu {
     uint32_t leaf_first, leaf_count, leaf_next;
     bool share_kernel;
     uint32_t local_count, local_overflows;
-    uint64_t local_page[64];    /* pages in that tree which are not global */
+    uint64_t local_page[LOCAL_PAGES]; /* pages there which are not global */
     uint64_t use_count;
     uint64_t code_config;       /* see code_config_check() */
     uint64_t fetched_again;     /* where EC_UNKNOWN was the last exception */
@@ -193,6 +205,7 @@ typedef struct MonitorCpu {
     SpacePair *pair;            /* the current one */
     Space *space;
     CodeMap *map;
+    FoundBlock found[FOUND_BLOCKS];
     uint32_t leaf_hash[4096];
     SpacePair pairs[SPACE_PAIRS];
 } MonitorCpu;

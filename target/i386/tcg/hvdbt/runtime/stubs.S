@@ -76,18 +76,23 @@ _stubs:
     eor     x25, x21, x20
     ret
 
-/* LOOKUP_COMPAT is part of the address if @compat. */
+#if LOOKUP_WAYS != 4
+#error "LOOKUP tries four entries"
+#endif
+/* The other LOOKUP_WAYS.  LOOKUP_COMPAT is part of the address if @compat. */
     .macro LOOKUP compat
-    eor     x17, x17, #16
+    .irp    change, 16, 48, 16
+    eor     x17, x17, #\change
     ldp     x20, x22, [x17]
     eor     x20, x20, x16
     .if \compat
     eor     x20, x20, #(1 << 63)
     .endif
-    cbnz    x20, 1f
-    and     x18, x16, #~0xfff
+    cbz     x20, 1f
+    .endr
+    svc     #SVC_MISS
+1:  and     x18, x16, #~0xfff
     br      x22
-1:  svc     #SVC_MISS
     .endm
 
     .org _stubs + 0x1c0
@@ -96,7 +101,7 @@ _stubs:
  * to which x17 points, was not the one for the address in x16.
  */
     LOOKUP  0
-    .org _stubs + 0x1e0
+    .org _stubs + 0x220
     LOOKUP  1
 
     .p2align 6

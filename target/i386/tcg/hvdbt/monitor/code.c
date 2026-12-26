@@ -22,11 +22,17 @@
 static const BlockEntry *block_find(uint64_t pc)
 {
     uint32_t word, low = 0, high = BLOCKS_MAX;
+    FoundBlock *found;
 
     if (pc - CODE_VA >= CODE_BYTES || (pc & 3)) {
         return NULL;
     }
     word = (pc - CODE_VA) / 4;
+    /* The same instructions of the kernel come here all the time. */
+    found = &cpu->found[word % FOUND_BLOCKS];
+    if (word && found->word == word) {
+        return &block_table[found->block];
+    }
     while (low < high) {
         uint32_t mid = low + (high - low) / 2;
         const BlockEntry *b = &block_table[mid];
@@ -41,6 +47,7 @@ static const BlockEntry *block_find(uint64_t pc)
         word - block_table[low - 1].code >= block_table[low - 1].words) {
         return NULL;
     }
+    *found = (FoundBlock) { word, low - 1 };
     return &block_table[low - 1];
 }
 
@@ -219,7 +226,7 @@ void map_check(CodeMap *map)
 {
     uint8_t what = map->check;
     uint64_t region = ~0ULL;
-    bool ok = false;
+    bool ok = false, listed;
     Walk w;
 
     map->check = CHECK_NOTHING;
@@ -230,7 +237,10 @@ void map_check(CodeMap *map)
     if (what == CHECK_LOCAL && !map->local_count) {
         return;
     }
-    for (uint32_t i = 0; i < map->count; i++) {
+    listed = what == CHECK_LOCAL && map->local_count <= MAP_LOCAL;
+    for (uint32_t n = 0; n < (listed ? map->local_count : map->count); n++) {
+        uint32_t i = listed ? map->local[n] : n;
+
         if (what == CHECK_LOCAL && (map->page[i] & 1)) {
             continue;
         }
@@ -324,7 +334,12 @@ static void map_add_page(CodeMap *map, uint64_t va, const Walk *w)
     cpu->global_private |= w->global && !cpu->space->shares_kernel;
     map->page[map->count] = va | w->global;
     map->frame[map->count] = frame;
-    map->local_count += !w->global;
+    if (!w->global) {
+        if (map->local_count < MAP_LOCAL) {
+            map->local[map->local_count] = map->count;
+        }
+        map->local_count++;
+    }
     map->find[slot] = ++map->count;
 }
 
@@ -361,6 +376,32 @@ static uint64_t block_lookup(uint64_t rip, uint64_t key)
 }
 
 /*
+ * What EL0 would find.  0 if there is none, or a block that has been dropped.
+ * That one can begin with a branch to another, which is dropped as well.
+ */
+static uint64_t lookup_get(const CodeMap *map, uint64_t tag, uint32_t index)
+{
+    const LookupEntry *entry =
+        (const LookupEntry *)map_memory(map, WINDOW_LOOKUP);
+
+    for (uint32_t i = 0; i < LOOKUP_WAYS; i++) {
+        uint64_t code = entry[index ^ i].code;
+
+        if (entry[index ^ i].rip == tag && code) {
+            return READ_ONCE(*(const uint32_t *)code) == INSN_NOP ? code : 0;
+        }
+    }
+    return 0;
+}
+
+static void lookup_set(const CodeMap *map, uint64_t tag, uint32_t index,
+                       uint64_t code)
+{
+    hvdbt_lookup_set((LookupEntry *)map_memory(map, WINDOW_LOOKUP), tag, index,
+                     code);
+}
+
+/*
  * Finds the code for @rip, or has it made, and lets EL0 go on there.  False
  * if this raised an exception, which has set another address to go to.
  */
@@ -371,7 +412,6 @@ bool code_goto(uint64_t rip)
     uint32_t frame[2] = { 0, NO_FRAME };
     uint64_t next_page = (rip | 0xfff) + 1, code;
     CodeMap *map = cpu->map;
-    LookupEntry *entry;
     uint64_t tag;
     uint32_t index;
     Walk w[2];
@@ -381,6 +421,12 @@ bool code_goto(uint64_t rip)
         next_page = (uint32_t)next_page;
     }
     cpu->last_rip = rip;
+    index = hvdbt_lookup_index(rip);
+    tag = rip | (cpu->s.compat ? LOOKUP_COMPAT : 0);
+    code = lookup_get(map, tag, index);
+    if (code) {
+        goto out;
+    }
     if (!canonical(rip)) {
         raise_error(EXC_GP, 0, rip);
         return false;
@@ -462,14 +508,8 @@ bool code_goto(uint64_t rip)
         /* That may have emptied the map. */
         map_add_page(map, rip, &w[0]);
     }
-    entry = (LookupEntry *)map_memory(map, WINDOW_LOOKUP);
-    index = hvdbt_lookup_index(rip);
-    tag = rip | (cpu->s.compat ? LOOKUP_COMPAT : 0);
-    if (entry[index].rip != tag) {
-        entry[index ^ 1] = entry[index];
-        entry[index].rip = tag;
-    }
-    entry[index].code = code;
+    lookup_set(map, tag, index, code);
+out:
     cpu->s.elr = code;
     cpu->s.x[R_PAGE] = rip & ~0xfffULL;
     cpu->at_boundary = false;
@@ -480,6 +520,7 @@ bool code_goto(uint64_t rip)
 void code_reset(void)
 {
     cpu->s.code_reset = 0;
+    memset(cpu->found, 0, sizeof(cpu->found));
     for (int i = 0; i < SPACE_PAIRS; i++) {
         SpacePair *p = &cpu->pairs[i];
 
