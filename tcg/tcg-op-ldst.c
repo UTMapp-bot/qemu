@@ -676,6 +676,64 @@ void tcg_gen_qemu_st_chk_i128(TCGv_i128 val, TCGTemp *addr, TCGArg idx,
     tcg_gen_qemu_st_i128_int(val, addr, idx, memop);
 }
 
+static void plugin_gen_mem_callbacks_vec(TCGv_vec val, TCGv_i64 copy_addr,
+                                         TCGTemp *orig_addr, MemOpIdx oi,
+                                         enum qemu_plugin_mem_rw rw)
+{
+#ifdef CONFIG_PLUGIN
+    if (tcg_ctx->plugin_insn != NULL) {
+        QEMU_BUILD_BUG_ON(offsetof(CPUState, neg.plugin_mem_value_high) !=
+                          offsetof(CPUState, neg.plugin_mem_value_low) + 8);
+        tcg_gen_st_vec(val, tcg_env,
+                       offsetof(CPUState, neg.plugin_mem_value_low) -
+                       sizeof(CPUState));
+        plugin_gen_mem_callbacks(copy_addr, orig_addr, oi, rw);
+    }
+#endif
+}
+
+static MemOpIdx make_vec_oi(MemOp memop, TCGArg idx, TCGType addr_type)
+{
+    tcg_debug_assert(addr_type == tcg_ctx->addr_type);
+    tcg_debug_assert((memop & (MO_SIZE | MO_SIGN)) == MO_128);
+    tcg_debug_assert(tcg_can_emit_vec_op(INDEX_op_qemu_ld_vec,
+                                         TCG_TYPE_V128, MO_128) > 0);
+    check_max_alignment(memop_alignment_bits(memop));
+
+    /* In serial mode, reduce atomicity. */
+    if (!(tcg_ctx->gen_tb->cflags & CF_PARALLEL)) {
+        memop &= ~MO_ATOM_MASK;
+        memop |= MO_ATOM_NONE;
+    }
+    tcg_debug_assert((memop & MO_ATOM_MASK) == MO_ATOM_IFALIGN_PAIR ||
+                     (memop & MO_ATOM_MASK) == MO_ATOM_NONE);
+    return make_memop_idx(memop, idx);
+}
+
+void tcg_gen_qemu_ld_chk_vec(TCGv_vec val, TCGTemp *addr, TCGArg idx,
+                             MemOp memop, TCGType addr_type)
+{
+    MemOpIdx oi = make_vec_oi(memop, idx, addr_type);
+    TCGv_i64 copy_addr;
+
+    tcg_gen_req_mo(TCG_MO_LD_LD | TCG_MO_ST_LD);
+    copy_addr = plugin_maybe_preserve_addr(addr);
+    tcg_gen_op3(INDEX_op_qemu_ld_vec, TCG_TYPE_V128, tcgv_vec_arg(val),
+                temp_arg(addr), oi);
+    plugin_gen_mem_callbacks_vec(val, copy_addr, addr, oi, QEMU_PLUGIN_MEM_R);
+}
+
+void tcg_gen_qemu_st_chk_vec(TCGv_vec val, TCGTemp *addr, TCGArg idx,
+                             MemOp memop, TCGType addr_type)
+{
+    MemOpIdx oi = make_vec_oi(memop, idx, addr_type);
+
+    tcg_gen_req_mo(TCG_MO_ST_LD | TCG_MO_ST_ST);
+    tcg_gen_op3(INDEX_op_qemu_st_vec, TCG_TYPE_V128, tcgv_vec_arg(val),
+                temp_arg(addr), oi);
+    plugin_gen_mem_callbacks_vec(val, NULL, addr, oi, QEMU_PLUGIN_MEM_W);
+}
+
 typedef void (*gen_atomic_cx_i32)(TCGv_i32, TCGv_env, TCGv_i64,
                                   TCGv_i32, TCGv_i32, TCGv_i32);
 typedef void (*gen_atomic_cx_i64)(TCGv_i64, TCGv_env, TCGv_i64,

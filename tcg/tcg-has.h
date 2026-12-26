@@ -44,6 +44,9 @@
 #ifndef TCG_TARGET_HAS_ordered_ldst
 #define TCG_TARGET_HAS_ordered_ldst     0
 #endif
+#ifndef TCG_TARGET_HAS_qemu_ldst_vec
+#define TCG_TARGET_HAS_qemu_ldst_vec    0
+#endif
 #ifndef TCG_TARGET_HAS_uminv_vec
 #define TCG_TARGET_HAS_uminv_vec        0
 #endif
