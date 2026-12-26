@@ -141,7 +141,6 @@
 #define SVC_CLI             20
 #define SVC_STI             21
 #define SVC_POPF            22          /* x16: value, x17: RSP, x22: size */
-#define SVC_CR_READ         23          /* x16: number and result */
 #define SVC_CR_WRITE        24          /* x16: number, x17: value */
 #define SVC_INVLPG          25          /* x16: address */
 #define SVC_INVPCID         26          /* x16: type, x17, x22: descriptor */
@@ -250,6 +249,8 @@ typedef struct KernelPage {
     uint64_t irq_waiting;       /* STI has to call the monitor */
     uint64_t shadow_rip;        /* STI or MOV SS protects this instruction */
     /* Copies, for reading */
+    uint64_t tpr;               /* CR8 */
+    uint64_t irq_below_tpr;     /* a lower TPR may let an interrupt come */
     uint64_t cr0, cr2, cr3, cr4;
     uint16_t sel[6];            /* not CS and SS */
 } KernelPage;
@@ -276,7 +277,6 @@ typedef struct HvdbtCpu {
     uint32_t injecting;
     uint32_t halted;            /* out: QEMU waits for an interrupt */
     uint32_t fresh;             /* the vCPU of the host is a new one */
-    uint32_t tpr;               /* CR8 */
     uint32_t mxcsr;             /* with the exception flags, on entry */
     uint32_t index;
     /* Set by the host while the vCPU is stopped */

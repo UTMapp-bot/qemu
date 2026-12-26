@@ -126,7 +126,7 @@ static bool hvdbt_smp(void)
 static void hvdbt_tpr_to_apic(CPUState *cs)
 {
     APICCommonState *apic = X86_CPU(cs)->apic_state;
-    uint32_t tpr = hvdbt_vcpu_state(hvdbt_cpu(cs)->vcpu)->tpr & 15;
+    uint32_t tpr = hvdbt_vcpu_kernel_page(hvdbt_cpu(cs)->vcpu)->tpr & 15;
 
     if (apic && cpu_get_apic_tpr(apic) != tpr) {
         cpu_set_apic_tpr(apic, tpr);
@@ -157,7 +157,8 @@ static void hvdbt_tpr_from_apic(CPUState *cs)
     APICCommonState *apic = X86_CPU(cs)->apic_state;
 
     if (apic) {
-        hvdbt_vcpu_state(hvdbt_cpu(cs)->vcpu)->tpr = cpu_get_apic_tpr(apic);
+        hvdbt_vcpu_kernel_page(hvdbt_cpu(cs)->vcpu)->tpr =
+            cpu_get_apic_tpr(apic);
     }
 }
 

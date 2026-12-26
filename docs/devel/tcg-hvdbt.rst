@@ -74,8 +74,9 @@ Lookup table           read        this space, on this vCPU.  Kernel spaces that
                                    share the kernel's page tables also share
                                    this
 Return stack, scratch  read/write  the same
-Kernel page            read/write  kernel spaces of this vCPU.  RFLAGS.IF, the
-                                   other GS base, copies of control registers
+Kernel page            read/write  kernel spaces of this vCPU.  RFLAGS.IF, CR8,
+                                   the other GS base, copies of control
+                                   registers, hints to call the monitor
 =====================  ==========  =============================================
 
 So a program can change its own registers and mispredict its own returns.  A

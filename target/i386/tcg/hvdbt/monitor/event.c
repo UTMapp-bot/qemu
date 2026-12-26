@@ -393,7 +393,7 @@ void irq_waiting_set(bool waiting)
 static void irq_state_set(uint32_t state)
 {
     irq_waiting_set(state & IRQ_WAITING);
-    cpu->irq_below_tpr = state & IRQ_BELOW_TPR;
+    cpu->kernel->irq_below_tpr = state & IRQ_BELOW_TPR;
     cpu->stop_wanted |= !!(state & IRQ_STOP);
     if (state & IRQ_MEMORY) {
         /* EL0 can be in the middle of an instruction. */
