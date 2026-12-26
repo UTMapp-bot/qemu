@@ -216,8 +216,6 @@ static void next(DBDMA_channel *ch)
 {
     uint32_t cp;
 
-    ch->regs[DBDMA_STATUS] &= ~BT;
-
     cp = ch->regs[DBDMA_CMDPTR_LO];
     ch->regs[DBDMA_CMDPTR_LO] = cp + sizeof(dbdma_cmd);
     dbdma_cmdptr_load(ch);
@@ -228,82 +226,101 @@ static void branch(DBDMA_channel *ch)
     dbdma_cmd *current = &ch->current;
 
     ch->regs[DBDMA_CMDPTR_LO] = le32_to_cpu(current->cmd_dep);
-    ch->regs[DBDMA_STATUS] |= BT;
     dbdma_cmdptr_load(ch);
 }
 
-static void conditional_branch(DBDMA_channel *ch)
+/*
+ * Find out whether the command branches. BT says so, and has to be right before
+ * the status goes to the command in memory.
+ */
+static void update_branch_taken(DBDMA_channel *ch)
 {
-    dbdma_cmd *current = &ch->current;
-    uint16_t br;
-    int cond;
+    uint16_t br = le16_to_cpu(ch->current.command) & BR_MASK;
+    bool taken = false;
 
-    /* check if we must branch */
-
-    br = le16_to_cpu(current->command) & BR_MASK;
-
-    switch(br) {
-    case BR_NEVER:  /* don't branch */
-        next(ch);
-        return;
-    case BR_ALWAYS: /* always branch */
-        DBDMA_DPRINTFCH(ch, "  [BR_ALWAYS]\n");
-        branch(ch);
-        return;
+    switch (br) {
+    case BR_ALWAYS:
+        taken = true;
+        break;
+    case BR_IFSET:
+        taken = dbdma_condition(ch, DBDMA_BRANCH_SEL);
+        break;
+    case BR_IFCLR:
+        taken = !dbdma_condition(ch, DBDMA_BRANCH_SEL);
+        break;
     }
+    if (taken) {
+        ch->regs[DBDMA_STATUS] |= BT;
+    } else {
+        ch->regs[DBDMA_STATUS] &= ~BT;
+    }
+}
 
-    cond = dbdma_condition(ch, DBDMA_BRANCH_SEL);
-
-    switch(br) {
-    case BR_IFSET:  /* branch if condition bit is 1 */
-        if (cond) {
-            DBDMA_DPRINTFCH(ch, "  [BR_IFSET = 1]\n");
-            branch(ch);
-        } else {
-            DBDMA_DPRINTFCH(ch, "  [BR_IFSET = 0]\n");
-            next(ch);
-        }
-        return;
-    case BR_IFCLR:  /* branch if condition bit is 0 */
-        if (!cond) {
-            DBDMA_DPRINTFCH(ch, "  [BR_IFCLR = 1]\n");
-            branch(ch);
-        } else {
-            DBDMA_DPRINTFCH(ch, "  [BR_IFCLR = 0]\n");
-            next(ch);
-        }
-        return;
+static void next_or_branch(DBDMA_channel *ch)
+{
+    if (ch->regs[DBDMA_STATUS] & BT) {
+        branch(ch);
+    } else {
+        next(ch);
     }
 }
 
 static void channel_run(DBDMA_channel *ch);
 
+/*
+ * What follows the operation of a command: the wait, the status, the interrupt
+ * and the next command. A command that has to wait stays here until the status
+ * bits or what it waits for change, and its operation is not done again.
+ */
+static void finish_command(DBDMA_channel *ch)
+{
+    dbdma_cmd *current = &ch->current;
+    uint16_t cmd = le16_to_cpu(current->command) & COMMAND_MASK;
+
+    ch->waiting = conditional_wait(ch);
+    if (ch->waiting) {
+        return;
+    }
+
+    if (cmd == LOAD_WORD || cmd == STORE_WORD) {
+        /* These do not branch */
+        ch->regs[DBDMA_STATUS] &= ~BT;
+    } else {
+        update_branch_taken(ch);
+    }
+    current->xfer_status = cpu_to_le16(ch->regs[DBDMA_STATUS]);
+    if (cmd <= INPUT_LAST) {
+        current->res_count = cpu_to_le16(ch->io.len);
+    }
+    dbdma_cmdptr_save(ch);
+    if (cmd != DBDMA_NOP && cmd != OUTPUT_MORE && cmd != INPUT_MORE) {
+        ch->regs[DBDMA_STATUS] &= ~FLUSH;
+    }
+
+    conditional_interrupt(ch);
+    next_or_branch(ch);
+}
+
+static bool channel_is_ready(DBDMA_channel *ch)
+{
+    return !ch->io.processing && !ch->waiting &&
+           (ch->regs[DBDMA_STATUS] & RUN) && (ch->regs[DBDMA_STATUS] & ACTIVE);
+}
+
 static void dbdma_end(DBDMA_io *io)
 {
     DBDMA_channel *ch = io->channel;
-    dbdma_cmd *current = &ch->current;
 
     DBDMA_DPRINTFCH(ch, "%s\n", __func__);
 
-    if (conditional_wait(ch))
-        goto wait;
+    finish_command(ch);
 
-    current->xfer_status = cpu_to_le16(ch->regs[DBDMA_STATUS]);
-    current->res_count = cpu_to_le16(io->len);
-    dbdma_cmdptr_save(ch);
-    if (io->is_last)
-        ch->regs[DBDMA_STATUS] &= ~FLUSH;
-
-    conditional_interrupt(ch);
-    conditional_branch(ch);
-
-wait:
     /* Indicate that we're ready for a new DMA round */
     ch->io.processing = false;
 
-    if ((ch->regs[DBDMA_STATUS] & RUN) &&
-        (ch->regs[DBDMA_STATUS] & ACTIVE))
+    if (channel_is_ready(ch)) {
         channel_run(ch);
+    }
 }
 
 static void start_output(DBDMA_channel *ch, int key, uint32_t addr,
@@ -382,17 +399,7 @@ static void load_word(DBDMA_channel *ch, int key, uint32_t addr,
                      &current->cmd_dep, sizeof(current->cmd_dep),
                      MEMTXATTRS_UNSPECIFIED);
 
-    if (conditional_wait(ch))
-        goto wait;
-
-    current->xfer_status = cpu_to_le16(ch->regs[DBDMA_STATUS]);
-    dbdma_cmdptr_save(ch);
-    ch->regs[DBDMA_STATUS] &= ~FLUSH;
-
-    conditional_interrupt(ch);
-    next(ch);
-
-wait:
+    finish_command(ch);
     DBDMA_kick(dbdma_from_ch(ch));
 }
 
@@ -415,34 +422,13 @@ static void store_word(DBDMA_channel *ch, int key, uint32_t addr,
     dma_memory_write(ch->io.as, addr, &current->cmd_dep, len,
                      MEMTXATTRS_UNSPECIFIED);
 
-    if (conditional_wait(ch))
-        goto wait;
-
-    current->xfer_status = cpu_to_le16(ch->regs[DBDMA_STATUS]);
-    dbdma_cmdptr_save(ch);
-    ch->regs[DBDMA_STATUS] &= ~FLUSH;
-
-    conditional_interrupt(ch);
-    next(ch);
-
-wait:
+    finish_command(ch);
     DBDMA_kick(dbdma_from_ch(ch));
 }
 
 static void nop(DBDMA_channel *ch)
 {
-    dbdma_cmd *current = &ch->current;
-
-    if (conditional_wait(ch))
-        goto wait;
-
-    current->xfer_status = cpu_to_le16(ch->regs[DBDMA_STATUS]);
-    dbdma_cmdptr_save(ch);
-
-    conditional_interrupt(ch);
-    conditional_branch(ch);
-
-wait:
+    finish_command(ch);
     DBDMA_kick(dbdma_from_ch(ch));
 }
 
@@ -549,8 +535,12 @@ static void DBDMA_run(DBDMAState *s)
 
     for (channel = 0; channel < DBDMA_CHANNELS; channel++) {
         DBDMA_channel *ch = &s->channels[channel];
-        uint32_t status = ch->regs[DBDMA_STATUS];
-        if (!ch->io.processing && (status & RUN) && (status & ACTIVE)) {
+
+        if (ch->waiting && (ch->regs[DBDMA_STATUS] & RUN) &&
+            (ch->regs[DBDMA_STATUS] & ACTIVE)) {
+            finish_command(ch);
+        }
+        if (channel_is_ready(ch)) {
             channel_run(ch);
         }
     }
@@ -651,6 +641,7 @@ static void dbdma_control_write(DBDMA_channel *ch)
     if ((mask & RUN) && !(value & RUN)) {
         /* This has the side effect of clearing the DEAD bit */
         status &= ~(DEAD | RUN);
+        ch->waiting = false;
         DBDMA_DPRINTFCH(ch, " Clearing RUN !\n");
     }
 
@@ -768,6 +759,7 @@ static void dbdma_write(void *opaque, hwaddr addr,
     case DBDMA_CMDPTR_LO:
         /* 16-byte aligned */
         ch->regs[DBDMA_CMDPTR_LO] = value & ~0xf;
+        ch->waiting = false;
         dbdma_cmdptr_load(ch);
         break;
     case DBDMA_STATUS:
@@ -779,6 +771,9 @@ static void dbdma_write(void *opaque, hwaddr addr,
     case DBDMA_RES3:
     case DBDMA_RES4:
         ch->regs[reg] = value;
+        if (ch->waiting) {
+            DBDMA_kick(s);
+        }
         break;
     case DBDMA_XFER_MODE:
     case DBDMA_CMDPTR_HI:
@@ -886,6 +881,24 @@ static const VMStateDescription vmstate_dbdma_cmd = {
     }
 };
 
+static bool dbdma_channel_waiting_needed(void *opaque)
+{
+    DBDMA_channel *ch = opaque;
+
+    return ch->waiting;
+}
+
+static const VMStateDescription vmstate_dbdma_channel_waiting = {
+    .name = "dbdma_channel/waiting",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .needed = dbdma_channel_waiting_needed,
+    .fields = (const VMStateField[]) {
+        VMSTATE_BOOL(waiting, struct DBDMA_channel),
+        VMSTATE_END_OF_LIST()
+    }
+};
+
 static const VMStateDescription vmstate_dbdma_channel = {
     .name = "dbdma_channel",
     .version_id = 1,
@@ -896,6 +909,10 @@ static const VMStateDescription vmstate_dbdma_channel = {
         VMSTATE_STRUCT(current, struct DBDMA_channel, 0, vmstate_dbdma_cmd,
                        dbdma_cmd),
         VMSTATE_END_OF_LIST()
+    },
+    .subsections = (const VMStateDescription * const []) {
+        &vmstate_dbdma_channel_waiting,
+        NULL
     }
 };
 
@@ -921,6 +938,7 @@ static void mac_dbdma_reset(DeviceState *d)
         memset(ch->regs, 0, DBDMA_SIZE);
         /* No command is in progress after a reset */
         ch->io.processing = false;
+        ch->waiting = false;
         ch->io.len = 0;
         memset(&ch->current, 0, sizeof(ch->current));
     }

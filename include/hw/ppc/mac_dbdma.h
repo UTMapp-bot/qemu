@@ -157,6 +157,7 @@ typedef struct DBDMA_channel {
     DBDMA_flush flush;
     dbdma_cmd current;
     bool has_devstat;
+    bool waiting;   /* the operation of current is done, but not its wait */
 } DBDMA_channel;
 
 struct DBDMAState {
