@@ -229,6 +229,8 @@
 /* M88E1000 Specific Registers */
 #define M88E1000_PHY_SPEC_CTRL     0x10  /* PHY Specific Control Register */
 #define M88E1000_PHY_SPEC_STATUS   0x11  /* PHY Specific Status Register */
+#define M88E1000_PSSR_LINK         0x0400  /* Link is up now */
+#define M88E1000_PSSR_GLOBAL_LINK  0x0008  /* Global link status */
 #define M88E1000_INT_ENABLE        0x12  /* Interrupt Enable Register */
 #define M88E1000_INT_STATUS        0x13  /* Interrupt Status Register */
 #define M88E1000_EXT_PHY_SPEC_CTRL 0x14  /* Extended PHY Specific Control */
