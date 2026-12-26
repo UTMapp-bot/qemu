@@ -248,6 +248,9 @@ void ppc_tlb_invalidate_all(CPUPPCState *env)
     if (mmu_is_64bit(env->mmu_model)) {
         env->tlb_need_flush = 0;
         tlb_flush(env_cpu(env));
+        if (env->mmu_model == POWERPC_MMU_64B) {
+            ppc_hash64_slb_flushed(env_archcpu(env));
+        }
     } else
 #endif /* defined(TARGET_PPC64) */
     switch (env->mmu_model) {
@@ -284,7 +287,8 @@ void ppc_tlb_invalidate_all(CPUPPCState *env)
 /*
  * tlbie names a page within a segment, but not the segment: the page goes from
  * all of them, and from the TLBs set aside for other segment registers.  Other
- * CPUs follow at the next sync, see check_tlb_flush().
+ * CPUs follow at the next sync, see check_tlb_flush().  On a 970, it also has
+ * some bits of the VSID, which are of no use here.
  *
  * Actual CPUs invalidate all pages with the same low bits in their number, as
  * these share a set of the TLB, and an OS may use a tlbie for each of the 64
@@ -292,9 +296,9 @@ void ppc_tlb_invalidate_all(CPUPPCState *env)
  * all of them have had one, and also if there are too many for the other CPUs
  * before a sync.
  */
-static void hash32_tlbie(CPUPPCState *env, target_ulong addr)
+static void hash_tlbie(CPUPPCState *env, target_ulong addr, bool local)
 {
-    bool others = CPU_NEXT(first_cpu);
+    bool others = !local && CPU_NEXT(first_cpu);
 
     env->tlbie_sets |= 1ull << extract32(addr, TARGET_PAGE_BITS, 6);
     if (env->tlbie_sets == UINT64_MAX ||
@@ -319,7 +323,9 @@ void ppc_tlb_invalidate_one(CPUPPCState *env, target_ulong addr)
 #if !defined(FLUSH_ALL_TLBS)
     addr &= TARGET_PAGE_MASK;
 #if defined(TARGET_PPC64)
-    if (mmu_is_64bit(env->mmu_model)) {
+    if (env->mmu_model == POWERPC_MMU_64B) {
+        hash_tlbie(env, addr, false);
+    } else if (mmu_is_64bit(env->mmu_model)) {
         /* tlbie invalidate TLBs for all segments */
         /*
          * XXX: given the fact that there are too many segments to invalidate,
@@ -335,7 +341,7 @@ void ppc_tlb_invalidate_one(CPUPPCState *env, target_ulong addr)
         ppc6xx_tlb_invalidate_virt(env, addr, 1);
         break;
     case POWERPC_MMU_32B:
-        hash32_tlbie(env, addr);
+        hash_tlbie(env, addr, false);
         break;
     default:
         /* Should never reach here with other MMU models */
@@ -455,6 +461,22 @@ void HELPER(tlbie)(CPUPPCState *env, target_ulong addr)
 #define TLBIE_RB_EPN_MASK   PPC_BITMASK(0, 51)
 #define TLBIE_RB_IS_MASK    PPC_BITMASK(52, 53)
 #define TLBIE_RB_AP_MASK    PPC_BITMASK(56, 58)
+
+#ifdef TARGET_PPC64
+/* tlbiel, and tlbie of a large page */
+void HELPER(tlbie_970)(CPUPPCState *env, target_ulong addr, uint32_t local,
+                       uint32_t large)
+{
+    if (large) {
+        env->tlb_need_flush |= TLB_NEED_LOCAL_FLUSH;
+        if (!local) {
+            env->tlb_need_flush |= TLB_NEED_GLOBAL_FLUSH;
+        }
+    } else {
+        hash_tlbie(env, addr & TARGET_PAGE_MASK, true);
+    }
+}
+#endif
 
 void HELPER(tlbie_isa300)(CPUPPCState *env, target_ulong rb, target_ulong rs,
                          uint32_t flags)
@@ -1413,6 +1435,12 @@ bool ppc_cpu_tlb_fill(CPUState *cs, vaddr eaddr, int size,
             cpu->env.sr_tlb_mixed |=
                 (uint32_t)cpu->env.sr[sr] != cpu->env.sr_tlb[sr];
         }
+#ifdef TARGET_PPC64
+        if (cpu->env.mmu_model == POWERPC_MMU_64B && !mmuidx_real(mmu_idx) &&
+            (cpu->env.tlb_need_flush & TLB_NEED_SR_SWITCH)) {
+            ppc_hash64_slb_fill(cpu, eaddr);
+        }
+#endif
         tlb_set_page(cs, eaddr & TARGET_PAGE_MASK, raddr & TARGET_PAGE_MASK,
                      prot, mmu_idx, 1UL << page_size);
         return true;

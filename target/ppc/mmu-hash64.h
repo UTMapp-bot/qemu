@@ -15,6 +15,9 @@ void ppc_hash64_tlb_flush_hpte(PowerPCCPU *cpu,
                                target_ulong pte0, target_ulong pte1);
 unsigned ppc_hash64_hpte_page_shift_noslb(PowerPCCPU *cpu,
                                           uint64_t pte0, uint64_t pte1);
+void ppc_hash64_switch_slb(PowerPCCPU *cpu);
+void ppc_hash64_slb_flushed(PowerPCCPU *cpu);
+void ppc_hash64_slb_fill(PowerPCCPU *cpu, vaddr eaddr);
 void ppc_hash64_init(PowerPCCPU *cpu);
 void ppc_hash64_finalize(PowerPCCPU *cpu);
 #endif

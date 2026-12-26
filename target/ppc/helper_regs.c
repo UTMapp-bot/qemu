@@ -24,6 +24,7 @@
 #include "system/kvm.h"
 #include "system/tcg.h"
 #include "helper_regs.h"
+#include "mmu-hash64.h"
 #include "power8-pmu.h"
 #include "cpu-models.h"
 #include "spr_common.h"
@@ -463,8 +464,13 @@ static void hash32_switch_srs(CPUPPCState *env)
 }
 
 /* After a flush: what gets into the TLB from now on belongs to these. */
-static void hash32_srs_flushed(CPUPPCState *env)
+static void hash_srs_flushed(CPUPPCState *env)
 {
+#ifdef TARGET_PPC64
+    if (env->mmu_model == POWERPC_MMU_64B) {
+        ppc_hash64_slb_flushed(env_archcpu(env));
+    }
+#endif
     env->tlb_need_flush &= ~TLB_NEED_SR_SWITCH;
     env->tlbie_sets = 0;
     for (int i = 0; i < 16; i++) {
@@ -488,7 +494,7 @@ void check_tlb_flush(CPUPPCState *env, bool global)
             env->nb_tlbie_pages = 0;
             env->tlb_need_flush &= ~TLB_NEED_LOCAL_FLUSH;
             tlb_flush_all_cpus_synced(cs);
-            hash32_srs_flushed(env);
+            hash_srs_flushed(env);
             return;
         }
         if (pages && CPU_NEXT(first_cpu)) {
@@ -514,9 +520,15 @@ void check_tlb_flush(CPUPPCState *env, bool global)
     if (env->tlb_need_flush & TLB_NEED_LOCAL_FLUSH) {
         env->tlb_need_flush &= ~TLB_NEED_LOCAL_FLUSH;
         tlb_flush(cs);
-        hash32_srs_flushed(env);
+        hash_srs_flushed(env);
     } else if (env->tlb_need_flush & TLB_NEED_SR_SWITCH) {
         env->tlb_need_flush &= ~TLB_NEED_SR_SWITCH;
+#ifdef TARGET_PPC64
+        if (env->mmu_model == POWERPC_MMU_64B) {
+            ppc_hash64_switch_slb(env_archcpu(env));
+            return;
+        }
+#endif
         hash32_switch_srs(env);
     }
 }

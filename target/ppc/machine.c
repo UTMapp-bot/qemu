@@ -525,6 +525,8 @@ static int slb_post_load(void *opaque, int version_id)
             return -1;
         }
     }
+    /* It is not known what the entries that get into the TLB until then use */
+    env->tlb_need_flush |= TLB_NEED_LOCAL_FLUSH;
 
     return 0;
 }

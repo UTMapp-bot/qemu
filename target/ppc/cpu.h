@@ -1415,8 +1415,8 @@ struct CPUArchState {
     uint32_t tlb_need_flush; /* Delayed flush needed */
 #define TLB_NEED_LOCAL_FLUSH   0x1
 #define TLB_NEED_GLOBAL_FLUSH  0x2
-/* 32-bit hash MMU only, see check_tlb_flush(): */
-#define TLB_NEED_SR_SWITCH     0x4 /* a segment register changed */
+/* 32-bit hash MMU and the 970 only, see check_tlb_flush(): */
+#define TLB_NEED_SR_SWITCH     0x4 /* a segment register or the SLB changed */
 #define TLB_NEED_PAGE_FLUSH    0x8 /* tlbie for the pages in tlbie_pages */
 #define PPC_TLBIE_PAGES 16
     target_ulong tlbie_pages[PPC_TLBIE_PAGES];
@@ -1603,6 +1603,7 @@ struct ArchCPU {
     void *machine_data;
     int32_t node_id; /* NUMA node this CPU belongs to */
     PPCHash64Options *hash64_opts;
+    struct PPCHash64SLBSets *slb_sets;
     bool rtas_stopped_state;
 
     /* Those resources are used only during code translation */
