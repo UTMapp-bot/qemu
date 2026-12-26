@@ -692,7 +692,9 @@ static void adb_via_send(MOS6522Q800VIA1State *v1s, int state, uint8_t data)
     case ADB_STATE_EVEN:
     case ADB_STATE_ODD:
         ms->b |= VIA1B_vADBInt;
-        v1s->adb_data_out[v1s->adb_data_out_index++] = data;
+        if (v1s->adb_data_out_index < sizeof(v1s->adb_data_out)) {
+            v1s->adb_data_out[v1s->adb_data_out_index++] = data;
+        } /* else no command is as long */
 
         trace_via1_adb_send(state == ADB_STATE_EVEN ? "EVEN" : " ODD",
                             data, (ms->b & VIA1B_vADBInt) ? "+" : "-");
