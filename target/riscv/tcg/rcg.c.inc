@@ -46,13 +46,37 @@ static void rcg_gpr_out(RCGInsn *r, unsigned word, int reg)
 }
 
 /*
- * Emits the gadget @g for @r. rcg_mem() has seen to the memory order, and
- * otherwise the guest's is weak.
+ * The neighbors that one gadget does together: of any operands, and two LDs or
+ * SDs of which the second is at the next 8 bytes, or at those before
  */
+static GHashTable *rcg_any_pairs, *rcg_up_pairs, *rcg_down_pairs;
+
+static void rcg_init(void)
+{
+    rcg_any_pairs = rcg_pairs_init(rcg_pairs, ARRAY_SIZE(rcg_pairs));
+    rcg_up_pairs = rcg_pairs_init(rcg_pairs_up, ARRAY_SIZE(rcg_pairs_up));
+    rcg_down_pairs = rcg_pairs_init(rcg_pairs_down, ARRAY_SIZE(rcg_pairs_down));
+}
+
+/*
+ * Emits the gadget @g for @r, or one of @pairs for it and the one before it.
+ * rcg_mem() has seen to the memory order, and otherwise the guest's is weak.
+ */
+static void rcg_emit_pair(DisasContext *ctx, GHashTable *pairs, int g,
+                          const RCGInsn *r)
+{
+    if (r->raises || (rcg_gadgets[g].access & RCG_PURE)) {
+        rcg_gen_ordered(&rcg_gadgets[g], r, ctx->base.pc_next);
+    } else {
+        rcg_gen_pair(pairs, ctx->base.insn_start, &rcg_gadgets[g], r,
+                     ctx->base.pc_next);
+    }
+    ctx->rcg_done = true;
+}
+
 static void rcg_emit(DisasContext *ctx, int g, const RCGInsn *r)
 {
-    rcg_gen_ordered(&rcg_gadgets[g], r, ctx->base.pc_next);
-    ctx->rcg_done = true;
+    rcg_emit_pair(ctx, rcg_any_pairs, g, r);
 }
 
 /* Sets rd to @val, or if that is @pcrel, to where it is from the pc. */
@@ -203,6 +227,7 @@ static bool rcg_mem(DisasContext *ctx, int g, TCGTemp *dest, TCGTemp *src,
         [RCG_G_SD] = RCG_G_SD_ALIGN,
     };
     RCGInsn r = { };
+    GHashTable *pairs = rcg_any_pairs;
     bool align, ordered;
 
     /* Pointer masking, and big-endian data, are TCG's. */
@@ -232,7 +257,30 @@ static bool rcg_mem(DisasContext *ctx, int g, TCGTemp *dest, TCGTemp *src,
     if (ctx->ztso && !ordered && !is_load) {
         tcg_gen_mb(TCG_MO_LD_ST | TCG_MO_ST_ST | TCG_BAR_STRL);
     }
-    rcg_emit(ctx, g + ordered, &r);
+    g += ordered;
+
+    /*
+     * One LDP or STP can do both of two LDs or SDs next to each other. But
+     * Zama16b makes misaligned accesses atomic that are not in one. The
+     * ordered gadgets are for aligned addresses.
+     */
+    if (ctx->rcg_mem.end == ctx->base.pc_next && ctx->rcg_mem.g == g &&
+        ctx->rcg_mem.rs1 == rs1 && !ctx->rcg_mem.base_changed &&
+        (memop & MO_SIZE) == MO_64 &&
+        (ordered || (memop & MO_ATOM_MASK) != MO_ATOM_WITHIN16)) {
+        if (imm == ctx->rcg_mem.imm + 8) {
+            pairs = rcg_up_pairs;
+        } else if (imm == ctx->rcg_mem.imm - 8) {
+            pairs = rcg_down_pairs;
+        }
+    }
+    ctx->rcg_mem.g = g;
+    ctx->rcg_mem.rs1 = rs1;
+    ctx->rcg_mem.imm = imm;
+    ctx->rcg_mem.base_changed = dest && dest == rcg_gpr_temp(rs1);
+    ctx->rcg_mem.end = ctx->base.pc_next + ctx->cur_insn_len;
+
+    rcg_emit_pair(ctx, pairs, g, &r);
     if (ctx->ztso && !ordered && is_load) {
         tcg_gen_mb(TCG_MO_LD_LD | TCG_MO_LD_ST | TCG_BAR_LDAQ);
     }
@@ -296,6 +344,7 @@ static bool rcg_branch(DisasContext *ctx, TCGCond cond, int rs1, int rs2,
     RCGInsn r = { };
     int form = !rs2 ? 1 : !rs1 ? 2 : 0;
     int g = ops[cond][form];
+    TCGOp *prev;
 
     if (!rcg_ok(ctx)) {
         return false;
@@ -304,6 +353,18 @@ static bool rcg_branch(DisasContext *ctx, TCGCond cond, int rs1, int rs2,
     if (form == 2) {
         rs1 = rs2;
         rs2 = 0;
+    }
+
+    prev = rcg_prev_op(ctx->base.insn_start);
+    for (int i = 0; prev && i < ARRAY_SIZE(rcg_branch_pairs); i++) {
+        if (rcg_branch_pairs[i].branch == g &&
+            rcg_branch_pairs[i].first == tcg_rich_gadget(prev)) {
+            rcg_gpr_in(&r, RCG_W_N1, rs1);
+            rcg_gpr_in(&r, RCG_W_N2, rs2);
+            rcg_gen_br_join(prev, rcg_branch_pairs[i].both, &r, l,
+                            RCG_JUMPS_START, ctx->base.pc_next);
+            return true;
+        }
     }
 
     rcg_gpr_in(&r, RCG_W_S1, rs1);
@@ -546,6 +607,10 @@ static void rcg_trace_declined(DisasContext *ctx)
 
 #else
 /* The arguments are not looked at, so the names of gadgets need not exist. */
+static void rcg_init(void)
+{
+}
+
 static bool rcg_lookup(DisasContext *ctx)
 {
     return false;
