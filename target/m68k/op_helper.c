@@ -1095,3 +1095,42 @@ void HELPER(cmp2)(CPUM68KState *env, int32_t val, int32_t lb, int32_t ub)
     env->cc_z = val != lb && val != ub;
     env->cc_c = lb <= ub ? val < lb || val > ub : val > ub && val < lb;
 }
+
+#if defined(CONFIG_TCG_THREADED_INTERPRETER) && !defined(CONFIG_USER_ONLY)
+/*
+ * MOVEM.L of @nb registers at @addr, where a gadget cannot make the access at
+ * once. @list has the numbers of the registers, four bits each: see movem()
+ * in rcg-gen.py. A load that faults has changed nothing.
+ */
+void HELPER(movem_load)(CPUM68KState *env, uint32_t addr, uint64_t list,
+                        uint32_t nb)
+{
+    int mmu_idx = cpu_mmu_index(env_cpu(env), false);
+    uint32_t values[16];
+
+    for (int i = 0; i < nb; i++) {
+        values[i] = cpu_ldl_be_mmuidx_ra(env, addr + 4 * i, mmu_idx, GETPC());
+    }
+    for (int i = 0; i < nb; i++, list >>= 4) {
+        *(list & 8 ? &env->aregs[list & 7] : &env->dregs[list & 7]) =
+            values[i];
+    }
+}
+
+/* The other way. With RCG_MOVEM_DOWN in @nb, it goes down, as a push does. */
+void HELPER(movem_store)(CPUM68KState *env, uint32_t addr, uint64_t list,
+                         uint32_t nb)
+{
+    int mmu_idx = cpu_mmu_index(env_cpu(env), false);
+    int count = nb & 31;
+
+    for (int i = 0; i < count; i++) {
+        int n = nb & RCG_MOVEM_DOWN ? count - 1 - i : i;
+        int reg = extract64(list, 4 * n, 4);
+
+        cpu_stl_be_mmuidx_ra(env, addr + 4 * n,
+                             reg & 8 ? env->aregs[reg & 7] : env->dregs[reg],
+                             mmu_idx, GETPC());
+    }
+}
+#endif
