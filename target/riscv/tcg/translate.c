@@ -121,6 +121,8 @@ typedef struct DisasContext {
     /* zicfilp extension. fcfi_enabled, lp expected or not */
     bool fcfi_enabled;
     bool fcfi_lp_expected;
+    /* Control transfer records are on for this privilege mode */
+    bool ctr_enabled;
     /* zicfiss extension, if shadow stack was enabled during TB gen */
     bool bcfi_enabled;
     /* Data endianness from MSTATUS UBE/SBE/MBE */
@@ -642,7 +644,7 @@ static void gen_jal(DisasContext *ctx, int rd, target_ulong imm)
     }
 
 #ifndef CONFIG_USER_ONLY
-    if (ctx->cfg_ptr->ext_smctr || ctx->cfg_ptr->ext_ssctr) {
+    if (ctx->ctr_enabled) {
         gen_ctr_jal(ctx, rd, imm);
     }
 #endif
@@ -1362,6 +1364,7 @@ static void riscv_tr_init_disas_context(DisasContextBase *dcbase, CPUState *cs)
     ctx->bcfi_enabled = FIELD_EX32(tb_flags, TB_FLAGS, BCFI_ENABLED);
     ctx->fcfi_lp_expected = FIELD_EX32(tb_flags, TB_FLAGS, FCFI_LP_EXPECTED);
     ctx->fcfi_enabled = FIELD_EX32(tb_flags, TB_FLAGS, FCFI_ENABLED);
+    ctx->ctr_enabled = FIELD_EX64(ext_tb_flags, EXT_TB_FLAGS, CTR_ENABLED);
     ctx->sdext_step = FIELD_EX64(ext_tb_flags, EXT_TB_FLAGS, SDEXT_STEP);
     ctx->zero = tcg_constant_tl(0);
     ctx->virt_inst_excp = false;
