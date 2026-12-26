@@ -132,3 +132,9 @@ DEF_HELPER_3(ptest, void, env, i32, i32)
 DEF_HELPER_3(pflush, void, env, i32, i32)
 DEF_HELPER_FLAGS_1(reset, TCG_CALL_NO_RWG, void, env)
 #endif
+
+#if defined(CONFIG_TCG_THREADED_INTERPRETER) && !defined(CONFIG_USER_ONLY)
+/* Called by RCG's gadgets alone: see rcg.c.inc */
+DEF_HELPER_4(movem_load, void, env, i32, i64, i32)
+DEF_HELPER_4(movem_store, void, env, i32, i64, i32)
+#endif

@@ -234,12 +234,16 @@ static void set_cc_op(DisasContext *s, CCOp op)
     }
 }
 
+static bool rcg_update_cc_op(DisasContext *s);
+
 /* Update the CPU env CC_OP state.  */
 static void update_cc_op(DisasContext *s)
 {
     if (!s->cc_op_synced) {
         s->cc_op_synced = 1;
-        tcg_gen_movi_i32(QREG_CC_OP, s->cc_op);
+        if (!rcg_update_cc_op(s)) {
+            tcg_gen_movi_i32(QREG_CC_OP, s->cc_op);
+        }
     }
 }
 
@@ -5756,6 +5760,8 @@ register_opcode (disas_proc proc, uint16_t opcode, uint16_t mask)
   }
 }
 
+#include "rcg.c.inc"
+
 /*
  * Register m68k opcode handlers.  Order is important.
  * Later insn override earlier ones.
@@ -6022,6 +6028,8 @@ void register_m68k_insns (CPUM68KState *env)
     INSN(move16_mem, f600, ffe0, M68040);
     INSN(move16_reg, f620, fff8, M68040);
 #undef INSN
+
+    rcg_register_insns(env);
 }
 
 static void m68k_tr_init_disas_context(DisasContextBase *dcbase, CPUState *cpu)
@@ -6061,8 +6069,10 @@ static void m68k_tr_translate_insn(DisasContextBase *dcbase, CPUState *cpu)
     CPUM68KState *env = cpu_env(cpu);
     uint16_t insn = read_im16(env, dc);
 
-    opcode_table[insn](env, dc, insn);
-    do_writebacks(dc);
+    if (!rcg_insn(env, dc, insn)) {
+        opcode_table[insn](env, dc, insn);
+        do_writebacks(dc);
+    }
 
     dc->pc_prev = dc->base.pc_next;
     dc->base.pc_next = dc->pc;

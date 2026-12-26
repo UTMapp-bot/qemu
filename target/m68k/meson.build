@@ -8,6 +8,22 @@ m68k_ss.add(files(
   'translate.c',
 ))
 
+# Builds with RCG (see include/tcg/rcg.h) generate its gadgets, and the table
+# that rcg.c.inc picks them from. The list of files must match that in
+# rcg-gen.py.
+if get_option('tcg_threaded_interpreter')
+  rcg_outputs = ['rcg-table.c.inc']
+  foreach f : ['m68k_int', 'm68k_mem', 'm68k_move', 'm68k_stack']
+    rcg_outputs += 'rcg_gadgets_@0@.c'.format(f)
+  endforeach
+  m68k_ss.add(custom_target('rcg-gadgets-m68k',
+                            output: rcg_outputs,
+                            input: files('rcg-gen.py'),
+                            depend_files: rcg_modules,
+                            command: [python, '@INPUT@', '--gadgets',
+                                      '@OUTDIR@']))
+endif
+
 m68k_user_ss = ss.source_set()
 m68k_user_ss.add(files('gdbstub.c'))
 

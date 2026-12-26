@@ -81,6 +81,9 @@ const char *m68k_exception_name(int excp);
 
 typedef CPU_LDoubleU FPReg;
 
+/* For helper_movem_store(), beside the number of registers: to -(An) */
+#define RCG_MOVEM_DOWN 0x100
+
 typedef struct CPUArchState {
     uint32_t dregs[8];
     uint32_t aregs[8];
