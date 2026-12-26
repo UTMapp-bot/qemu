@@ -300,6 +300,20 @@ void HELPER(sc_probe_write)(CPURISCVState *env, target_ulong addr,
 
 #ifndef CONFIG_USER_ONLY
 
+/*
+ * Makes the next TB go to the main loop first if there is an interrupt, which
+ * may have been masked until now.
+ */
+void HELPER(exit_for_interrupt)(CPURISCVState *env)
+{
+    CPUState *cs = env_cpu(env);
+
+    if (cpu_test_interrupt(cs, ~0)) {
+        /* As tcg_handle_interrupt() does for one that is new. */
+        qatomic_set(&cs->neg.icount_decr.u16.high, -1);
+    }
+}
+
 target_ulong HELPER(sret)(CPURISCVState *env)
 {
     uint64_t mstatus;

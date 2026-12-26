@@ -105,7 +105,7 @@ static bool trans_sret(DisasContext *ctx, arg_sret *a)
         translator_io_start(&ctx->base);
         gen_update_pc(ctx, 0);
         gen_helper_sret(cpu_pc, tcg_env);
-        exit_tb(ctx); /* no chaining */
+        gen_lookup_after_interrupts(ctx);
         ctx->base.is_jmp = DISAS_NORETURN;
     } else {
         return false;
@@ -123,7 +123,7 @@ static bool trans_mret(DisasContext *ctx, arg_mret *a)
     translator_io_start(&ctx->base);
     gen_update_pc(ctx, 0);
     gen_helper_mret(cpu_pc, tcg_env);
-    exit_tb(ctx); /* no chaining */
+    gen_lookup_after_interrupts(ctx);
     ctx->base.is_jmp = DISAS_NORETURN;
     return true;
 #else
