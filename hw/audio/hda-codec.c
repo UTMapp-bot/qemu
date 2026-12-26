@@ -135,6 +135,20 @@ static void hda_codec_parse_fmt(uint32_t format, struct audsettings *as)
 #define B_SIZE sizeof(st->buf)
 #define B_MASK (sizeof(st->buf) - 1)
 
+/*
+ * How much stays in the buffer of a stream, so that neither the audio backend
+ * nor the guest notices when the main loop is late, in ms
+ */
+#define HDA_CUSHION 30
+/* How far a stream can be behind, in ms, and go on with all of its samples */
+#define HDA_BEHIND 60
+/* For how long there can be a lot more than the cushion, or nothing, in ms */
+#define HDA_UNBALANCED 500
+/* The longest silence for time that was left out, in ms */
+#define HDA_OWED 1000
+/* The buffer that a stream was saved with, up to version 11.2 */
+#define HDA_SAVED_BUFFER_SIZE 8192
+
 /* -------------------------------------------------------------------------- */
 
 static const char *fmt2name[] = {
@@ -167,16 +181,19 @@ struct HDAAudioStream {
     } voice;
     uint8_t compat_buf[HDA_BUFFER_SIZE];
     uint32_t compat_bpos;
-    uint8_t buf[8192]; /* size must be power of two */
+    uint8_t buf[65536]; /* size must be power of two */
     int64_t rpos;
     int64_t wpos;
     QEMUTimer *buft;
     int64_t buft_start;
-    /* output pacing, see hda_audio_output_pace() */
-    bool primed;
-    int64_t run_ns;
-    int64_t pace_ns;
-    int64_t budget;
+    int64_t adjusted;   /* when hda_timer_sync_adjust() was last here */
+    int64_t ran;        /* when the timer was last here */
+    int64_t interval;   /* between two of its runs, on average */
+    int64_t behind;     /* how much was left to transfer then, in bytes */
+    int64_t balanced;   /* when there last was about as much as should be */
+    /* output: bytes of silence that the backend gets before the samples */
+    int64_t silence;    /* for the cushion */
+    int64_t owed;       /* for time that was left out, if it wants that */
 };
 
 struct HDAAudioState {
@@ -192,76 +209,167 @@ struct HDAAudioState {
     /* properties */
     uint32_t debug;
     bool     mixer;
-    bool     pace;
 };
+
+static inline uint32_t hda_bytes_per_frame(HDAAudioStream *st)
+{
+    switch (st->as.fmt) {
+    case AUDIO_FORMAT_S8:
+        return st->as.nchannels;
+    case AUDIO_FORMAT_S32:
+        return st->as.nchannels * 4;
+    default:
+        return st->as.nchannels * 2;
+    }
+}
 
 static inline uint32_t hda_bytes_per_second(HDAAudioStream *st)
 {
-    return 2 * (uint32_t)st->as.nchannels * (uint32_t)st->as.freq;
+    return hda_bytes_per_frame(st) * st->as.freq;
 }
 
-static inline void hda_timer_sync_adjust(HDAAudioStream *st, int64_t target_pos)
+/* The bytes that a stream transfers in some time, in whole frames */
+static int64_t hda_bytes(HDAAudioStream *st, int64_t ns)
 {
-    int64_t limit = B_SIZE / 8;
-    int64_t corr = 0;
+    int64_t bytes = muldiv64(ns, hda_bytes_per_second(st),
+                             NANOSECONDS_PER_SECOND);
 
-    if (target_pos > limit) {
-        corr = HDA_TIMER_TICKS;
+    return bytes - bytes % hda_bytes_per_frame(st);
+}
+
+static int64_t hda_ns(HDAAudioStream *st, int64_t bytes)
+{
+    return muldiv64(bytes, NANOSECONDS_PER_SECOND, hda_bytes_per_second(st));
+}
+
+/* With a high rate the cushion is not more than a quarter of the buffer. */
+static int64_t hda_cushion(HDAAudioStream *st)
+{
+    int64_t bytes = MIN(hda_bytes(st, HDA_CUSHION * SCALE_MS), B_SIZE / 4);
+
+    return bytes - bytes % hda_bytes_per_frame(st);
+}
+
+/*
+ * The clock of a stream
+ *
+ * The guest sees the position of the DMA and an interrupt for each part of its
+ * buffer.  It takes that for the clock of the sound card: it reads and writes
+ * its samples a short time before or behind the position, some systems less
+ * than a millisecond, and measures the rate of the card.  So the position has
+ * to move steadily.  The buffer here is between that and the audio backend,
+ * which wants many samples at once.  The timers follow the clock of the guest,
+ * and the backend that of the host's sound card; the difference is some
+ * millionths, so it takes no more than 0.1 % to follow it.
+ */
+static void hda_timer_sync_adjust(HDAAudioStream *st)
+{
+    int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+    int64_t cushion = hda_cushion(st);
+    int64_t extra = st->wpos - st->rpos - cushion;
+    int64_t corr = MAX(now - st->adjusted, 0) / 1000;
+
+    st->adjusted = now;
+    if (extra <= cushion * 2 && (extra > -cushion || !st->output)) {
+        st->balanced = now;
     }
-    if (target_pos < -limit) {
-        corr = -HDA_TIMER_TICKS;
-    }
-    if (target_pos < -(2 * limit)) {
-        corr = -(4 * HDA_TIMER_TICKS);
-    }
-    if (corr == 0) {
+    if (now - st->balanced > HDA_UNBALANCED * SCALE_MS) {
+        /*
+         * One of the two has stood still for some time.  Fill the cushion
+         * again, wait for the backend, which does not lose anything, or leave
+         * out what is too old.
+         */
+        if (extra < 0) {
+            trace_hda_audio_underrun(st->node->name);
+            st->silence = cushion;
+        } else if (st->output) {
+            st->buft_start += hda_ns(st, extra);
+        } else {
+            st->rpos += extra;
+            st->buft_start -= hda_ns(st, extra);
+        }
+        st->balanced = now;
+    } else if (ABS(extra) > cushion / 2) {
+        st->buft_start += (extra > 0) == st->output ? corr : -corr;
+    } else {
         return;
     }
+    trace_hda_audio_adjust(st->node->name, extra);
+}
 
-    trace_hda_audio_adjust(st->node->name, target_pos);
-    st->buft_start += corr;
+/*
+ * How much the stream has to transfer now.  If the main loop was late, that is
+ * more than usual.  A jump of the position would be too much for a guest which
+ * has just the next few milliseconds ready, so go faster for a while, but not by
+ * more than a third: Linux ignores an interrupt that comes after less than two
+ * thirds of the time it expects.  If the main loop was very late, let the clock
+ * stand still for the rest.  Only if it is late again and again, that would play
+ * all of the sound too slowly, and there is no way but to jump.
+ */
+static int64_t hda_timer_due(HDAAudioStream *st, int64_t now, int64_t pos)
+{
+    int64_t limit = MIN(hda_bytes(st, HDA_BEHIND * SCALE_MS), B_SIZE / 2);
+    bool again = st->behind > limit / 2;
+    int64_t due, faster, extra;
+
+    /*
+     * The host may group timers, so that all intervals are long.  A single long
+     * one must not count for much.
+     */
+    st->interval += (MIN(now - st->ran, 2 * st->interval) - st->interval) / 8;
+    st->ran = now;
+    st->behind = 0;
+    if (now <= st->buft_start) {
+        return 0;
+    }
+    due = hda_bytes(st, now - st->buft_start) - pos;
+    if (due <= 0) {
+        return 0;
+    }
+    limit -= limit % hda_bytes_per_frame(st);
+    extra = MAX(due - limit, 0);
+    if (extra > (again ? limit : limit / 4)) {
+        trace_hda_audio_late(st->node->name, extra);
+        st->buft_start += hda_ns(st, extra);
+        if (B_SIZE - (st->wpos - st->rpos) >= limit) {
+            /* It did not just wait for the backend. */
+            st->owed = MIN(st->owed + extra,
+                           hda_bytes(st, HDA_OWED * SCALE_MS));
+        }
+        due = limit;
+        extra = 0;
+    } else if (!again) {
+        extra = MIN(extra, hda_bytes(st, st->interval));
+    }
+    faster = MIN(hda_ns(st, due) * 2 / HDA_BEHIND, SCALE_MS) / 3;
+    extra += hda_bytes(st, st->interval + st->interval * faster / SCALE_MS);
+    st->behind = due - MIN(due, extra);
+    return due - st->behind;
 }
 
 static void hda_audio_input_timer(void *opaque)
 {
     HDAAudioStream *st = opaque;
-
     int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+    int64_t to_transfer = hda_timer_due(st, now, st->rpos);
 
-    int64_t uptime = now - st->buft_start;
-    int64_t wpos = st->wpos;
-    int64_t rpos = st->rpos;
-    int64_t wanted_rpos;
-
-    if (uptime <= 0) {
-        /* wanted_rpos <= 0 */
-        goto out_timer;
-    }
-
-    wanted_rpos = muldiv64(uptime, hda_bytes_per_second(st),
-                           NANOSECONDS_PER_SECOND);
-    wanted_rpos &= -4; /* IMPORTANT! clip to frames */
-
-    if (wanted_rpos <= rpos) {
-        /* we already transmitted the data */
-        goto out_timer;
-    }
-
-    int64_t to_transfer = MIN(wpos - rpos, wanted_rpos - rpos);
     while (to_transfer) {
-        uint32_t start = (rpos & B_MASK);
+        uint32_t start = st->rpos & B_MASK;
         uint32_t chunk = MIN(B_SIZE - start, to_transfer);
-        int rc = hda_codec_xfer(
-                &st->state->hda, st->stream, false, st->buf + start, chunk);
-        if (!rc) {
+        int64_t missing = st->rpos + chunk - st->wpos;
+
+        if (missing > 0) {
+            /* The clock of the card does not wait for the host. */
+            memset(st->buf + start + chunk - missing, 0, missing);
+            st->wpos += missing;
+        }
+        if (!hda_codec_xfer(&st->state->hda, st->stream, false,
+                            st->buf + start, chunk)) {
             break;
         }
-        rpos += chunk;
         to_transfer -= chunk;
         st->rpos += chunk;
     }
-
-out_timer:
 
     if (st->running) {
         timer_mod_anticipate_ns(st->buft, now + HDA_TIMER_TICKS);
@@ -271,18 +379,13 @@ out_timer:
 static void hda_audio_input_cb(void *opaque, int avail)
 {
     HDAAudioStream *st = opaque;
-
-    int64_t wpos = st->wpos;
-    int64_t rpos = st->rpos;
-
-    int64_t to_transfer = MIN(B_SIZE - (wpos - rpos), avail);
+    int64_t to_transfer = MIN(B_SIZE - (st->wpos - st->rpos), avail);
 
     while (to_transfer) {
-        uint32_t start = (uint32_t) (wpos & B_MASK);
-        uint32_t chunk = (uint32_t) MIN(B_SIZE - start, to_transfer);
+        uint32_t start = st->wpos & B_MASK;
+        uint32_t chunk = MIN(B_SIZE - start, to_transfer);
         uint32_t read = audio_be_read(st->state->audio_be, st->voice.in,
                                       st->buf + start, chunk);
-        wpos += read;
         to_transfer -= read;
         st->wpos += read;
         if (chunk != read) {
@@ -290,150 +393,88 @@ static void hda_audio_input_cb(void *opaque, int avail)
         }
     }
 
-    hda_timer_sync_adjust(st, -((wpos - rpos) - (B_SIZE >> 1)));
-}
-
-/*
- * Bounded catch-up after a stalled main loop.
- *
- * The output timer takes guest audio by the clock. When the main loop stalls
- * for S ms (virgl, or a Mac with every core busy), the backend keeps playing
- * from its own ring, and the next timer runs take the S of guest audio that
- * is owed. That is right while the ring here can hold it. After a longer
- * stall it cannot: the guest saw its DMA position jump and under-ran unless
- * its own buffer was larger, and the sync corrections pulled faster still.
- *
- * Once the stream has run for HDA_PACE_PRIME, the guest's audio is taken at
- * most 1/32 faster than real time plus a burst of HDA_PACE_BURST, the whole
- * ring. A debt beyond the burst is forgiven down to HDA_PACE_RESUME (the
- * guest's clock pauses during the stall) and the backend's ring covers the
- * stall. pace=off restores the old behaviour.
- * Based on OmacVM's qemu-hda-no-catch-up.patch (MIT).
- *
- * The burst must not be smaller than a stall that comes often. Forgiven time
- * comes back only at 1/32, so a main loop that is late by more than the burst
- * over and over (a frame of virgl work, coalesced timers) plays the guest's
- * audio slow.
- */
-#define HDA_PACE_BURST B_SIZE
-#define HDA_PACE_RESUME (B_SIZE / 8)
-#define HDA_PACE_PRIME (250 * SCALE_MS)
-
-static int64_t hda_audio_output_pace(HDAAudioStream *st, int64_t now,
-                                     int64_t wanted, int64_t to_transfer)
-{
-    int64_t bps = hda_bytes_per_second(st);
-
-    if (!st->state->pace || bps <= 0) {
-        return to_transfer;
-    }
-    if (!st->primed) {
-        if (now - st->run_ns < HDA_PACE_PRIME) {
-            st->pace_ns = now;
-            return to_transfer;
-        }
-        st->primed = true;
-        st->budget = HDA_PACE_BURST;
-    }
-    if (st->pace_ns && now > st->pace_ns) {
-        st->budget += muldiv64(now - st->pace_ns, bps + bps / 32,
-                               NANOSECONDS_PER_SECOND);
-    }
-    st->pace_ns = now;
-    st->budget = MIN(st->budget, (int64_t)HDA_PACE_BURST);
-    if (wanted - st->wpos > (int64_t)HDA_PACE_BURST) {
-        int64_t excess = wanted - st->wpos - HDA_PACE_RESUME;
-
-        st->buft_start += muldiv64(excess, NANOSECONDS_PER_SECOND, bps);
-        st->budget = MIN(st->budget, (int64_t)HDA_PACE_RESUME);
-        trace_hda_audio_pace_forgive(st->node->name, excess);
-    }
-    return MIN(to_transfer, st->budget & -4);
+    hda_timer_sync_adjust(st);
 }
 
 static void hda_audio_output_timer(void *opaque)
 {
     HDAAudioStream *st = opaque;
-
     int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+    int64_t to_transfer = MIN(hda_timer_due(st, now, st->wpos),
+                              B_SIZE - (st->wpos - st->rpos));
 
-    int64_t uptime = now - st->buft_start;
-    int64_t wpos = st->wpos;
-    int64_t rpos = st->rpos;
-    int64_t wanted_wpos;
-
-    if (uptime <= 0) {
-        /* wanted_wpos <= 0 */
-        goto out_timer;
-    }
-
-    wanted_wpos = muldiv64(uptime, hda_bytes_per_second(st),
-                           NANOSECONDS_PER_SECOND);
-    wanted_wpos &= -4; /* IMPORTANT! clip to frames */
-
-    if (wanted_wpos <= wpos) {
-        /* we already received the data */
-        goto out_timer;
-    }
-
-    int64_t to_transfer = MIN(B_SIZE - (wpos - rpos), wanted_wpos - wpos);
-    to_transfer = hda_audio_output_pace(st, now, wanted_wpos, to_transfer);
     while (to_transfer) {
-        uint32_t start = (wpos & B_MASK);
+        uint32_t start = st->wpos & B_MASK;
         uint32_t chunk = MIN(B_SIZE - start, to_transfer);
-        int rc = hda_codec_xfer(
-                &st->state->hda, st->stream, true, st->buf + start, chunk);
-        if (!rc) {
+
+        if (!hda_codec_xfer(&st->state->hda, st->stream, true,
+                            st->buf + start, chunk)) {
             break;
         }
-        wpos += chunk;
         to_transfer -= chunk;
         st->wpos += chunk;
-        st->budget -= chunk;
     }
-
-out_timer:
 
     if (st->running) {
         timer_mod_anticipate_ns(st->buft, now + HDA_TIMER_TICKS);
     }
 }
 
-static void hda_audio_output_cb(void *opaque, int avail)
+static void hda_audio_output_samples(HDAAudioStream *st, int64_t bytes)
 {
-    HDAAudioStream *st = opaque;
-
-    int64_t wpos = st->wpos;
-    int64_t rpos = st->rpos;
-
-    int64_t to_transfer = MIN(wpos - rpos, avail);
-
-    if (wpos - rpos == B_SIZE) {
-        /*
-         * Keep the queued samples (dropping them is an audible gap) and only
-         * discard the elapsed-time catch-up debt.
-         * Based on OmacVM's qemu-hda-full-ring-recovery.patch (MIT).
-         */
-        int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
-        st->buft_start = now - muldiv64(wpos, NANOSECONDS_PER_SECOND,
-                                       hda_bytes_per_second(st));
-        trace_hda_audio_overrun(st->node->name);
-    }
+    int64_t to_transfer = MIN(st->wpos - st->rpos, bytes);
 
     while (to_transfer) {
-        uint32_t start = (uint32_t) (rpos & B_MASK);
-        uint32_t chunk = (uint32_t) MIN(B_SIZE - start, to_transfer);
+        uint32_t start = st->rpos & B_MASK;
+        uint32_t chunk = MIN(B_SIZE - start, to_transfer);
         uint32_t written = audio_be_write(st->state->audio_be, st->voice.out,
                                           st->buf + start, chunk);
-        rpos += written;
         to_transfer -= written;
         st->rpos += written;
         if (chunk != written) {
             break;
         }
     }
+}
 
-    hda_timer_sync_adjust(st, (wpos - rpos) - (B_SIZE >> 1));
+/*
+ * Most backends want as many samples as there is time.  They get silence for the
+ * cushion, when the stream starts, and for the time that was left out.  Without
+ * that they would want more later, and take the cushion.  Others only fill a
+ * buffer, and played silence themselves while the main loop was late.
+ */
+static void hda_audio_output_cb(void *opaque, int avail)
+{
+    static uint8_t zero[1024];      /* all formats are signed */
+    HDAAudioStream *st = opaque;
+    int64_t passed = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) - st->adjusted;
+    int64_t silence;
+
+    if (passed < HDA_CUSHION * SCALE_MS && hda_ns(st, avail) < passed * 3 / 2) {
+        /* It just wants what it has played since the last time. */
+        st->owed = 0;
+    }
+    silence = MIN(st->owed + st->silence, avail);
+    while (silence) {
+        uint32_t chunk = MIN(sizeof(zero), silence);
+        uint32_t written = audio_be_write(st->state->audio_be, st->voice.out,
+                                          zero, chunk);
+        silence -= written;
+        avail -= written;
+        st->owed -= written;
+        if (chunk != written) {
+            break;
+        }
+    }
+    if (st->owed < 0) {
+        st->silence += st->owed;
+        st->owed = 0;
+    }
+
+    if (!silence) {
+        hda_audio_output_samples(st, avail);
+    }
+    hda_timer_sync_adjust(st);
 }
 
 static void hda_audio_set_running(HDAAudioStream *st, bool running)
@@ -451,13 +492,25 @@ static void hda_audio_set_running(HDAAudioStream *st, bool running)
         st->rpos = 0;
         st->wpos = 0;
         st->buft_start = now;
-        st->primed = false;
-        st->run_ns = now;
-        st->pace_ns = 0;
-        st->budget = 0;
+        st->adjusted = now;
+        st->ran = now;
+        st->interval = HDA_TIMER_TICKS;
+        st->behind = 0;
+        st->balanced = now;
+        if (st->output) {
+            st->silence = hda_cushion(st);
+            st->owed = 0;
+        } else {
+            st->wpos = hda_cushion(st);
+            memset(st->buf, 0, st->wpos);
+        }
         timer_mod_anticipate_ns(st->buft, now + HDA_TIMER_TICKS);
     } else {
         timer_del(st->buft);
+        if (st->output) {
+            /* The end of the sound, or all of a short one */
+            hda_audio_output_samples(st, B_SIZE);
+        }
     }
     if (st->output) {
         audio_be_set_active_out(st->state->audio_be, st->voice.out, st->running);
@@ -791,6 +844,7 @@ static int hda_audio_post_load(void *opaque, int version)
         st = a->st + i;
         if (st->node == NULL)
             continue;
+        hda_audio_set_running(st, false);
         hda_codec_parse_fmt(st->format, &st->as);
         hda_audio_setup(st);
         hda_audio_set_amp(st);
@@ -825,7 +879,8 @@ static const VMStateDescription vmstate_hda_audio_stream_buf = {
     .version_id = 1,
     .needed = vmstate_hda_audio_stream_buf_needed,
     .fields = (const VMStateField[]) {
-        VMSTATE_BUFFER(buf, HDAAudioStream),
+        /* The stream starts again with an empty buffer. */
+        VMSTATE_UNUSED(HDA_SAVED_BUFFER_SIZE),
         VMSTATE_INT64(rpos, HDAAudioStream),
         VMSTATE_INT64(wpos, HDAAudioStream),
         VMSTATE_TIMER_PTR(buft, HDAAudioStream),
@@ -873,7 +928,6 @@ static const Property hda_audio_properties[] = {
     DEFINE_AUDIO_PROPERTIES(HDAAudioState, audio_be),
     DEFINE_PROP_UINT32("debug", HDAAudioState, debug,   0),
     DEFINE_PROP_BOOL("mixer", HDAAudioState, mixer,  true),
-    DEFINE_PROP_BOOL("pace", HDAAudioState, pace, true),
 };
 
 static void hda_audio_init_output(HDACodecDevice *hda, Error **errp)
