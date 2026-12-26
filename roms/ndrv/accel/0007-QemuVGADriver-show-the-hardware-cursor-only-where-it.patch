@@ -1,0 +1,264 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: osy <osy@turing.llc>
+Date: Sat, 26 Dec 2026 00:57:26 -0800
+Subject: [PATCH] QemuVGADriver: show the hardware cursor only where it belongs
+
+When Mac OS could not make a hardware cursor of its pointer it drew the pointer
+itself, and the last cursor stayed on the screen. It also stayed when the screen
+was blanked and when the driver was closed.
+
+The hotspot was taken from the first draw even if the cursor was hidden and
+somewhere else. Pixels that invert the screen, like those of the text cursor,
+were black on black: give them a white edge. Offer the boot resolution also if
+its height is odd.
+
+Assisted-by: Claude:claude-opus-5-6
+---
+ QemuVGADriver/src/DriverQDCalls.c | 92 ++++++++++++++++++++-----------
+ QemuVGADriver/src/QemuEdid.c      | 10 ++--
+ QemuVGADriver/src/QemuVga.c       | 17 ++++--
+ QemuVGADriver/src/QemuVga.h       |  4 +-
+ 4 files changed, 76 insertions(+), 47 deletions(-)
+
+diff --git a/QemuVGADriver/src/DriverQDCalls.c b/QemuVGADriver/src/DriverQDCalls.c
+index 0e1bdaf..6379cd7 100644
+--- a/QemuVGADriver/src/DriverQDCalls.c
++++ b/QemuVGADriver/src/DriverQDCalls.c
+@@ -229,11 +229,8 @@ struct CursorColorTable {
+ };
+ 
+ /*
+- * No system-heap memory for the cursor: Mac OS 9 startup is fragile to any
+- * extra system-heap use by the driver (+7 KB made "Apple Audio Extension"
+- * crash in 3 of 4 boots, see PLAN.md F10). The 16 KiB PVMAC cursor slot in
+- * VRAM only needs its first 4 KiB for the 32x32 ARGB image the host reads,
+- * so the conversion buffers live in the rest of the slot.
++ * The 16 KiB PVMAC cursor slot in VRAM only needs its first 4 KiB for the 32x32
++ * ARGB image the host reads. The conversion buffers live in the rest of it.
+  */
+ #define SLOT_INDICES_OFFSET		0x2000	/* 4 KiB: VSLPrepare output (indices) */
+ #define SLOT_CLUT_OFFSET		0x3000	/* 2056 bytes: colour table */
+@@ -243,15 +240,57 @@ static struct CursorColorTable	*gCursorCLUT;
+ static UInt32					*gCursorEncodings;
+ static UInt32					*gCursorPixels;
+ 
+-Boolean
+-GraphicsCoreAllocHardwareCursor(void)
++void
++GraphicsCoreInitHardwareCursor(void)
+ {
+ 	char *slot = (char *)QemuVga_CursorSlot();
+ 
+ 	gCursorPixels = (UInt32 *)(slot + SLOT_INDICES_OFFSET);
+ 	gCursorCLUT = (struct CursorColorTable *)(slot + SLOT_CLUT_OFFSET);
+ 	gCursorEncodings = (UInt32 *)(slot + SLOT_ENCODINGS_OFFSET);
+-	return true;
++}
++
++/* A pixel of the converted cursor, or a transparent one outside of it */
++static UInt32
++CursorPixel(SInt32 x, SInt32 y, SInt32 w, SInt32 h)
++{
++	if (x < 0 || y < 0 || x >= w || y >= h)
++		return CURSOR_TRANSPARENT;
++	return gCursorPixels[y * w + x];
++}
++
++/*
++ * ARGB has no pixels that invert the screen, which the text cursor is made of.
++ * They are black, with a white edge so that they can be seen on black.
++ */
++static UInt32
++CursorColor(SInt32 x, SInt32 y, SInt32 w, SInt32 h)
++{
++	UInt32 p = CursorPixel(x, y, w, h);
++
++	if (p < CURSOR_CLUT_SIZE) {
++		RGBColor *c = &gCursorCLUT->ctTable[p].rgb;
++
++		return 0xff000000UL | ((UInt32)(c->red >> 8) << 16) |
++			   ((UInt32)(c->green >> 8) << 8) | (UInt32)(c->blue >> 8);
++	}
++	if (p == CURSOR_INVERT)
++		return 0xff000000UL;
++	if (CursorPixel(x - 1, y, w, h) == CURSOR_INVERT ||
++		CursorPixel(x + 1, y, w, h) == CURSOR_INVERT ||
++		CursorPixel(x, y - 1, w, h) == CURSOR_INVERT ||
++		CursorPixel(x, y + 1, w, h) == CURSOR_INVERT)
++		return 0xffffffffUL;
++	return 0;
++}
++
++/* Mac OS draws the pointer itself now: do not show the last one as well */
++static OSStatus
++CursorFailed(void)
++{
++	GLOBAL.cursorVisible = false;
++	QemuVga_CursorShow(false);
++	return controlErr;
+ }
+ 
+ /*
+@@ -315,38 +354,20 @@ GraphicsCoreSetHardwareCursor(VDSetHardwareCursorRec *setHwCursRec)
+ 	info.hardwareCursor = (Ptr)gCursorPixels;
+ 
+ 	if (!VSLPrepareCursorForHardwareCursor(setHwCursRec->csCursorRef, &desc, &info))
+-		return controlErr;
++		return CursorFailed();
+ 
+ 	w = info.cursorWidth;
+ 	h = info.cursorHeight;
+ 	if (w > PVMAC_CURSOR_EDGE || h > PVMAC_CURSOR_EDGE)
+-		return controlErr;
++		return CursorFailed();
+ 
+ 	/* gCursorPixels is w pixels wide; the slot is always 32x32 ARGB
+ 	 * (A,R,G,B byte order, i.e. a native big-endian 0xAARRGGBB word).
+-	 * Inverting pixels cannot be expressed in ARGB: draw them black.
+ 	 */
+ 	slot = QemuVga_CursorSlot();
+ 	for (y = 0; y < PVMAC_CURSOR_EDGE; y++) {
+-		for (x = 0; x < PVMAC_CURSOR_EDGE; x++) {
+-			UInt32 argb = 0;	/* transparent */
+-
+-			if (x < w && y < h) {
+-				UInt32 p = gCursorPixels[y * w + x];
+-
+-				if (p == CURSOR_INVERT) {
+-					argb = 0xff000000UL;
+-				} else if (p != CURSOR_TRANSPARENT && p < CURSOR_CLUT_SIZE) {
+-					RGBColor *c = &gCursorCLUT->ctTable[p].rgb;
+-
+-					argb = 0xff000000UL |
+-						   ((UInt32)(c->red >> 8) << 16) |
+-						   ((UInt32)(c->green >> 8) << 8) |
+-						   (UInt32)(c->blue >> 8);
+-				}
+-			}
+-			slot[y * PVMAC_CURSOR_EDGE + x] = argb;
+-		}
++		for (x = 0; x < PVMAC_CURSOR_EDGE; x++)
++			slot[y * PVMAC_CURSOR_EDGE + x] = CursorColor(x, y, w, h);
+ 	}
+ 
+ 	/* Hotspot is unknown until the next DrawHardwareCursor */
+@@ -374,15 +395,20 @@ GraphicsCoreDrawHardwareCursor(VDDrawHardwareCursorRec *drawHwCursRec)
+ 		SInt32 hx = m.h - GLOBAL.cursorX;
+ 		SInt32 hy = m.v - GLOBAL.cursorY;
+ 
+-		if (hx >= 0 && hx < PVMAC_CURSOR_EDGE && hy >= 0 && hy < PVMAC_CURSOR_EDGE) {
++		/* A cursor that is not visible need not be where the mouse is */
++		if (GLOBAL.cursorVisible && hx >= 0 && hx < PVMAC_CURSOR_EDGE &&
++			hy >= 0 && hy < PVMAC_CURSOR_EDGE) {
+ 			hotX = hx;
+ 			hotY = hy;
++			GLOBAL.cursorHotPending = false;
++		} else {
++			/* The place on the screen is right with any hotspot */
++			hotX = hotY = 0;
+ 		}
+ 		if (!QemuVga_CursorDefine(hotX, hotY)) {
+ 			GLOBAL.cursorSet = false;
+-			return controlErr;
++			return CursorFailed();
+ 		}
+-		GLOBAL.cursorHotPending = false;
+ 	}
+ 
+ 	QemuVga_CursorMove(GLOBAL.cursorX + hotX, GLOBAL.cursorY + hotY,
+diff --git a/QemuVGADriver/src/QemuEdid.c b/QemuVGADriver/src/QemuEdid.c
+index b46402c..174c146 100644
+--- a/QemuVGADriver/src/QemuEdid.c
++++ b/QemuVGADriver/src/QemuEdid.c
+@@ -88,7 +88,10 @@ void QemuVga_InitPanelModes(UInt32 width, UInt32 height)
+ 		panelModes[i].width = panelModes[i].height = 0;
+ 	if (width < 640 || height < 400 || InFixedTable(width, height))
+ 		return;
+-	for (i = 0; i < QV_NUM_PANEL; i++) {
++	/* the boot resolution as it is, so that it is found */
++	panelModes[0].width = width;
++	panelModes[0].height = height;
++	for (i = 1; i < QV_NUM_PANEL; i++) {
+ 		/* whole 8-pixel characters wide, even height, same shape */
+ 		w = (width * panelPermille[i] / 1000) & ~7UL;
+ 		h = ((w * height + width / 2) / width) & ~1UL;
+@@ -99,11 +102,6 @@ void QemuVga_InitPanelModes(UInt32 width, UInt32 height)
+ 	}
+ }
+ 
+-UInt32 QemuVga_NumModeIDs(void)
+-{
+-	return QV_NUM_MODES;
+-}
+-
+ void QemuVga_ModeSize(UInt32 index, UInt32 *width, UInt32 *height)
+ {
+ 	const struct _vMode *m = ModeAt(index);
+diff --git a/QemuVGADriver/src/QemuVga.c b/QemuVGADriver/src/QemuVga.c
+index 2ec3c52..55cc2cf 100644
+--- a/QemuVGADriver/src/QemuVga.c
++++ b/QemuVGADriver/src/QemuVga.c
+@@ -186,11 +186,8 @@ OSStatus QemuVga_Init(void)
+ 	 * pages (and the mode list, which is sized from boardFBMappedSize)
+ 	 * below it. Must run before the mode list is built.
+ 	 */
+-	if (QemuVga_ProbePvmac() && !GraphicsCoreAllocHardwareCursor()) {
+-		lprintf("PVMAC: no memory for the cursor, disabled\n");
+-		GLOBAL.hasHWCursor = false;
+-	}
+-	if (GLOBAL.hasHWCursor) {
++	if (QemuVga_ProbePvmac()) {
++		GraphicsCoreInitHardwareCursor();
+ 		if (GLOBAL.boardFBMappedSize > GLOBAL.cursorOffset)
+ 			GLOBAL.boardFBMappedSize = GLOBAL.cursorOffset;
+ 		if (GLOBAL.vramSize > GLOBAL.cursorOffset)
+@@ -271,6 +268,7 @@ OSStatus QemuVga_Close(void)
+ 	lprintf("Closing Driver...\n");
+ 
+ 	GLOBAL.isOpen = false;
++	QemuVga_CursorShow(false);
+ 	
+ 	QemuVga_DisableInterrupts();
+ 	if (GLOBAL.qdVBLInterrupt)
+@@ -410,6 +408,7 @@ OSStatus QemuVga_Blank(Boolean blank)
+ 		VgaWriteB(0x3c0, 0x3f);
+ 	}
+ 	GLOBAL.blanked = blank;
++	QemuVga_CursorShow(GLOBAL.cursorVisible);
+ 	return noErr;
+ }
+ 
+@@ -456,5 +455,11 @@ Boolean QemuVga_CursorDefine(UInt32 hotX, UInt32 hotY)
+ void QemuVga_CursorMove(SInt32 x, SInt32 y, Boolean visible)
+ {
+ 	PvmacWriteL(PVMAC_REG_CUR_POS, ((UInt32)(y & 0xffff) << 16) | (x & 0xffff));
+-	PvmacWriteL(PVMAC_REG_CUR_CTRL, visible ? 1 : 0);
++	QemuVga_CursorShow(visible);
++}
++
++void QemuVga_CursorShow(Boolean visible)
++{
++	if (GLOBAL.hasHWCursor)
++		PvmacWriteL(PVMAC_REG_CUR_CTRL, visible && !GLOBAL.blanked ? 1 : 0);
+ }
+diff --git a/QemuVGADriver/src/QemuVga.h b/QemuVGADriver/src/QemuVga.h
+index 35c82f2..edfbc1c 100644
+--- a/QemuVGADriver/src/QemuVga.h
++++ b/QemuVGADriver/src/QemuVga.h
+@@ -55,7 +55,6 @@ struct _vMode {
+ #define kQvNoMode                        0xffffffffUL
+ 
+ extern const struct _vMode qvModes[];
+-extern UInt32 QemuVga_NumModeIDs(void);
+ extern void QemuVga_InitPanelModes(UInt32 width, UInt32 height);
+ extern void QemuVga_ModeSize(UInt32 index, UInt32 *width, UInt32 *height);
+ extern Boolean QemuVga_ModeAvailable(UInt32 index);
+@@ -112,6 +111,7 @@ extern Boolean QemuVga_ProbePvmac(void);
+ extern UInt32 *QemuVga_CursorSlot(void);
+ extern Boolean QemuVga_CursorDefine(UInt32 hotX, UInt32 hotY);
+ extern void QemuVga_CursorMove(SInt32 x, SInt32 y, Boolean visible);
+-extern Boolean GraphicsCoreAllocHardwareCursor(void);
++extern void QemuVga_CursorShow(Boolean visible);
++extern void GraphicsCoreInitHardwareCursor(void);
+ 
+ #endif
