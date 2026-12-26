@@ -6851,6 +6851,174 @@ static void tcg_out_st_helper_args(TCGContext *s, const TCGLabelQemuLdst *ldst,
     tcg_out_helper_load_common_args(s, ldst, parm, info, next_arg);
 }
 
+#ifdef TCG_HAVE_RCG
+/*
+ * The temporaries that are set and have yet to be used, and the ops that did;
+ * and the ops whose temporaries nothing can use any more
+ */
+typedef struct UnusedTemps {
+    int nb, nb_dead;
+    struct {
+        TCGTemp *ts;
+        TCGOp *op;
+    } t[4];
+    TCGOp *dead[8];
+} UnusedTemps;
+
+static bool is_local_temp(const TCGTemp *ts)
+{
+    return ts->kind == TEMP_EBB || ts->kind == TEMP_TB;
+}
+
+/*
+ * No temporary is taken along a branch or past a label, so those that have not
+ * been used are not needed. Returns false if an op may be there for something
+ * else.
+ */
+static bool end_unused_temps(UnusedTemps *u)
+{
+    while (u->nb) {
+        TCGOp *op = u->t[--u->nb].op;
+
+        if (op->opc == INDEX_op_call || u->nb_dead == ARRAY_SIZE(u->dead)) {
+            return false;
+        }
+        for (int i = 1; i <= tcg_op_defs[op->opc].nb_iargs; i++) {
+            if (is_local_temp(arg_temp(op->args[i]))) {
+                return false;
+            }
+        }
+        u->dead[u->nb_dead++] = op;
+    }
+    return true;
+}
+
+/*
+ * Most TBs with RCG are gadgets, which take nothing in registers, and a few ops
+ * around them that check for an exit, set the pc and go on. All there is to
+ * find out about these is that each temporary is used once, or not at all. Do
+ * that in one pass and leave out the optimizer and the liveness passes, which
+ * take a third of the time of a translation. Globals are written back at once,
+ * and loaded again when they are used. Returns whether the TB is one of these.
+ */
+static bool liveness_of_gadgets(TCGContext *s)
+{
+    UnusedTemps u = { };
+    int nb_gadgets = 0;
+    TCGOp *op;
+
+    if (s->nb_indirects) {
+        return false;
+    }
+    QTAILQ_FOREACH(op, &s->ops, link) {
+        int nb_oargs = 0, nb_iargs = 0;
+        TCGLifeData life = 0;
+
+        switch (op->opc) {
+        case INDEX_op_rich:
+            if (op->args[3] & TCG_RICH_PURE) {
+                /* It may go if the globals it writes are not read. */
+                return false;
+            }
+            nb_gadgets++;
+            break;
+        case INDEX_op_rich_br:
+            nb_gadgets++;
+            /* fall through */
+        case INDEX_op_set_label:
+            if (!end_unused_temps(&u)) {
+                return false;
+            }
+            break;
+        case INDEX_op_insn_start:
+        case INDEX_op_goto_tb:
+        case INDEX_op_exit_tb:
+        case INDEX_op_br:
+        case INDEX_op_mb:
+        case INDEX_op_discard:
+            break;
+        case INDEX_op_call:
+            nb_oargs = TCGOP_CALLO(op);
+            nb_iargs = TCGOP_CALLI(op);
+            break;
+        case INDEX_op_brcond:
+            /*
+             * The optimizer turns others into what the back end has. This is
+             * the check at the start of a TB.
+             */
+            if (op->args[2] != TCG_COND_LT ||
+                !is_local_temp(arg_temp(op->args[0]))) {
+                return false;
+            }
+            /* fall through */
+        case INDEX_op_mov:
+        case INDEX_op_add:
+        case INDEX_op_and:
+        case INDEX_op_extract:
+        case INDEX_op_extu_i32_i64:
+        case INDEX_op_ld:
+        case INDEX_op_st:
+        case INDEX_op_st8:
+        case INDEX_op_goto_ptr:
+            nb_oargs = tcg_op_defs[op->opc].nb_oargs;
+            nb_iargs = tcg_op_defs[op->opc].nb_iargs;
+            break;
+        default:
+            return false;
+        }
+
+        /* Inputs first: an op can write the temporary that it reads. */
+        for (int i = nb_oargs; i < nb_oargs + nb_iargs; i++) {
+            TCGTemp *ts = arg_temp(op->args[i]);
+
+            if (is_local_temp(ts)) {
+                int k = 0;
+
+                while (k < u.nb && u.t[k].ts != ts) {
+                    k++;
+                }
+                if (k == u.nb) {
+                    return false;
+                }
+                u.t[k] = u.t[--u.nb];
+            }
+            life |= DEAD_ARG << i;
+        }
+        if (op->opc == INDEX_op_brcond && !end_unused_temps(&u)) {
+            return false;
+        }
+        for (int i = 0; i < nb_oargs; i++) {
+            TCGTemp *ts = arg_temp(op->args[i]);
+
+            if (!is_local_temp(ts)) {
+                life |= (SYNC_ARG | DEAD_ARG) << i;
+            } else if (nb_oargs > 1 || u.nb == ARRAY_SIZE(u.t)) {
+                return false;
+            } else {
+                for (int k = 0; k < u.nb; k++) {
+                    if (u.t[k].ts == ts) {
+                        return false;
+                    }
+                }
+                u.t[u.nb].ts = ts;
+                u.t[u.nb++].op = op;
+            }
+        }
+        memset(op->output_pref, 0, sizeof(op->output_pref));
+        op->life = life;
+    }
+    if (!nb_gadgets || !end_unused_temps(&u)) {
+        return false;
+    }
+
+    /* Only now is it sure that no other pass needs them. */
+    while (u.nb_dead) {
+        tcg_op_remove(s, u.dead[--u.nb_dead]);
+    }
+    return true;
+}
+#endif
+
 int tcg_gen_code(TCGContext *s, TranslationBlock *tb, uint64_t pc_start)
 {
     int i, num_insns;
@@ -6887,6 +7055,11 @@ int tcg_gen_code(TCGContext *s, TranslationBlock *tb, uint64_t pc_start)
     /* Do not reuse any EBB that may be allocated within the TB. */
     tcg_temp_ebb_reset_freed(s);
 
+#ifdef TCG_HAVE_RCG
+    if (liveness_of_gadgets(s)) {
+        goto passes_done;
+    }
+#endif
     tcg_optimize(s);
 
     reachable_code_pass(s);
@@ -6912,6 +7085,9 @@ int tcg_gen_code(TCGContext *s, TranslationBlock *tb, uint64_t pc_start)
         }
     }
 
+#ifdef TCG_HAVE_RCG
+passes_done:
+#endif
     if (unlikely(qemu_loglevel_mask(CPU_LOG_TB_OP_OPT)
                  && qemu_log_in_addr_range(pc_start))) {
         FILE *logfile = qemu_log_trylock();
