@@ -80,7 +80,9 @@ struct HvdbtVcpu {
     bool kicked, stop, memory_changed;
     QemuMutex halt_lock;
     QemuCond halt_cond;
-    bool woken;
+    bool woken, halting;
+    /* Only for the thread of the vCPU: how long to wait without sleeping */
+    uint64_t halt_poll;
 };
 
 static struct {
@@ -161,13 +163,20 @@ static uint8_t *ram_frame(uint32_t frame)
 /* Any thread: makes the vCPU come here from the VM, or from CALL_HALT. */
 static void vcpu_kick(HvdbtVcpu *v)
 {
+    bool halting;
+
     qatomic_store_release(&v->kicked, true);
     qemu_mutex_lock(&v->halt_lock);
-    v->woken = true;
-    qemu_cond_signal(&v->halt_cond);
+    qatomic_store_release(&v->woken, true);
+    halting = v->halting;
+    if (halting) {
+        qemu_cond_signal(&v->halt_cond);
+    }
     qemu_mutex_unlock(&v->halt_lock);
-    /* If it is not in hv_vcpu_run() now it returns at once the next time. */
-    hv_vcpus_exit(&v->hv, 1);
+    if (!halting) {
+        /* If it is not in hv_vcpu_run() it returns at once the next time. */
+        hv_vcpus_exit(&v->hv, 1);
+    }
 }
 
 void hvdbt_vcpu_stop(HvdbtVcpu *v)
@@ -1214,23 +1223,56 @@ static uint32_t irq_state(HvdbtVcpu *v)
     return state;
 }
 
+/*
+ * To sleep and be woken by another thread takes longer than what a vCPU often
+ * waits for, which is the answer of another one.  So wait for a moment first,
+ * but only if that would have been long enough the last time.
+ */
+#define HALT_POLL_MAX   NS_TO_TICKS(100000)
+
+static void halt_wait(HvdbtVcpu *v)
+{
+    uint64_t start = mach_absolute_time(), now = start;
+    bool earlier = qatomic_load_acquire(&v->woken);
+
+    while (now - start < v->halt_poll && !qatomic_load_acquire(&v->woken)) {
+        for (int i = 0; i < 16; i++) {
+            cpu_relax();
+        }
+        now = mach_absolute_time();
+    }
+    qemu_mutex_lock(&v->halt_lock);
+    while (!v->woken) {
+        qemu_cond_wait(&v->halt_cond, &v->halt_lock);
+    }
+    qatomic_set(&v->woken, false);
+    qemu_mutex_unlock(&v->halt_lock);
+    if (!earlier) {
+        v->halt_poll = mach_absolute_time() - start < HALT_POLL_MAX ?
+                       HALT_POLL_MAX : 0;
+    }
+}
+
+static void halt_set(HvdbtVcpu *v, bool halting)
+{
+    QEMU_LOCK_GUARD(&v->halt_lock);
+    v->halting = halting;
+}
+
 static void call_halt(HvdbtVcpu *v)
 {
     uint32_t state = 0;
 
     /* It keeps nothing from the code cache while it sleeps. */
     gate_leave();
+    halt_set(v, true);
     do {
-        qemu_mutex_lock(&v->halt_lock);
-        while (!v->woken) {
-            qemu_cond_wait(&v->halt_cond, &v->halt_lock);
-        }
-        v->woken = false;
-        qemu_mutex_unlock(&v->halt_lock);
+        halt_wait(v);
         v->ops.interrupt(v->opaque, false, &state);
     } while (!(state & (IRQ_WAITING | IRQ_STOP)) &&
              !qatomic_load_acquire(&v->stop) &&
              !qatomic_load_acquire(&v->memory_changed));
+    halt_set(v, false);
     gate_enter();
 }
 
