@@ -1,0 +1,29 @@
+OpenBIOS for the Power Macs, with sound
+=======================================
+
+pc-bios/openbios-ppc is the PowerPC firmware with the Screamer sound chip of the
+mac99 and g3beige machines. It is made of
+
+ * OpenBIOS at the commit of the submodule roms/openbios,
+   e5ac46dd24e6216c36aa80462af25457e7029440
+ * 0001-macio-add-awacs-screamer-device.patch, the commit
+   e1e703ac0ad615ab0d7edea54db600aaa629bf07 of
+   https://github.com/mcayland/openbios
+ * 0002-macio-end-the-sound-objects-property-with-an-empty-s.patch, without
+   which Mac OS 9 can stop with a system error while it starts
+
+When the submodule is updated, this image has to be built again.
+
+To build it, with a compiler for PowerPC and toke from fcode-utils:
+
+  git -C roms/openbios am --keep-cr ../openbios-ppc-screamer/*.patch
+  cd roms/openbios
+  CROSS_COMPILE=powerpc-linux-gnu- ./config/scripts/switch-arch qemu-ppc
+  make
+  cp obj-ppc/openbios-qemu.elf ../../pc-bios/openbios-ppc
+
+The image here was built on Debian 8 for PowerPC with GCC 4.9, without
+CROSS_COMPILE and without the two warning options which that version of GCC does
+not have (-Wbuiltin-declaration-mismatch and -Wimplicit-fallthrough).
+
+OpenBIOS is licensed under the GNU GPL version 2.
