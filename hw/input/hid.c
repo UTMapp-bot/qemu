@@ -121,6 +121,45 @@ static int hid_abs_position(const HIDState *hs, int value)
                   INPUT_EVENT_ABS_MAX;
 }
 
+/*
+ * A pen that is on the tablet while the left button is down. Mac OS X tells
+ * programs about a pen when it comes into the range of the tablet, and some,
+ * such as Photoshop, ignore a pen that they have not been told about. They also
+ * take the strokes of another mouse for those of a pen that is in range. So it
+ * leaves the range when it has not moved for a while, as a real one does.
+ */
+#define HID_PEN_REST_NS     NANOSECONDS_PER_SECOND
+#define HID_PEN_IN_RANGE    0x01
+#define HID_PEN_TIP         0x02
+
+static void hid_pen_timer(void *opaque)
+{
+    HIDState *hs = opaque;
+
+    if (!hs->n) {
+        hs->pen_away = true;
+        hs->idle_pending = true;
+        hs->event(hs);
+    }
+}
+
+/* The byte for the report; the event is new if there is one in the queue */
+static uint8_t hid_pen_state(HIDState *hs, int32_t buttons_state, bool is_new)
+{
+    bool tip = buttons_state & 0x01;
+
+    if (is_new) {
+        hs->pen_away = false;
+        if (buttons_state) {
+            timer_del(hs->pen_timer);
+        } else {
+            timer_mod(hs->pen_timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
+                                     HID_PEN_REST_NS);
+        }
+    }
+    return (hs->pen_away ? 0 : HID_PEN_IN_RANGE) | (tip ? HID_PEN_TIP : 0);
+}
+
 static void hid_pointer_event(DeviceState *dev, QemuConsole *src,
                               QemuInputEvent *evt)
 {
@@ -207,6 +246,12 @@ static void hid_pointer_sync(DeviceState *dev)
          */
         if (curr->buttons_state == prev->buttons_state) {
             event_compression = true;
+        }
+        /* A stroke of a pen starts and ends where the button has changed */
+        if (hs->has_pen &&
+            hs->ptr.queue[(hs->head + hs->n - 2) & QUEUE_MASK].buttons_state !=
+            prev->buttons_state) {
+            event_compression = false;
         }
     }
 
@@ -375,6 +420,7 @@ int hid_pointer_poll(HIDState *hs, uint8_t *buf, int len)
 {
     int dx, dy, dz, dw, l;
     int index;
+    bool is_new = hs->n;
     HIDPointerEvent *e;
 
     hs->idle_pending = false;
@@ -450,6 +496,9 @@ int hid_pointer_poll(HIDState *hs, uint8_t *buf, int len)
         if (hs->has_hwheel && len > l) {
             buf[l++] = dw;
         }
+        if (hs->has_pen && len > l) {
+            buf[l++] = hid_pen_state(hs, e->buttons_state, is_new);
+        }
         break;
 
     default:
@@ -517,6 +566,10 @@ void hid_reset(HIDState *hs)
     case HID_MOUSE:
     case HID_TABLET:
         memset(hs->ptr.queue, 0, sizeof(hs->ptr.queue));
+        hs->pen_away = true;
+        if (hs->pen_timer) {
+            timer_del(hs->pen_timer);
+        }
         break;
     }
     hs->head = 0;
@@ -531,6 +584,8 @@ void hid_free(HIDState *hs)
 {
     qemu_input_handler_unregister(hs->s);
     hid_del_idle_timer(hs);
+    timer_free(hs->pen_timer);
+    hs->pen_timer = NULL;
 }
 
 static const QemuInputHandler hid_keyboard_handler = {
@@ -568,6 +623,9 @@ void hid_init(HIDState *hs, int kind, HIDEventFunc event)
     } else if (hs->kind == HID_TABLET) {
         hs->s = qemu_input_handler_register((DeviceState *)hs,
                                             &hid_tablet_handler);
+        if (hs->has_pen) {
+            hs->pen_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, hid_pen_timer, hs);
+        }
     }
 }
 
@@ -642,6 +700,25 @@ static const VMStateDescription vmstate_hid_ptr_hwheel = {
     }
 };
 
+static bool hid_pen_needed(void *opaque)
+{
+    HIDState *s = opaque;
+
+    return s->has_pen;
+}
+
+static const VMStateDescription vmstate_hid_ptr_pen = {
+    .name = "HIDPointerDevice/pen",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .needed = hid_pen_needed,
+    .fields = (const VMStateField[]) {
+        VMSTATE_BOOL(pen_away, HIDState),
+        VMSTATE_TIMER_PTR(pen_timer, HIDState),
+        VMSTATE_END_OF_LIST()
+    }
+};
+
 const VMStateDescription vmstate_hid_ptr_device = {
     .name = "HIDPointerDevice",
     .version_id = 1,
@@ -658,6 +735,7 @@ const VMStateDescription vmstate_hid_ptr_device = {
     },
     .subsections = (const VMStateDescription * const []) {
         &vmstate_hid_ptr_hwheel,
+        &vmstate_hid_ptr_pen,
         NULL
     }
 };
