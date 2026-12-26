@@ -3774,6 +3774,348 @@ TRANS_FLAGS2(ISA310, VMODUQ, do_vx_helper, gen_helper_VMODUQ)
 #undef DIVS64
 #undef DIVU64
 
+/***                  AltiVec floating point on the host                   ***/
+
+/* Opcodes: the low 6 bits for VA form, else all 11 */
+enum {
+    VFP_VMADDFP = 46,
+    VFP_VNMSUBFP = 47,
+    VMX_VSLDOI = 44,
+    VFP_VADDFP = 10,
+    VFP_VSUBFP = 74,
+    VFP_VREFP = 266,
+    VFP_VRSQRTEFP = 330,
+    VFP_VRFIN = 522,
+    VFP_VRFIZ = 586,
+    VFP_VRFIP = 650,
+    VFP_VRFIM = 714,
+    VFP_VCFUX = 778,
+    VFP_VCFSX = 842,
+    VFP_VCTUXS = 906,
+    VFP_VCTSXS = 970,
+    VFP_VMAXFP = 1034,
+    VFP_VMINFP = 1098,
+    VFP_VCMPEQFP = 198,
+    VFP_VCMPGEFP = 454,
+    VFP_VCMPGTFP = 710,
+    VFP_VCMPBFP = 966,
+    VFP_VCMP_RC = 1024,
+    VMX_VMRGHW = 140,
+    VMX_VMRGLW = 396,
+    VMX_VSPLTW = 652,
+    VMX_VSPLTISB = 780,
+    VMX_VSPLTISH = 844,
+    VMX_VSPLTISW = 908,
+    VMX_VOR = 1156,
+    VMX_VXOR = 1220,
+};
+
+/*
+ * Keep account of the VRs in which every element is known to be a normal
+ * number, zero or infinity, be it because an instruction before looked at them.
+ * On a CPU without VSX, only the primary opcode 4 and vector loads write to
+ * VRs: of primary opcode 31, those whose extended opcode ends in 6 or 7 and
+ * does not have the bit that makes a store of it.  Others may match, too.
+ */
+static void vfp_track_clean(DisasContext *ctx, uint32_t insn)
+{
+    uint32_t a = 1u << rA(insn), b = 1u << rB(insn), t = 1u << rD(insn);
+    bool clean = ctx->vfp_result_clean;
+
+    if (!ctx->fp_host_cvt ||
+        (opc1(insn) != 4 &&
+         (opc1(insn) != 31 || (extract32(insn, 1, 10) & 0x9e) != 6))) {
+        return;
+    }
+    if (opc1(insn) == 4) {
+        switch (extract32(insn, 0, 11)) {
+        case VMX_VSPLTW:
+            clean = ctx->vfp_clean & b;
+            break;
+        case VMX_VMRGHW:
+        case VMX_VMRGLW:
+            clean = (ctx->vfp_clean & a) && (ctx->vfp_clean & b);
+            break;
+        case VMX_VOR:
+            clean = a == b && (ctx->vfp_clean & a);
+            break;
+        case VMX_VXOR:
+            clean = a == b;
+            break;
+        case VMX_VSPLTISB:
+        case VMX_VSPLTISH:
+        case VMX_VSPLTISW:
+            clean = SIMM5(insn) == 0;
+            break;
+        default:
+            if (extract32(insn, 0, 6) == VMX_VSLDOI) {
+                clean = !(VSH(insn) & 3) &&
+                    (ctx->vfp_clean & a) && (ctx->vfp_clean & b);
+            }
+            break;
+        }
+    }
+    ctx->vfp_clean = clean ? ctx->vfp_clean | t : ctx->vfp_clean & ~t;
+}
+
+#ifndef CONFIG_USER_ONLY
+static TCGv_vec vfp_const(uint32_t v)
+{
+    return tcg_constant_vec(TCG_TYPE_V128, MO_32, v);
+}
+
+static void gen_vfp_host_slow(DisasContext *ctx, const HostFpSlowPath *sp)
+{
+    ctx->opcode = sp->opcode;
+    sp->insn(ctx);
+}
+
+/* Join what vfp_tmp[1] has to what the checks before found, in vfp_tmp[0]. */
+static void gen_vfp_join_check(DisasContext *ctx, bool *checked)
+{
+    if (*checked) {
+        tcg_gen_umin_vec(MO_32, ctx->vfp_tmp[0], ctx->vfp_tmp[0],
+                         ctx->vfp_tmp[1]);
+    } else {
+        tcg_gen_mov_vec(ctx->vfp_tmp[0], ctx->vfp_tmp[1]);
+        *checked = true;
+    }
+}
+
+/*
+ * The checks give, for each element, a value whose upper 8 bits are zero if one
+ * fails.  This one is that VR @regno, in @v, has no subnormal number, and not
+ * the smallest normal one either, which makes the test at the end shorter.
+ */
+static void gen_vfp_check_operand(DisasContext *ctx, bool *checked,
+                                  int regno, TCGv_vec v)
+{
+    TCGv_vec t = ctx->vfp_tmp[1];
+
+    if (ctx->vfp_clean & (1u << regno)) {
+        return;
+    }
+    /* 2 * |v| - 1, where zero becomes the largest number */
+    tcg_gen_add_vec(MO_32, t, v, v);
+    tcg_gen_add_vec(MO_32, t, t, vfp_const(-1));
+    gen_vfp_join_check(ctx, checked);
+}
+
+/* This one is that @v is zero, or that |v| > @min, and thus no NaN. */
+static void gen_vfp_check_number(DisasContext *ctx, bool *checked,
+                                 TCGv_vec v, uint32_t min)
+{
+    TCGv_vec t = ctx->vfp_tmp[1], z = ctx->vfp_tmp[2];
+
+    tcg_gen_fp2_vec(TCG_FP_CMP_ABS_GT, MO_32, t, v, vfp_const(min));
+    tcg_gen_fp2_vec(TCG_FP_CMP_EQ, MO_32, z, v, vfp_const(0));
+    tcg_gen_or_vec(MO_32, t, t, z);
+    gen_vfp_join_check(ctx, checked);
+}
+
+static void gen_vfp_convert_to_int(DisasContext *ctx, bool sign, TCGv_vec r,
+                                   TCGv_vec b)
+{
+    int uim = UIMM5(ctx->opcode);
+    TCGv_vec t = tcg_temp_new_vec(TCG_TYPE_V128);
+    TCGv_vec sat = tcg_temp_new_vec(TCG_TYPE_V128);
+    TCGv_vec x = b;
+
+    /* A power of 2 changes nothing but the exponent; infinity saturates. */
+    if (uim) {
+        x = tcg_temp_new_vec(TCG_TYPE_V128);
+        tcg_gen_fp2_vec(TCG_FP_MUL, MO_32, x, b, vfp_const((127 + uim) << 23));
+    }
+    if (sign) {
+        tcg_gen_fp1_vec(TCG_FP_TO_SINT, MO_32, r, x);
+        /* x >= 2^31 || x < -2^31 */
+        tcg_gen_fp2_vec(TCG_FP_CMP_GE, MO_32, t, x, vfp_const(0x4f000000));
+        tcg_gen_fp2_vec(TCG_FP_CMP_GT, MO_32, sat, vfp_const(0xcf000000), x);
+    } else {
+        tcg_gen_fp1_vec(TCG_FP_TO_UINT, MO_32, r, x);
+        /* x >= 2^32 || x <= -1 */
+        tcg_gen_fp2_vec(TCG_FP_CMP_GE, MO_32, t, x, vfp_const(0x4f800000));
+        tcg_gen_fp2_vec(TCG_FP_CMP_GE, MO_32, sat, vfp_const(0xbf800000), x);
+    }
+    tcg_gen_or_vec(MO_32, t, t, sat);
+    tcg_gen_ld_vec(sat, tcg_env, offsetof(CPUPPCState, vscr_sat));
+    tcg_gen_or_vec(MO_32, sat, sat, t);
+    tcg_gen_st_vec(sat, tcg_env, offsetof(CPUPPCState, vscr_sat));
+}
+
+/*
+ * AltiVec rounds to nearest and has no exception flags, so the host gives the
+ * right result unless there is a NaN, or a subnormal number, which VSCR[NJ]
+ * makes zero, among the operands, or the result is one or has been tiny before
+ * rounding.  Then @insn, which calls the helper, runs in a slow path as for
+ * scalar floating point.
+ */
+static bool gen_vfp_host(DisasContext *ctx, void (*insn)(DisasContext *ctx))
+{
+    static const TCGOpcode vecop_list[] = {
+        INDEX_op_add_vec, INDEX_op_umin_vec, 0
+    };
+    enum { MIN_NORMAL = 0x00800000, TWO_POW_M100 = 0x0d800000 };
+    int va = rA(ctx->opcode), vb = rB(ctx->opcode), vc = rC(ctx->opcode);
+    uint32_t op = extract32(ctx->opcode, 0, 11);
+    bool rc = false, checked = false, result_clean = true;
+    TCGv_vec a, b, r, t;
+    const TCGOpcode *hold;
+
+    if (!ctx->fp_host_cvt || opc1(ctx->opcode) != 4 ||
+        tcg_can_emit_vec_op(INDEX_op_uminv_vec, TCG_TYPE_V128, MO_32) <= 0 ||
+        !tcg_can_emit_vecop_list(vecop_list, TCG_TYPE_V128, MO_32)) {
+        return false;
+    }
+    if ((op & 0x3e) == VFP_VMADDFP) {
+        op &= 0x3f;
+    }
+
+    if (!ctx->vfp_tmp[0]) {
+        for (int i = 0; i < ARRAY_SIZE(ctx->vfp_tmp); i++) {
+            ctx->vfp_tmp[i] = tcg_temp_new_vec(TCG_TYPE_V128);
+        }
+    }
+
+    hold = tcg_swap_vecop_list(vecop_list);
+    r = tcg_temp_new_vec(TCG_TYPE_V128);
+    switch (op) {
+    case VFP_VMADDFP:
+    case VFP_VNMSUBFP:
+        a = get_avr_vec(va);
+        b = get_avr_vec(vb);
+        t = get_avr_vec(vc);
+        tcg_gen_fpmadd_vec(op == VFP_VMADDFP ? 0 :
+                           TCG_FP_NEG_C | TCG_FP_NEG_RESULT,
+                           MO_32, r, a, t, b);
+        gen_vfp_check_operand(ctx, &checked, va, a);
+        gen_vfp_check_operand(ctx, &checked, vb, b);
+        gen_vfp_check_operand(ctx, &checked, vc, t);
+        gen_vfp_check_number(ctx, &checked, r, MIN_NORMAL);
+        ctx->vfp_clean |= 1u << va | 1u << vb | 1u << vc;
+        break;
+    case VFP_VADDFP:
+    case VFP_VSUBFP:
+        a = get_avr_vec(va);
+        b = get_avr_vec(vb);
+        tcg_gen_fp2_vec(op == VFP_VADDFP ? TCG_FP_ADD : TCG_FP_SUB,
+                        MO_32, r, a, b);
+        /*
+         * A subnormal operand does not change a result of 2^-100 or more, nor
+         * one of zero, so there is no need to look at the operands.
+         */
+        gen_vfp_check_number(ctx, &checked, r, TWO_POW_M100);
+        break;
+    case VFP_VMAXFP:
+    case VFP_VMINFP:
+        a = get_avr_vec(va);
+        b = get_avr_vec(vb);
+        tcg_gen_fp2_vec(op == VFP_VMAXFP ? TCG_FP_MAX : TCG_FP_MIN,
+                        MO_32, r, a, b);
+        if (!(ctx->vfp_clean & (1u << va)) || !(ctx->vfp_clean & (1u << vb))) {
+            /* A subnormal operand which is not the result does not matter. */
+            gen_vfp_check_number(ctx, &checked, r, MIN_NORMAL);
+        }
+        break;
+    case VFP_VREFP:
+    case VFP_VRSQRTEFP:
+        b = get_avr_vec(vb);
+        t = b;
+        if (op == VFP_VRSQRTEFP) {
+            t = tcg_temp_new_vec(TCG_TYPE_V128);
+            tcg_gen_fp1_vec(TCG_FP_SQRT, MO_32, t, b);
+        }
+        tcg_gen_fp2_vec(TCG_FP_DIV, MO_32, r, vfp_const(0x3f800000), t);
+        gen_vfp_check_operand(ctx, &checked, vb, b);
+        gen_vfp_check_number(ctx, &checked, r, MIN_NORMAL);
+        ctx->vfp_clean |= 1u << vb;
+        break;
+    case VFP_VRFIN:
+    case VFP_VRFIZ:
+    case VFP_VRFIP:
+    case VFP_VRFIM:
+        b = get_avr_vec(vb);
+        tcg_gen_fp1_vec(op == VFP_VRFIN ? TCG_FP_ROUND_NEAREST :
+                        op == VFP_VRFIZ ? TCG_FP_ROUND_ZERO :
+                        op == VFP_VRFIP ? TCG_FP_ROUND_UP : TCG_FP_ROUND_DOWN,
+                        MO_32, r, b);
+        if (!(ctx->vfp_clean & (1u << vb))) {
+            gen_vfp_check_number(ctx, &checked, b, MIN_NORMAL);
+            ctx->vfp_clean |= 1u << vb;
+        }
+        break;
+    case VFP_VCMPEQFP:
+    case VFP_VCMPGEFP:
+    case VFP_VCMPGTFP:
+    case VFP_VCMPBFP:
+    case VFP_VCMPEQFP | VFP_VCMP_RC:
+    case VFP_VCMPGEFP | VFP_VCMP_RC:
+    case VFP_VCMPGTFP | VFP_VCMP_RC:
+    case VFP_VCMPBFP | VFP_VCMP_RC:
+        rc = op & VFP_VCMP_RC;
+        op &= ~VFP_VCMP_RC;
+        result_clean = false;
+        a = get_avr_vec(va);
+        b = get_avr_vec(vb);
+        if (op != VFP_VCMPBFP) {
+            tcg_gen_fp2_vec(op == VFP_VCMPEQFP ? TCG_FP_CMP_EQ :
+                            op == VFP_VCMPGEFP ? TCG_FP_CMP_GE : TCG_FP_CMP_GT,
+                            MO_32, r, a, b);
+        } else {
+            /* Bit 31: !(a <= b), bit 30: !(a >= -b) */
+            t = tcg_temp_new_vec(TCG_TYPE_V128);
+            tcg_gen_fp2_vec(TCG_FP_CMP_GE, MO_32, r, b, a);
+            tcg_gen_andc_vec(MO_32, r, vfp_const(1u << 31), r);
+            tcg_gen_xor_vec(MO_32, t, b, vfp_const(1u << 31));
+            tcg_gen_fp2_vec(TCG_FP_CMP_GE, MO_32, t, a, t);
+            tcg_gen_andc_vec(MO_32, t, vfp_const(1u << 30), t);
+            tcg_gen_or_vec(MO_32, r, r, t);
+        }
+        gen_vfp_check_operand(ctx, &checked, va, a);
+        gen_vfp_check_operand(ctx, &checked, vb, b);
+        break;
+    case VFP_VCFUX:
+    case VFP_VCFSX:
+        tcg_gen_fp1_vec(op == VFP_VCFUX ? TCG_FP_FROM_UINT : TCG_FP_FROM_SINT,
+                        MO_32, r, get_avr_vec(vb));
+        if (UIMM5(ctx->opcode)) {
+            tcg_gen_fp2_vec(TCG_FP_MUL, MO_32, r, r,
+                            vfp_const((127 - UIMM5(ctx->opcode)) << 23));
+        }
+        break;
+    case VFP_VCTUXS:
+    case VFP_VCTSXS:
+        gen_vfp_convert_to_int(ctx, op == VFP_VCTSXS, r, get_avr_vec(vb));
+        result_clean = false;
+        break;
+    default:
+        tcg_swap_vecop_list(hold);
+        return false;
+    }
+
+    if (checked) {
+        TCGLabel *slow = gen_fp_slow_path(ctx, gen_vfp_host_slow);
+        TCGv_i64 min = tcg_temp_new_i64();
+
+        QSIMPLEQ_LAST(&ctx->fp_slow_paths, HostFpSlowPath, next)->insn = insn;
+        tcg_gen_uminv_vec(MO_32, min, ctx->vfp_tmp[0]);
+        tcg_gen_brcondi_i64(TCG_COND_TSTEQ, min, 0xff000000, slow);
+    }
+    set_avr_vec(rD(ctx->opcode), r);
+    if (rc) {
+        do_vcmp_rc(rD(ctx->opcode));
+    }
+    ctx->vfp_result_clean = result_clean;
+    tcg_swap_vecop_list(hold);
+    return true;
+}
+#else
+static bool gen_vfp_host(DisasContext *ctx, void (*insn)(DisasContext *ctx))
+{
+    return false;
+}
+#endif /* !CONFIG_USER_ONLY */
+
 #undef GEN_VXFORM
 #undef GEN_VXFORM_207
 #undef GEN_VXFORM_DUAL
