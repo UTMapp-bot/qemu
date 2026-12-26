@@ -67,7 +67,7 @@ def _reads(line):
 
 def create_tlb_fastpath(is_write, miss_label="0", size=None, align=None,
                         ordered=False, addr="Xn", env="x14", tmp=TMP,
-                        tlb=None, cmp_operand="tlb_cmp"):
+                        tlb=None, cmp_operand="tlb_cmp", also=None):
     """ The lines of a softmmu TLB lookup of addr, for a gadget's fast path,
     which skips the call into the C runtime when the guest page is in the
     TLB.
@@ -88,7 +88,10 @@ def create_tlb_fastpath(is_write, miss_label="0", size=None, align=None,
     operands, which tlb_operands() gives for the same is_write and align.
     The comparator's operand is named cmp_operand. tlb, if given, is a
     register that holds the offset from env of the CPUTLBDescFast to use, in
-    place of the tlb_ofs operand.
+    place of the tlb_ofs operand. also, if given, is a pair of the operand of
+    another comparator that must match too, for one lookup before a load and a
+    store, and of a register to clobber for it. It takes neither align nor
+    ordered.
 
     Clobbers the three registers of tmp. addr and env must be none of them.
     """
@@ -97,6 +100,8 @@ def create_tlb_fastpath(is_write, miss_label="0", size=None, align=None,
     assert align is None or size is None or size <= align, (size, align)
     assert _x(addr) not in tmp and env not in tmp, (addr, env, tmp)
     size = size or 8
+    assert not also or not (align or ordered or
+                            also[1] in (*tmp, _x(addr), env)), also
 
     if tlb:
         lookup = [f"add {out}, {env}, {tlb}", f"ldp {t}, {out}, [{out}]"]
@@ -116,6 +121,7 @@ def create_tlb_fastpath(is_write, miss_label="0", size=None, align=None,
 
         # Load the tlb comparator into t, and the fast path addend into out.
         f"ldr {t}, [{out}, %[{cmp_operand}]]",
+        *([f"ldr {also[1]}, [{out}, %[{also[0]}]]"] if also else []),
         f"ldr {out}, [{out}, %[tlb_addend]]",
 
     ]
@@ -128,6 +134,7 @@ def create_tlb_fastpath(is_write, miss_label="0", size=None, align=None,
 
             # Compare the masked address with the TLB value.
             f"cmp {t}, {page}",
+            *([f"ccmp {also[1]}, {page}, #0, eq"] if also else []),
 
             # If they differ, this is a miss: go to the slow path.
             f"b.ne {miss_label}f",
@@ -151,6 +158,7 @@ def create_tlb_fastpath(is_write, miss_label="0", size=None, align=None,
 
             # Compare the masked address with the TLB value.
             f"cmp {t}, {page}",
+            *([f"ccmp {also[1]}, {page}, #0, eq"] if also else []),
 
             # If they differ, this is a miss: go to the slow path.
             f"b.ne {miss_label}f",
