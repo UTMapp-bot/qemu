@@ -1,0 +1,157 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: osy <osy@turing.llc>
+Date: Sat, 26 Dec 2026 00:52:05 -0800
+Subject: [PATCH] QemuVGADriver: keep the mode IDs of qemu_vga.ndrv, and the
+ pointer of Mac OS X
+
+The IDs were those of an older EDID of QEMU. A guest that had a resolution
+saved by qemu_vga.ndrv would have started with another one after its first
+start with this driver.
+
+Mac OS X draws the pointer itself, as it does with qemu_vga.ndrv.
+
+Assisted-by: Claude:claude-opus-5-6
+---
+ QemuVGADriver/src/DriverQDCalls.c | 16 +++++--
+ QemuVGADriver/src/QemuEdid.c      | 72 +++++++++++++++----------------
+ 2 files changed, 47 insertions(+), 41 deletions(-)
+
+diff --git a/QemuVGADriver/src/DriverQDCalls.c b/QemuVGADriver/src/DriverQDCalls.c
+index 1414594..0e1bdaf 100644
+--- a/QemuVGADriver/src/DriverQDCalls.c
++++ b/QemuVGADriver/src/DriverQDCalls.c
+@@ -254,6 +254,16 @@ GraphicsCoreAllocHardwareCursor(void)
+ 	return true;
+ }
+ 
++/*
++ * Mac OS X keeps its own pointer. It has no low-memory Mouse to take the hotspot
++ * from. As in QemuVga_Open(), it is the system without a timer service.
++ */
++static Boolean
++HasHardwareCursor(void)
++{
++	return GLOBAL.hasHWCursor && GLOBAL.hasTimer;
++}
++
+ OSStatus
+ GraphicsCoreSupportsHardwareCursor(VDSupportsHardwareCursorRec *hwCursRec)
+ {
+@@ -264,7 +274,7 @@ GraphicsCoreSupportsHardwareCursor(VDSupportsHardwareCursorRec *hwCursRec)
+ 	hwCursRec->csReserved1 = 0;
+ 	hwCursRec->csReserved2 = 0;
+ 
+-	hwCursRec->csSupportsHardwareCursor = GLOBAL.hasHWCursor;
++	hwCursRec->csSupportsHardwareCursor = HasHardwareCursor();
+ 
+ 	return noErr;
+ }
+@@ -280,7 +290,7 @@ GraphicsCoreSetHardwareCursor(VDSetHardwareCursorRec *setHwCursRec)
+ 	Trace(GraphicsCoreSetHardwareCursor);
+ 
+ 	GLOBAL.cursorSet = false;
+-	if (!GLOBAL.hasHWCursor || !gCursorPixels)
++	if (!HasHardwareCursor() || !gCursorPixels)
+ 		return controlErr;
+ 
+ 	for (i = 0; i < CURSOR_CLUT_SIZE; i++)
+@@ -385,7 +395,7 @@ GraphicsCoreGetHardwareCursorDrawState(VDHardwareCursorDrawStateRec *hwCursDStat
+ {
+ 	Trace(GraphicsCoreGetHardwareCursorDrawState);
+ 
+-	if (!GLOBAL.hasHWCursor)
++	if (!HasHardwareCursor())
+ 		return statusErr;
+ 
+ 	hwCursDStateRec->csCursorX = GLOBAL.cursorX;
+diff --git a/QemuVGADriver/src/QemuEdid.c b/QemuVGADriver/src/QemuEdid.c
+index df0e809..b46402c 100644
+--- a/QemuVGADriver/src/QemuEdid.c
++++ b/QemuVGADriver/src/QemuEdid.c
+@@ -10,52 +10,48 @@
+  * mode must keep its ID forever. The ID of a mode is its index in this table
+  * plus one. Never reorder or remove entries; add new modes at the end.
+  *
+- * IDs 2 to 21 are the list that earlier versions of this driver built from
+- * QEMU's EDID with 16 MB of VRAM (ID 1 was a bogus 0x0 entry produced by
+- * reserved EDID bits), so settings saved with those versions keep their
+- * resolution. ID 1 is never offered.
+- *
+- * The list no longer depends on the EDID: QEMU's virtual display has no
+- * timing limits, and the EDID mode list changed between QEMU versions, which
+- * shifted the saved IDs. Every mode that fits in VRAM at 32 bpp is offered.
++ * IDs 1 to 20 are what qemu_vga.ndrv makes of the EDID of QEMU 11.2, with 16 MB
++ * of VRAM (up to 17) and with 64 MB. So the resolution stays the same when the
++ * hardware cursor is turned on or off for a guest.
+  */
+ const struct _vMode qvModes[] = {
+-	{    0,    0 },	/*  1: reserved, never offered */
+-	{  640,  480 },	/*  2 */
+-	{  800,  600 },	/*  3 */
+-	{  832,  624 },	/*  4 */
+-	{ 1024,  768 },	/*  5 */
+-	{ 1152,  864 },	/*  6 */
+-	{ 1152,  870 },	/*  7 */
+-	{ 1280,  768 },	/*  8 */
+-	{ 1280,  960 },	/*  9 */
+-	{ 1280, 1024 },	/* 10 */
+-	{ 1360,  768 },	/* 11 */
+-	{ 1440,  900 },	/* 12 */
+-	{ 1440, 1050 },	/* 13 */
+-	{ 1600, 1200 },	/* 14 */
+-	{ 1680, 1050 },	/* 15 */
+-	{ 1792, 1344 },	/* 16 */
+-	{ 1856, 1392 },	/* 17 */
+-	{ 1920, 1080 },	/* 18 */
+-	{ 1920, 1200 },	/* 19 */
+-	{ 1920, 1440 },	/* 20 */
+-	{ 2560, 1080 },	/* 21 */
++	{  640,  480 },	/*  1 */
++	{  800,  600 },	/*  2 */
++	{ 1024,  768 },	/*  3 */
++	{ 1280,  768 },	/*  4 */
++	{ 1280,  960 },	/*  5 */
++	{ 1280, 1024 },	/*  6 */
++	{ 1360,  768 },	/*  7 */
++	{ 1440,  900 },	/*  8 */
++	{ 1440, 1050 },	/*  9 */
++	{ 1600, 1200 },	/* 10 */
++	{ 1680, 1050 },	/* 11 */
++	{ 1792, 1344 },	/* 12 */
++	{ 1856, 1392 },	/* 13 */
++	{ 1920, 1080 },	/* 14 */
++	{ 1920, 1200 },	/* 15 */
++	{ 1920, 1440 },	/* 16 */
++	{ 2560, 1080 },	/* 17 */
++	{ 3840, 2160 },	/* 18 */
++	{ 4096, 2160 },	/* 19 */
++	{ 5120, 2160 },	/* 20 */
++	{  832,  624 },	/* 21 */
+ 	{ 1152,  768 },	/* 22: PowerBook G4 15" (Titanium) */
+-	{ 1280,  800 },	/* 23 */
+-	{ 1280,  854 },	/* 24: PowerBook G4 15" (Aluminum) */
+-	{ 1440,  960 },	/* 25: PowerBook G4 15" (high resolution) */
+-	{ 1600,  900 },	/* 26 */
+-	{ 1600, 1024 },	/* 27: Apple Studio Display 17" (CRT) */
+-	{ 2560, 1440 },	/* 28 */
+-	{ 2560, 1600 },	/* 29: Apple Cinema HD Display 30" */
+-	{ 3840, 2160 },	/* 30 */
++	{ 1152,  864 },	/* 23 */
++	{ 1152,  870 },	/* 24 */
++	{ 1280,  800 },	/* 25 */
++	{ 1280,  854 },	/* 26: PowerBook G4 15" (Aluminum) */
++	{ 1440,  960 },	/* 27: PowerBook G4 15" (high resolution) */
++	{ 1600,  900 },	/* 28 */
++	{ 1600, 1024 },	/* 29: Apple Studio Display 17" (CRT) */
++	{ 2560, 1440 },	/* 30 */
++	{ 2560, 1600 },	/* 31: Apple Cinema HD Display 30" */
+ };
+ 
+ #define QV_NUM_FIXED (sizeof(qvModes) / sizeof(qvModes[0]))
+ 
+ /*
+- * IDs 31 to 36: when the boot resolution (-g, which UTM sets to the host
++ * IDs 32 to 37: when the boot resolution (-g, which UTM sets to the host
+  * screen) is not in the fixed table, it and smaller sizes of the same
+  * shape, so the list has modes that fill the host display. The sizes
+  * follow the screen; an ID keeps its place in the list (largest first).
