@@ -120,6 +120,20 @@ void registers_truncate(void)
     }
 }
 
+/* On the way to CPL 3: nothing of the kernel stays in what is not of x86. */
+void scratch_clear(void)
+{
+    for (int i = 16; i < 31; i++) {
+        if (i != R_PF && i != R_AF && i != R_GSBASE && i != R_FSBASE &&
+            i != R_RS) {
+            cpu->s.x[i] = 0;
+        }
+    }
+    cpu->s.x[R_PF] &= 0xff;
+    cpu->s.x[R_AF] &= 0xff;
+    scratch_vectors_clear();
+}
+
 void set_cpl(uint32_t cpl, bool compat)
 {
     if (compat) {
@@ -129,16 +143,7 @@ void set_cpl(uint32_t cpl, bool compat)
     selectors_publish();
     if (cpu->s.cpl != cpl) {
         if (cpl) {
-            /* Nothing of the kernel stays in what is not an x86 register. */
-            for (int i = 16; i < 31; i++) {
-                if (i != R_PF && i != R_AF && i != R_GSBASE && i != R_FSBASE &&
-                    i != R_RS) {
-                    cpu->s.x[i] = 0;
-                }
-            }
-            cpu->s.x[R_PF] &= 0xff;
-            cpu->s.x[R_AF] &= 0xff;
-            scratch_vectors_clear();
+            scratch_clear();
             cpu->page->rflags = cpu->kernel->rflags;
         } else {
             mxcsr_sanitize();
@@ -223,6 +228,12 @@ static bool contributory(uint32_t vector)
 /* What is delivered.  Only an exception leads to a double fault. */
 typedef enum Event { EXCEPTION, SOFTWARE_INT, INTERRUPT } Event;
 
+static void pf_begin(uint64_t va)
+{
+    cpu->s.cr2 = cpu->kernel->cr2 = va;
+    mmu_fault_flush(va);
+}
+
 /* An exception of the delivery of @first */
 static void deliver_nested(Event event, uint32_t first, Fault fault,
                            uint64_t rip)
@@ -236,7 +247,7 @@ static void deliver_nested(Event event, uint32_t first, Fault fault,
         if ((first == EXC_PF && (vector == EXC_PF || contributory(vector))) ||
             (contributory(first) && contributory(vector))) {
             if (vector == EXC_PF) {
-                cpu->s.cr2 = cpu->kernel->cr2 = fault.cr2;
+                pf_begin(fault.cr2);
             }
             fault = (Fault) { .vector = EXC_DF };
         }
@@ -373,7 +384,7 @@ void raise(uint32_t vector, uint64_t rip)
 
 void raise_pf(uint64_t va, uint32_t error, uint64_t rip)
 {
-    cpu->s.cr2 = cpu->kernel->cr2 = va;
+    pf_begin(va);
     raise_error(EXC_PF, error, rip);
 }
 
@@ -504,20 +515,21 @@ void do_syscall(void)
 
 void do_sysret(void)
 {
-    uint64_t here = rip_here(), rip = cpu->s.x[1], rflags = cpu->s.x[11];
+    /* rip_here() takes a while, so it is only used for errors. */
+    uint64_t rip = cpu->s.x[1], rflags = cpu->s.x[11];
     bool op64 = cpu->s.x[R_S0] & 1;
     uint16_t base = cpu->s.star >> 48;
 
     if (!(cpu->s.efer & EFER_SCE)) {
-        raise(EXC_UD, here);
+        raise(EXC_UD, rip_here());
         return;
     }
     if (cpu->s.cpl || (op64 && !canonical(rip))) {
-        raise_error(EXC_GP, 0, here);
+        raise_error(EXC_GP, 0, rip_here());
         return;
     }
     if ((!op64 && hvdbt_segments_bad(cpu->s.seg_bad, 3)) || (rflags & FL_TF)) {
-        fall_back(here, rflags);
+        fall_back(rip_here(), rflags);
     }
     selectors_set((base + (op64 ? 16 : 0)) | 3, (base + 8) | 3, !op64);
     rflags_set((rflags & 0x3c7fd7) | FL_FIXED);

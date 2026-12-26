@@ -294,7 +294,7 @@ enum {
     STUB_FLAGS = 0x100,
     STUB_SAHF = 0x180,
     STUB_LOOKUP = 0x1c0,
-    STUB_LOOKUP_COMPAT = 0x1e0,
+    STUB_LOOKUP_COMPAT = 0x220,
 };
 
 void call_stub(uint32_t offset);

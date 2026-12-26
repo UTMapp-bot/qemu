@@ -328,7 +328,7 @@ void emit_system(const Insn *in)
         svc(SVC_RDMSR);
         break;
     case OP_WRMSR:
-        svc(SVC_WRMSR);
+        svc_next(SVC_WRMSR, in);
         break;
     case OP_CLI:
         if (tr_user) {

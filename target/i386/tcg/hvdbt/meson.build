@@ -25,7 +25,7 @@ hvdbt_programs = {
   'runtime': {
     'sources': files('runtime/stubs.S', 'runtime/helpers.c', 'runtime/x87.c'),
     'link_args': ['-Wl,-e,_stubs',
-                  '-Wl,-segaddr,__TEXT,0xF000BD000000',
+                  '-Wl,-segaddr,__TEXT,0xF000CD000000',
                   '-Wl,-rename_section,__TEXT,__const,__RODATA,__const',
                   '-Wl,-segaddr,__RODATA,0xF00000800000'],
   },
