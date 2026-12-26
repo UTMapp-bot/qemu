@@ -46,6 +46,11 @@ struct MacIONVRAMState {
     uint32_t size;
     uint32_t it_shift;
     bool core99_flash;
+    /*
+     * The flash of a Power Mac G5, whose firmware writes to it like an OS. The
+     * contents stay after a reset, and are those of the drive if there is one.
+     */
+    bool core99_keep;
 
     uint8_t flash_mode;
     bool flash_unlocked;

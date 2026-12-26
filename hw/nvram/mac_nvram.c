@@ -71,7 +71,8 @@ enum {
 static bool macio_nvram_is_command(MacIONVRAMState *s, hwaddr addr,
                                    uint8_t value)
 {
-    if (s->flash_unlocked || s->flash_mode != FLASH_READ_ARRAY) {
+    if (s->core99_keep || s->flash_unlocked ||
+        s->flash_mode != FLASH_READ_ARRAY) {
         return true;
     }
     if (addr % CORE99_NVRAM_BANK_SIZE) {
@@ -88,6 +89,14 @@ static bool macio_nvram_is_command(MacIONVRAMState *s, hwaddr addr,
     }
 }
 
+static void macio_nvram_save(MacIONVRAMState *s, hwaddr addr, int64_t len)
+{
+    if (s->blk && blk_pwrite(s->blk, addr, len, &s->data[addr], 0) < 0) {
+        error_report("%s: write of NVRAM data to backing store failed",
+                     blk_name(s->blk));
+    }
+}
+
 static void macio_nvram_flash_write(MacIONVRAMState *s, hwaddr addr,
                                     uint8_t value)
 {
@@ -101,12 +110,14 @@ static void macio_nvram_flash_write(MacIONVRAMState *s, hwaddr addr,
         if (value == FLASH_CMD_ERASE_CONFIRM) {
             addr -= addr % CORE99_NVRAM_BANK_SIZE;
             memset(&s->data[addr], 0xff, CORE99_NVRAM_BANK_SIZE);
+            macio_nvram_save(s, addr, CORE99_NVRAM_BANK_SIZE);
             s->flash_unlocked = true;
         }
         s->flash_mode = FLASH_READ_STATUS;
         return;
     case FLASH_PROGRAM_SETUP:
         s->data[addr] &= value;
+        macio_nvram_save(s, addr, 1);
         s->flash_mode = FLASH_READ_STATUS;
         return;
     }
@@ -156,12 +167,7 @@ static void macio_nvram_writeb(void *opaque, hwaddr addr,
         return;
     }
     s->data[addr] = value;
-    if (s->blk) {
-        if (blk_pwrite(s->blk, addr, 1, &s->data[addr], 0) < 0) {
-            error_report("%s: write of NVRAM data to backing store failed",
-                         blk_name(s->blk));
-        }
-    }
+    macio_nvram_save(s, addr, 1);
 }
 
 static uint64_t macio_nvram_readb(void *opaque, hwaddr addr,
@@ -181,7 +187,7 @@ static const MemoryRegionOps macio_nvram_ops = {
     .read = macio_nvram_readb,
     .write = macio_nvram_writeb,
     .valid.min_access_size = 1,
-    .valid.max_access_size = 4,
+    .valid.max_access_size = 8,
     .impl.min_access_size = 1,
     .impl.max_access_size = 1,
     .endianness = DEVICE_BIG_ENDIAN,
@@ -221,18 +227,19 @@ static const VMStateDescription vmstate_macio_nvram = {
 };
 
 static void core99_nvram_format(MacIONVRAMState *s);
+static void core99_nvram_keep(MacIONVRAMState *s);
 
 static void macio_nvram_reset(DeviceState *dev)
 {
     MacIONVRAMState *s = MACIO_NVRAM(dev);
 
-    if (s->core99_flash) {
+    s->flash_mode = FLASH_READ_ARRAY;
+    if (s->core99_flash && !s->core99_keep) {
         /*
          * The guest saves its variables over the bank which has those for
          * OpenBIOS (-prom-env). The machine would not start again without
          * them, so start with the original contents every time.
          */
-        s->flash_mode = FLASH_READ_ARRAY;
         s->flash_unlocked = false;
         core99_nvram_format(s);
     }
@@ -243,8 +250,8 @@ static void macio_nvram_realizefn(DeviceState *dev, Error **errp)
     SysBusDevice *d = SYS_BUS_DEVICE(dev);
     MacIONVRAMState *s = MACIO_NVRAM(dev);
 
-    if (s->core99_flash &&
-        (s->size != CORE99_NVRAM_SIZE || s->it_shift || s->blk)) {
+    if (s->core99_flash && (s->size != CORE99_NVRAM_SIZE || s->it_shift ||
+                            (s->blk && !s->core99_keep))) {
         error_setg(errp, "core99-flash needs size=%d, it_shift=0 and no drive",
                    CORE99_NVRAM_SIZE);
         return;
@@ -272,6 +279,9 @@ static void macio_nvram_realizefn(DeviceState *dev, Error **errp)
             return;
         }
     }
+    if (s->core99_flash && s->core99_keep) {
+        core99_nvram_keep(s);
+    }
 
     memory_region_init_io(&s->mem, OBJECT(s), &macio_nvram_ops, s,
                           "macio-nvram", s->size << s->it_shift);
@@ -289,6 +299,7 @@ static const Property macio_nvram_properties[] = {
     DEFINE_PROP_UINT32("size", MacIONVRAMState, size, 0),
     DEFINE_PROP_UINT32("it_shift", MacIONVRAMState, it_shift, 0),
     DEFINE_PROP_BOOL("core99-flash", MacIONVRAMState, core99_flash, false),
+    DEFINE_PROP_BOOL("core99-keep", MacIONVRAMState, core99_keep, false),
     DEFINE_PROP_DRIVE("drive", MacIONVRAMState, blk),
 };
 
@@ -425,6 +436,18 @@ static int core99_nvram_add_uuid(uint8_t *p, const QemuUUID *uuid)
     return end;
 }
 
+/* The header of a bank has a checksum of the rest and a generation */
+static void core99_nvram_finish_bank(uint8_t *bank, uint32_t generation)
+{
+    ChrpNvramPartHdr *part_header = (ChrpNvramPartHdr *)bank;
+
+    part_header->signature = OSX_NVRAM_SIGNATURE;
+    pstrcpy(part_header->name, sizeof(part_header->name), "nvram");
+    chrp_nvram_finish_partition(part_header, CORE99_HEADER_SIZE);
+    stl_be_p(&bank[20], generation);
+    stl_be_p(&bank[16], adler32(1, &bank[20], CORE99_NVRAM_BANK_SIZE - 20));
+}
+
 static void core99_nvram_format(MacIONVRAMState *s)
 {
     uint8_t *bank = &s->data[CORE99_NVRAM_BANK_SIZE];
@@ -440,7 +463,7 @@ static void core99_nvram_format(MacIONVRAMState *s)
     chrp_nvram_create_free_partition(&s->data[end],
                                      CORE99_NVRAM_BANK_SIZE - end);
 
-    /* Bank for Mac OS X, which starts with a checksum and a generation */
+    /* Bank for Mac OS X */
     part_header = (ChrpNvramPartHdr *)common;
     part_header->signature = CORE99_COMMON_SIGNATURE;
     pstrcpy(part_header->name, sizeof(part_header->name), "common");
@@ -458,12 +481,88 @@ static void core99_nvram_format(MacIONVRAMState *s)
     end = CORE99_HEADER_SIZE + CORE99_COMMON_SIZE;
     chrp_nvram_create_free_partition(&bank[end], CORE99_NVRAM_BANK_SIZE - end);
 
-    part_header = (ChrpNvramPartHdr *)bank;
-    part_header->signature = OSX_NVRAM_SIGNATURE;
-    pstrcpy(part_header->name, sizeof(part_header->name), "nvram");
-    chrp_nvram_finish_partition(part_header, CORE99_HEADER_SIZE);
-    stl_be_p(&bank[20], 1);
-    stl_be_p(&bank[16], adler32(1, &bank[20], CORE99_NVRAM_BANK_SIZE - 20));
+    core99_nvram_finish_bank(bank, 1);
+}
+
+/* The size of a partition, or 0 if its header is not valid */
+static uint32_t core99_nvram_partition_size(const uint8_t *p, uint32_t max)
+{
+    ChrpNvramPartHdr header;
+    uint32_t size;
+
+    memcpy(&header, p, sizeof(header));
+    size = be16_to_cpu(header.len) << 4;
+    chrp_nvram_finish_partition(&header, size);
+    return header.checksum == p[1] && size <= max ? size : 0;
+}
+
+/* 0 if the bank is not valid */
+static uint32_t core99_nvram_generation(const uint8_t *bank)
+{
+    if (bank[0] != OSX_NVRAM_SIGNATURE ||
+        !core99_nvram_partition_size(bank, CORE99_NVRAM_BANK_SIZE) ||
+        ldl_be_p(&bank[16]) != adler32(1, &bank[20],
+                                       CORE99_NVRAM_BANK_SIZE - 20)) {
+        return 0;
+    }
+    return ldl_be_p(&bank[20]);
+}
+
+static bool core99_nvram_has_variables(const uint8_t *bank)
+{
+    uint32_t pos, len;
+
+    for (pos = 0; pos < CORE99_NVRAM_BANK_SIZE; pos += len) {
+        len = core99_nvram_partition_size(&bank[pos],
+                                          CORE99_NVRAM_BANK_SIZE - pos);
+        if (!len) {
+            break;
+        }
+        if (bank[pos] == CHRP_NVPART_SYSTEM &&
+            !strncmp((char *)&bank[pos + 4], "common", 12)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/*
+ * The bank in use is the valid one with the higher generation. Both the OS and
+ * the firmware write the other one when they change something. If there is none
+ * that the firmware can use, start with a new one, which has the variables of
+ * -prom-env.
+ */
+static void core99_nvram_keep(MacIONVRAMState *s)
+{
+    uint8_t *second = &s->data[CORE99_NVRAM_BANK_SIZE], *bank = second;
+    uint32_t gen = core99_nvram_generation(second);
+    int size, end;
+
+    /* The firmware takes the second one if they are the same */
+    if (core99_nvram_generation(s->data) > gen) {
+        bank = s->data;
+        gen = core99_nvram_generation(bank);
+    }
+    if (gen && core99_nvram_has_variables(bank)) {
+        if (nb_prom_envs) {
+            warn_report("-prom-env has no effect on NVRAM that is in use");
+        }
+        return;
+    }
+
+    memset(s->data, 0, CORE99_NVRAM_BANK_SIZE);
+    memset(second, 0xff, CORE99_NVRAM_BANK_SIZE);
+    end = CORE99_HEADER_SIZE;
+    size = chrp_nvram_create_system_partition(&s->data[end], DEF_SYSTEM_SIZE,
+                                              CORE99_NVRAM_BANK_SIZE - end -
+                                              sizeof(ChrpNvramPartHdr));
+    pstrcpy((char *)&s->data[end + 4], 12, "common");
+    chrp_nvram_finish_partition((ChrpNvramPartHdr *)&s->data[end], size);
+    end += size;
+    chrp_nvram_create_free_partition(&s->data[end],
+                                     CORE99_NVRAM_BANK_SIZE - end);
+    core99_nvram_finish_bank(s->data, 1);
+    macio_nvram_save(s, 0, s->size);
 }
 
 type_init(macio_nvram_register_types)
