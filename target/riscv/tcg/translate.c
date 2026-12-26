@@ -72,9 +72,9 @@ typedef struct DisasContext {
     /*
      * Remember the rounding mode encoded in the previous fp instruction,
      * which we have already installed into env->fp_status.  Or -1 for
-     * no previous fp instruction.  Note that we exit the TB when writing
-     * to any system register, which includes CSR_FRM, so we do not have
-     * to reset this known value.
+     * no previous fp instruction.  Note that a write to CSR_FRM or CSR_FCSR
+     * ends the TB, as one to any system register does that the translator
+     * depends on, so we do not have to reset this known value.
      */
     int frm;
     RISCVMXL ol;
