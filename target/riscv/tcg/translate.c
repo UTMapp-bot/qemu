@@ -127,7 +127,23 @@ typedef struct DisasContext {
     bool bcfi_enabled;
     /* Data endianness from MSTATUS UBE/SBE/MBE */
     MemOp mo_endianness;
+    /*
+     * The register that RCG's gadget for the instruction that ends at end set
+     * to a constant, or 0: see rcg_emit_li().
+     */
+    struct {
+        target_long val;
+        vaddr end;
+        int rd;
+        bool pcrel;
+    } rcg_li;
+    /* Whether RCG has emitted a gadget for this instruction */
+    bool rcg_done;
 } DisasContext;
+
+/* These are before rcg.c.inc. */
+static bool rcg_lookup(DisasContext *ctx);
+static bool rcg_li(DisasContext *ctx, int rd, target_long val, bool pcrel);
 
 static inline bool has_ext(DisasContext *ctx, uint32_t ext)
 {
@@ -339,7 +355,9 @@ static void gen_goto_tb(DisasContext *ctx, unsigned tb_slot_idx,
         tcg_gen_exit_tb(ctx->base.tb, tb_slot_idx);
     } else {
         gen_update_pc(ctx, diff);
-        lookup_and_goto_ptr(ctx);
+        if (!rcg_lookup(ctx)) {
+            lookup_and_goto_ptr(ctx);
+        }
     }
 }
 
@@ -649,8 +667,10 @@ static void gen_jal(DisasContext *ctx, int rd, target_ulong imm)
     }
 #endif
 
-    gen_pc_plus_diff(succ_pc, ctx, ctx->cur_insn_len);
-    gen_set_gpr(ctx, rd, succ_pc);
+    if (!rcg_li(ctx, rd, ctx->base.pc_next + ctx->cur_insn_len, true)) {
+        gen_pc_plus_diff(succ_pc, ctx, ctx->cur_insn_len);
+        gen_set_gpr(ctx, rd, succ_pc);
+    }
 
     gen_goto_tb(ctx, 0, imm); /* must use this for safety */
     ctx->base.is_jmp = DISAS_NORETURN;
@@ -873,6 +893,7 @@ static int ex_rvc_shiftri(DisasContext *ctx, int imm)
 
 /* Include the auto-generated decoder for 32 bit insn */
 #include "decode-insn32.c.inc"
+#include "rcg.c.inc"
 
 static bool gen_logic_imm_fn(DisasContext *ctx, arg_i *a,
                              void (*func)(TCGv, TCGv, target_long))
@@ -1369,6 +1390,8 @@ static void riscv_tr_init_disas_context(DisasContextBase *dcbase, CPUState *cs)
     ctx->zero = tcg_constant_tl(0);
     ctx->virt_inst_excp = false;
     ctx->decoders = cpu->decoders;
+    ctx->rcg_li.rd = 0;
+    ctx->rcg_done = false;
     ctx->mo_endianness = FIELD_EX64(ext_tb_flags, EXT_TB_FLAGS, BIG_ENDIAN)
                          ? MO_BE : MO_LE;
 }
@@ -1396,6 +1419,7 @@ static void riscv_tr_translate_insn(DisasContextBase *dcbase, CPUState *cpu)
     CPURISCVState *env = cpu_env(cpu);
 
     decode_opc(env, ctx);
+    rcg_trace_declined(ctx);
     ctx->base.pc_next += ctx->cur_insn_len;
 
     /*
