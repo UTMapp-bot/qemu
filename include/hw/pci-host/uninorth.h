@@ -57,6 +57,9 @@ struct UNINHostState {
     MemoryRegion pci_io;
 };
 
+/* For the data register of any host with the address in PCIHostState */
+extern const MemoryRegionOps unin_data_ops;
+
 struct UNINState {
     SysBusDevice parent_obj;
 

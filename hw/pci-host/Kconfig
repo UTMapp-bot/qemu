@@ -29,6 +29,13 @@ config UNIN_PCI
     select DEC_PCI
     select OPENPIC
 
+config U3_PCI
+    bool
+    select PCI
+    select OPENPIC
+    select OR_IRQ
+    select UNIN_PCI
+
 config PPCE500_PCI
     select PCI
     bool
