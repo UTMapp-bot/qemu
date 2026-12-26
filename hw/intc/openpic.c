@@ -398,6 +398,7 @@ static void openpic_set_irq(void *opaque, int n_IRQ, int level)
     src = &opp->src[n_IRQ];
     DPRINTF("openpic: set irq %d = %d ivpr=0x%08x",
             n_IRQ, level, src->ivpr);
+    src->line = !!level;
     if (src->level) {
         /* level-sensitive irq */
         src->pending = level;
@@ -502,6 +503,8 @@ static inline void write_IRQreg_ilr(OpenPICState *opp, int n_IRQ, uint32_t val)
 
 static inline void write_IRQreg_ivpr(OpenPICState *opp, int n_IRQ, uint32_t val)
 {
+    IRQSource *src = &opp->src[n_IRQ];
+    bool was_level;
     uint32_t mask;
 
     /*
@@ -522,7 +525,16 @@ static inline void write_IRQreg_ivpr(OpenPICState *opp, int n_IRQ, uint32_t val)
      */
     switch (opp->src[n_IRQ].type) {
     case IRQ_TYPE_NORMAL:
-        opp->src[n_IRQ].level = !!(opp->src[n_IRQ].ivpr & IVPR_SENSE_MASK);
+        was_level = src->level;
+        src->level = !!(src->ivpr & IVPR_SENSE_MASK);
+        /*
+         * Pending is the state of the line for a level-sensitive source, and
+         * a latched edge otherwise. An edge from before the change would be
+         * pending for ever, as no change of the line clears it.
+         */
+        if (src->level != was_level) {
+            src->pending = src->level && src->line;
+        }
         break;
 
     case IRQ_TYPE_FSLINT:
@@ -1279,6 +1291,8 @@ static void openpic_reset(DeviceState *d)
         switch (opp->src[i].type) {
         case IRQ_TYPE_NORMAL:
             opp->src[i].level = !!(opp->ivpr_reset & IVPR_SENSE_MASK);
+            /* A device may still drive its line, but no edge is latched */
+            opp->src[i].pending = opp->src[i].level && opp->src[i].line;
             break;
 
         case IRQ_TYPE_FSLINT:
@@ -1464,8 +1478,15 @@ static int openpic_post_load(void *opaque, int version_id)
 
     /* Update internal ivpr and idr variables */
     for (i = 0; i < opp->max_irq; i++) {
-        write_IRQreg_idr(opp, i, opp->src[i].idr);
-        write_IRQreg_ivpr(opp, i, opp->src[i].ivpr);
+        IRQSource *src = &opp->src[i];
+
+        /* The line is not saved, but is what a level-sensitive source has */
+        src->line = src->pending;
+        if (src->type == IRQ_TYPE_NORMAL) {
+            src->level = !!(src->ivpr & IVPR_SENSE_MASK);
+        }
+        write_IRQreg_idr(opp, i, src->idr);
+        write_IRQreg_ivpr(opp, i, src->ivpr);
     }
 
     return 0;
