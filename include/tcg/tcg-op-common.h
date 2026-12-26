@@ -568,6 +568,10 @@ typedef enum TCGFpOp1 {
     TCG_FP_FROM_UINT,
     TCG_FP_F64_TO_F32,  /* V64 and MO_64 only; the single is in the low half */
     TCG_FP_F32_TO_F64,
+    TCG_FP_ROUND_NEAREST,       /* to an integer; ties to even */
+    TCG_FP_ROUND_ZERO,
+    TCG_FP_ROUND_UP,
+    TCG_FP_ROUND_DOWN,
 } TCGFpOp1;
 
 typedef enum TCGFpOp2 {
@@ -575,6 +579,13 @@ typedef enum TCGFpOp2 {
     TCG_FP_SUB,
     TCG_FP_MUL,
     TCG_FP_DIV,
+    TCG_FP_MAX,         /* -0 is less than +0 */
+    TCG_FP_MIN,
+    /* -1 for true, 0 for false, which it is with a NaN */
+    TCG_FP_CMP_EQ,
+    TCG_FP_CMP_GE,
+    TCG_FP_CMP_GT,
+    TCG_FP_CMP_ABS_GT,  /* |a| > |b| */
 } TCGFpOp2;
 
 /* a * b + c with one rounding */
