@@ -44,9 +44,8 @@ static vaddr m68k_cpu_get_pc(CPUState *cs)
     return cpu->env.pc;
 }
 
-static TCGTBCPUState m68k_get_tb_cpu_state(CPUState *cs)
+static uint32_t m68k_compute_hflags(const CPUM68KState *env)
 {
-    CPUM68KState *env = cpu_env(cs);
     uint32_t flags;
 
     flags = (env->macsr >> 4) & TB_FLAGS_MACSR;
@@ -59,7 +58,23 @@ static TCGTBCPUState m68k_get_tb_cpu_state(CPUState *cs)
         flags |= TB_FLAGS_TRACE;
     }
 
-    return (TCGTBCPUState){ .pc = env->pc, .flags = flags };
+    return flags;
+}
+
+/* To be called when SR, SFC, DFC or the mode in MACSR may have changed. */
+void m68k_update_hflags(CPUM68KState *env)
+{
+    env->hflags = m68k_compute_hflags(env);
+}
+
+static TCGTBCPUState m68k_get_tb_cpu_state(CPUState *cs)
+{
+    CPUM68KState *env = cpu_env(cs);
+
+#ifdef CONFIG_DEBUG_TCG
+    g_assert(env->hflags == m68k_compute_hflags(env));
+#endif
+    return (TCGTBCPUState){ .pc = env->pc, .flags = env->hflags };
 }
 
 static void m68k_restore_state_to_opc(CPUState *cs,
@@ -636,10 +651,19 @@ const VMStateDescription vmstate_68040_spregs = {
     }
 };
 
+static int cpu_post_load(void *opaque, int version)
+{
+    M68kCPU *s = opaque;
+
+    m68k_update_hflags(&s->env);
+    return 0;
+}
+
 static const VMStateDescription vmstate_m68k_cpu = {
     .name = "cpu",
     .version_id = 1,
     .minimum_version_id = 1,
+    .post_load = cpu_post_load,
     .fields = (const VMStateField[]) {
         VMSTATE_UINT32_ARRAY(env.dregs, M68kCPU, 8),
         VMSTATE_UINT32_ARRAY(env.aregs, M68kCPU, 8),
