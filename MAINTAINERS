@@ -1641,6 +1641,23 @@ F: pc-bios/qemu_vga.ndrv
 F: tests/functional/ppc/test_mac.py
 F: tests/functional/ppc64/test_mac99.py
 
+Power Mac G5 (powermac7_3)
+L: qemu-ppc@nongnu.org
+S: Odd Fixes
+F: hw/ppc/mac_g5.c
+F: hw/pci-host/u3.c
+F: hw/ide/k2-ata.c
+F: hw/ide/k2-sata.c
+F: hw/audio/k2_i2s.c
+F: hw/audio/tas3004.c
+F: include/hw/pci-host/u3.h
+F: include/hw/ide/k2.h
+F: include/hw/audio/k2_i2s.h
+F: include/hw/audio/tas3004.h
+F: roms/openbios-g5/
+F: pc-bios/openbios-ppc-g5
+F: tests/qtest/powermac-g5-test.c
+
 Old World (g3beige)
 M: Mark Cave-Ayland <mark.cave-ayland@ilande.co.uk>
 L: qemu-ppc@nongnu.org

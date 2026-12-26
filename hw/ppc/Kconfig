@@ -150,6 +150,20 @@ config MAC_NEWWORLD
     select FW_CFG_PPC
     select SCREAMER
 
+config POWERMAC_G5
+    bool
+    default y
+    depends on PPC64
+    imply PCI_DEVICES
+    imply TEST_DEVICES
+    imply USB_OHCI_PCI
+    select MACIO
+    select MACIO_K2
+    select SUNGEM
+    select U3_PCI
+    select IDE_K2
+    select FW_CFG_PPC
+
 config E500
     bool
     imply AT24C
