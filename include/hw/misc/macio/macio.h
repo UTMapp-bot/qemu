@@ -32,7 +32,9 @@
 #include "hw/intc/heathrow_pic.h"
 #include "hw/misc/macio/cuda.h"
 #include "hw/misc/macio/gpio.h"
+#include "hw/misc/macio/keywest_i2c.h"
 #include "hw/misc/macio/pmu.h"
+#include "hw/audio/k2_i2s.h"
 #include "hw/nvram/mac_nvram.h"
 #include "hw/ppc/mac_dbdma.h"
 #include "hw/ppc/openpic.h"
@@ -65,6 +67,21 @@
 #define NEWWORLD_SCREAMER_IRQ  0x18
 #define NEWWORLD_SCREAMER_DMA_IRQ 0x09
 #define NEWWORLD_SCREAMER_RX_IRQ 0x0a
+
+/* GPIOs of the K2: the reset of the first CPU, and the time base */
+#define K2_CPU_RESET_GPIO      (0x71 - 0x58)
+#define K2_TIMEBASE_GPIO       (0x76 - 0x58)
+
+/* IRQs of the K2 */
+#define K2_I2S_TX_DMA_IRQ      0x01
+#define K2_I2S_RX_DMA_IRQ      0x02
+#define K2_ATA_DMA_IRQ         0x0d
+#define K2_ESCCA_IRQ           0x16
+#define K2_ESCCB_IRQ           0x17
+#define K2_PMU_IRQ             0x19
+#define K2_I2C_IRQ             0x1a
+#define K2_EXTINT_GPIO1        0x2f
+#define K2_EXTINT_GPIO9        0x37
 
 /* MacIO virtual bus */
 #define TYPE_MACIO_BUS "macio-bus"
@@ -156,6 +173,21 @@ struct NewWorldMacIOState {
 
     MACIOIDEState ide[2];
     MacIOGPIOState gpio;
+};
+
+/* The I/O chip of the Power Mac G5; its ATA is a device of its own */
+#define TYPE_K2_MACIO "macio-k2"
+OBJECT_DECLARE_SIMPLE_TYPE(K2MacIOState, K2_MACIO)
+
+struct K2MacIOState {
+    /*< private >*/
+    MacIOState parent_obj;
+    /*< public >*/
+
+    OpenPICState pic;
+    MacIOGPIOState gpio;
+    KeyWestI2CState i2c;
+    K2I2SState i2s;
 };
 
 #endif /* MACIO_H */
