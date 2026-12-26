@@ -250,8 +250,12 @@ order that acquire and release instructions can give (x86) has a second gadget
 for each that accesses memory, with ``ordered=True`` and the same name and
 ``_ord``, right after the first in ``gadgets()``. ``Body`` then writes ``LDAPR`` and ``STLR``, and ``rcg_gen()``
 picks it if the host has them. Guests whose ``guest_default_memory_order`` is 0
-need none, nor do those with ``TCG_MO_ALL``. A gadget with more than one access
-has to order them itself, as TCG's barrier between them would.
+need none, nor do those with ``TCG_MO_ALL``, whose gadgets may instead have the
+``DMB ISH`` before each access inside and be emitted with ``rcg_gen_ordered()``
+(m68k). A gadget with more than one access
+has to order them itself, as TCG's barrier between them would. The exceptions
+are parts of one large access: the halves of a vector, and the registers of
+m68k's ``MOVEM``.
 
 4. Flags and condition registers
 --------------------------------
