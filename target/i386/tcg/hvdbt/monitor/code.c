@@ -22,11 +22,17 @@
 static const BlockEntry *block_find(uint64_t pc)
 {
     uint32_t word, low = 0, high = BLOCKS_MAX;
+    FoundBlock *found;
 
     if (pc - CODE_VA >= CODE_BYTES || (pc & 3)) {
         return NULL;
     }
     word = (pc - CODE_VA) / 4;
+    /* The same instructions of the kernel come here all the time. */
+    found = &cpu->found[word % FOUND_BLOCKS];
+    if (word && found->word == word) {
+        return &block_table[found->block];
+    }
     while (low < high) {
         uint32_t mid = low + (high - low) / 2;
         const BlockEntry *b = &block_table[mid];
@@ -41,6 +47,7 @@ static const BlockEntry *block_find(uint64_t pc)
         word - block_table[low - 1].code >= block_table[low - 1].words) {
         return NULL;
     }
+    *found = (FoundBlock) { word, low - 1 };
     return &block_table[low - 1];
 }
 
@@ -170,6 +177,12 @@ void map_mode_check(CodeMap *map)
     }
 }
 
+/*
+ * If this is the current map the page that EL0 is in is not on its list any
+ * more.  What EL0 puts on the return stack from there on would be forgotten by
+ * the next INVLPG.  So it must not go on in the middle of a block: the caller,
+ * or its caller, ends with go_to().
+ */
 void map_clear(CodeMap *map)
 {
     if (map->ready) {
@@ -214,12 +227,44 @@ static bool page_same(uint64_t page, uint32_t frame, const Walk *w)
            (cpu->s.cpl == 3 ? user : !user || !(cpu->s.cr4 & CR4_SMEP));
 }
 
-/* The map is that of the current space. */
+/*
+ * A guest that invalidates one address of a large page means all of the page.
+ * So each page of the map that was part of a large one when it was last looked
+ * up in the guest's tables has that one in here.
+ */
+static void map_add_large(CodeMap *map, uint64_t va, uint32_t level)
+{
+    uint64_t size = 1ULL << (12 + 9 * level), first = va & -size;
+
+    for (uint32_t i = 0; i < map->large_count && i < MAP_LARGE; i++) {
+        if (map->large[i] == (first | level)) {
+            return;
+        }
+    }
+    if (!map->large_count || first < map->large_first) {
+        map->large_first = first;
+    }
+    if (!map->large_count || first + size - 1 > map->large_last) {
+        map->large_last = first + size - 1;
+    }
+    if (map->large_count < MAP_LARGE) {
+        map->large[map->large_count] = first | level;
+    }
+    if (map->large_count <= MAP_LARGE) {
+        map->large_count++;
+    }
+}
+
+/*
+ * The map is that of the current space.  Its entries stay if all pages that can
+ * have been invalidated are as they were.  They can be part of a large page
+ * now, or of none any more, and the next INVLPG is for that.
+ */
 void map_check(CodeMap *map)
 {
     uint8_t what = map->check;
     uint64_t region = ~0ULL;
-    bool ok = false;
+    bool ok = false, listed;
     Walk w;
 
     map->check = CHECK_NOTHING;
@@ -227,25 +272,34 @@ void map_check(CodeMap *map)
         map_clear(map);
         return;
     }
+    if (cpu->s.cpl == 3) {
+        /* This may be another process.  Leave it nothing to look at. */
+        map_clear_stack(map);
+    }
     if (what == CHECK_LOCAL && !map->local_count) {
         return;
     }
-    for (uint32_t i = 0; i < map->count; i++) {
+    if (what == CHECK_ALL) {
+        map->large_count = 0;
+    }
+    listed = what == CHECK_LOCAL && map->local_count <= MAP_LOCAL;
+    for (uint32_t n = 0; n < (listed ? map->local_count : map->count); n++) {
+        uint32_t i = listed ? map->local[n] : n;
+
         if (what == CHECK_LOCAL && (map->page[i] & 1)) {
             continue;
         }
         if (map->page[i] >> 21 != region) {
             region = map->page[i] >> 21;
             ok = mmu_walk_upper(map->page[i], &w);
+            if (ok && w.level) {
+                map_add_large(map, map->page[i], w.level);
+            }
         }
         if (!ok || !page_same(map->page[i], map->frame[i], &w)) {
             map_clear(map);
             return;
         }
-    }
-    if (cpu->s.cpl == 3) {
-        /* This may be another process.  Leave it nothing to look at. */
-        map_clear_stack(map);
     }
 }
 
@@ -261,7 +315,13 @@ static uint32_t map_slot(const CodeMap *map, uint64_t va)
 
 static bool map_has(const CodeMap *map, uint64_t va)
 {
-    if (map->find[map_slot(map, va)] || map->large_count > MAP_LARGE) {
+    if (map->find[map_slot(map, va)]) {
+        return true;
+    }
+    if (!map->large_count || va < map->large_first || va > map->large_last) {
+        return false;
+    }
+    if (map->large_count > MAP_LARGE) {
         return true;
     }
     for (uint32_t i = 0; i < map->large_count; i++) {
@@ -285,21 +345,7 @@ void map_flush_page(CodeMap *map, uint64_t va)
     }
 }
 
-static void map_add_large(CodeMap *map, uint64_t va, uint32_t level)
-{
-    uint64_t page = (va & ~0ULL << (12 + 9 * level)) | level;
-
-    for (uint32_t i = 0; i < map->large_count && i < MAP_LARGE; i++) {
-        if (map->large[i] == page) {
-            return;
-        }
-    }
-    if (map->large_count < MAP_LARGE) {
-        map->large[map->large_count] = page;
-    }
-    map->large_count++;
-}
-
+/* @w: from a walk that has set A */
 static void map_add_page(CodeMap *map, uint64_t va, const Walk *w)
 {
     uint32_t slot, frame = w->gpa >> 12;
@@ -307,7 +353,12 @@ static void map_add_page(CodeMap *map, uint64_t va, const Walk *w)
     va &= ~0xfffULL;
     slot = map_slot(map, va);
     if (map->find[slot]) {
-        if (map->frame[map->find[slot] - 1] == frame) {
+        uint32_t i = map->find[slot] - 1;
+
+        if (map->frame[i] == frame && map->page[i] == (va | w->global)) {
+            if (w->level) {
+                map_add_large(map, va, w->level);
+            }
             return;
         }
         /* Remapped, and the guest has not told us or not yet. */
@@ -324,7 +375,12 @@ static void map_add_page(CodeMap *map, uint64_t va, const Walk *w)
     cpu->global_private |= w->global && !cpu->space->shares_kernel;
     map->page[map->count] = va | w->global;
     map->frame[map->count] = frame;
-    map->local_count += !w->global;
+    if (!w->global) {
+        if (map->local_count < MAP_LOCAL) {
+            map->local[map->local_count] = map->count;
+        }
+        map->local_count++;
+    }
     map->find[slot] = ++map->count;
 }
 
@@ -360,9 +416,33 @@ static uint64_t block_lookup(uint64_t rip, uint64_t key)
     }
 }
 
+/* What EL0 would find.  0 if there is none, or a block that was dropped. */
+static uint64_t lookup_get(const CodeMap *map, uint64_t tag, uint32_t index)
+{
+    const LookupEntry *entry =
+        (const LookupEntry *)map_memory(map, WINDOW_LOOKUP);
+
+    for (uint32_t i = 0; i < LOOKUP_WAYS; i++) {
+        uint64_t code = entry[index ^ i].code;
+
+        if (entry[index ^ i].rip == tag && code) {
+            return READ_ONCE(*(const uint32_t *)code) == INSN_NOP ? code : 0;
+        }
+    }
+    return 0;
+}
+
+static void lookup_set(const CodeMap *map, uint64_t tag, uint32_t index,
+                       uint64_t code)
+{
+    hvdbt_lookup_set((LookupEntry *)map_memory(map, WINDOW_LOOKUP), tag, index,
+                     code);
+}
+
 /*
- * Finds the code for @rip, or has it made, and lets EL0 go on there.  False
- * if this raised an exception, which has set another address to go to.
+ * Finds the code for @rip, or has it made, and lets EL0 go on there.  False if
+ * this raised an exception, which has set another address to go to, or if there
+ * is more to do: then the caller looks for interrupts and tries again.
  */
 bool code_goto(uint64_t rip)
 {
@@ -371,7 +451,6 @@ bool code_goto(uint64_t rip)
     uint32_t frame[2] = { 0, NO_FRAME };
     uint64_t next_page = (rip | 0xfff) + 1, code;
     CodeMap *map = cpu->map;
-    LookupEntry *entry;
     uint64_t tag;
     uint32_t index;
     Walk w[2];
@@ -381,6 +460,12 @@ bool code_goto(uint64_t rip)
         next_page = (uint32_t)next_page;
     }
     cpu->last_rip = rip;
+    index = hvdbt_lookup_index(rip);
+    tag = rip | (cpu->s.compat ? LOOKUP_COMPAT : 0);
+    code = lookup_get(map, tag, index);
+    if (code) {
+        goto out;
+    }
     if (!canonical(rip)) {
         raise_error(EXC_GP, 0, rip);
         return false;
@@ -435,9 +520,16 @@ bool code_goto(uint64_t rip)
                 if (code) {
                     break;
                 }
-                frame_pin(frame[1]);
+                if (!frame_pin(frame[1])) {
+                    return false;
+                }
             }
-            frame_pin(frame[0]);
+            if (!frame_pin(frame[0])) {
+                if (i) {
+                    frame_unpin(frame[1]);
+                }
+                return false;
+            }
             cpu->s.call[0] = rip & 0xfff;
             cpu->s.call[1] = mode;
             cpu->s.call[2] = frame[0];
@@ -467,14 +559,8 @@ bool code_goto(uint64_t rip)
         /* That may have emptied the map. */
         map_add_page(map, rip, &w[0]);
     }
-    entry = (LookupEntry *)map_memory(map, WINDOW_LOOKUP);
-    index = hvdbt_lookup_index(rip);
-    tag = rip | (cpu->s.compat ? LOOKUP_COMPAT : 0);
-    if (entry[index].rip != tag) {
-        entry[index ^ 1] = entry[index];
-        entry[index].rip = tag;
-    }
-    entry[index].code = code;
+    lookup_set(map, tag, index, code);
+out:
     cpu->s.elr = code;
     cpu->s.x[R_PAGE] = rip & ~0xfffULL;
     cpu->at_boundary = false;
@@ -485,6 +571,7 @@ bool code_goto(uint64_t rip)
 void code_reset(void)
 {
     cpu->s.code_reset = 0;
+    memset(cpu->found, 0, sizeof(cpu->found));
     for (int i = 0; i < SPACE_PAIRS; i++) {
         SpacePair *p = &cpu->pairs[i];
 

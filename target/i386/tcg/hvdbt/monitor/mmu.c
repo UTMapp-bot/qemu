@@ -12,9 +12,13 @@
  * from cpu->epoch.  A leaf table can be linked into a tree if it was checked
  * after the last flush of the tree.  Otherwise it has to be checked first.
  *
- * Memory of leaf tables is only reused after all of them have been dropped,
- * see tables_reset().  Until then they keep their entries, which no walk can
- * reach, but which are on the lists of their frames.
+ * A leaf table that is in no tree keeps its entries.  No walk can reach them,
+ * but they are on the lists of their frames, and are good again if the table is
+ * checked.  Its memory is used for another one by and by, see leaf_alloc().
+ *
+ * EL1 runs with interrupts masked.  So nothing here may take time that depends
+ * on what the guest has done before: work without a small limit is done in
+ * parts, see frame_pin().
  */
 #include "monitor.h"
 
@@ -53,17 +57,25 @@ typedef struct LeafMeta {
     uint64_t checked;           /* epoch */
     uint64_t valid[8];          /* entries in use */
     uint32_t hash_next;
-    uint32_t writable;          /* entries that were made writable */
+    uint32_t pairs;             /* a bit for each that may have it in a tree */
+    bool writable;              /* there can be entries on lists of frames */
+    bool used;                  /* since leaf_alloc() has looked at it */
 } LeafMeta;
 _Static_assert(sizeof(LeafMeta) * LEAF_PAGES <= OFF_LEAF_POOL - OFF_LEAF_META,
                "LeafMeta");
+_Static_assert(SPACE_PAIRS <= 32, "LeafMeta.pairs");
 
 #define leaf_meta   ((LeafMeta *)PRIV(OFF_LEAF_META))
-#define rmap_next   ((uint32_t *)PRIV(OFF_RMAP))
+#define rmap_next   ((uint32_t *)PRIV(OFF_RMAP_NEXT))
+#define rmap_prev   ((uint32_t *)PRIV(OFF_RMAP_PREV))
 #define frames      ((uint64_t *)PRIV(OFF_FRAMES))
 #define frame_flags ((const uint8_t *)PRIV(OFF_FRAME_FLAGS))
 
-/* Frame words.  The list has indices of leaf entries, plus 1. */
+/*
+ * Frame words.  The list has indices of leaf entries, plus 1.  rmap_prev[] of
+ * the first one has no meaning, and is not written: almost all lists have one
+ * entry, and then this memory is never touched.
+ */
 #define F_HEAD          0x7fffffffULL
 #define F_LOCK          (1ULL << 31)
 #define F_CODE          (1ULL << 32)
@@ -156,38 +168,50 @@ static bool leaf_entry_writable(uint64_t e)
     return (e & A_VALID) && !(e & A_RO);
 }
 
+/* How many entries frame_pin() changes at a time: some 20 us */
+#define PIN_ENTRIES     256
+
 /*
- * Marks a frame as one with code: when this returns nobody can write to it
+ * Marks a frame as one with code: when this returns true nobody can write to it
  * without a fault, and all writes from before that can be seen.
+ *
+ * False: there are more entries.  Those that were changed stay so, and with
+ * F_CODE set there are no new ones.  The caller looks for interrupts, and tries
+ * again.
  */
-void frame_pin(uint32_t frame)
+bool frame_pin(uint32_t frame)
 {
     uint64_t word = frame_lock(frame);
+    uint32_t first = word & F_HEAD, i = first, n;
 
-    if (!(word & F_CODE)) {
-        uint32_t first = word & F_HEAD;
+    word |= F_CODE;
+    for (n = 0; i && n < PIN_ENTRIES; n++, i = rmap_next[i - 1]) {
+        uint64_t *e = leaf_entry(i - 1);
 
-        for (uint32_t i = first; i; i = rmap_next[i - 1]) {
+        WRITE_ONCE(*e, *e | A_RO);
+    }
+    /* The next vCPU to come here only sees what is left. */
+    word = (word & ~F_HEAD) | i;
+    if (first) {
+        dsb_ishst();
+        for (i = first; n; n--) {
             uint64_t *e = leaf_entry(i - 1);
+            uint32_t next = rmap_next[i - 1];
 
-            WRITE_ONCE(*e, *e | A_RO);
+            tlbi_page(leaf_meta[(i - 1) / 512].va +
+                      (uint64_t)((i - 1) % 512) * HVDBT_PAGE);
+            /* From here on its vCPU can use the entry for another page. */
+            __atomic_store_n(e, *e & ~A_LISTED, __ATOMIC_RELEASE);
+            i = next;
         }
-        word = (word & ~F_HEAD) | F_CODE;
-        if (first) {
-            dsb_ishst();
-            for (uint32_t i = first, next; i; i = next) {
-                uint64_t *e = leaf_entry(i - 1);
-
-                next = rmap_next[i - 1];
-                tlbi_page(leaf_meta[(i - 1) / 512].va +
-                          (uint64_t)((i - 1) % 512) * HVDBT_PAGE);
-                /* From here on its vCPU can use the entry for another page. */
-                __atomic_store_n(e, *e & ~A_LISTED, __ATOMIC_RELEASE);
-            }
-        }
-        dsb_ish();
+    }
+    dsb_ish();
+    if (word & F_HEAD) {
+        frame_unlock(frame, word);
+        return false;
     }
     frame_unlock(frame, word + F_PIN);
+    return true;
 }
 
 void frame_unpin(uint32_t frame)
@@ -234,24 +258,33 @@ static void frame_written(uint64_t gpa, uint32_t size)
 
 /* ---- Leaf tables ---- */
 
+static void rmap_add(uint32_t index, uint64_t *word)
+{
+    uint32_t head = *word & F_HEAD;
+
+    rmap_next[index] = head;
+    if (head) {
+        rmap_prev[head - 1] = index + 1;
+    }
+    *word = (*word & ~F_HEAD) | (index + 1);
+}
+
 static void rmap_remove(uint32_t index, uint64_t *word)
 {
-    uint32_t i = *word & F_HEAD;
+    uint32_t next = rmap_next[index], prev;
 
-    if (i == index + 1) {
-        *word = (*word & ~F_HEAD) | rmap_next[index];
+    if ((*word & F_HEAD) == index + 1) {
+        *word = (*word & ~F_HEAD) | next;
         return;
     }
-    while (i) {
-        uint32_t next = rmap_next[i - 1];
-
-        if (next == index + 1) {
-            rmap_next[i - 1] = rmap_next[index];
-            return;
-        }
-        i = next;
+    prev = rmap_prev[index];
+    if (!prev || rmap_next[prev - 1] != index + 1) {
+        bug(__LINE__);
     }
-    bug(__LINE__);
+    rmap_next[prev - 1] = next;
+    if (next) {
+        rmap_prev[next - 1] = prev;
+    }
 }
 
 /* The caller invalidates the TLB. */
@@ -300,10 +333,10 @@ static bool entry_set(uint32_t index, uint64_t gpa, bool write)
             frame_unlock(frame, word);
             return false;
         }
-        rmap_next[index] = word & F_HEAD;
+        rmap_add(index, &word);
         WRITE_ONCE(*p, e | A_LISTED);
-        leaf->writable++;
-        frame_unlock(frame, (word & ~F_HEAD) | (index + 1));
+        leaf->writable = true;
+        frame_unlock(frame, word);
     } else {
         WRITE_ONCE(*p, e | A_RO);
     }
@@ -311,11 +344,18 @@ static bool entry_set(uint32_t index, uint64_t gpa, bool write)
     return true;
 }
 
+/* Lists of tables.  The first half of the area is for the linker. */
+#define table_link  ((uint32_t *)PRIV(OFF_DATA + MB(1)))
+/* Lists of leaf tables with the same hash.  Each vCPU has a part of this. */
+#define leaf_hash   ((uint32_t *)PRIV(OFF_DATA + MB(1) + MB(1) / 2))
+_Static_assert(TABLE_PAGES * 4 <= MB(1) / 2 && LEAF_PAGES * 4 <= MB(1) / 2,
+               "lists");
+
 static uint32_t *leaf_bucket(uint64_t key, uint64_t va)
 {
     uint64_t h = (key ^ va >> 9) * 0x9e3779b97f4a7c15ULL;
 
-    return &cpu->leaf_hash[h >> 52];
+    return &leaf_hash[cpu->leaf_first + (h >> (64 - cpu->leaf_hash_bits))];
 }
 
 static uint64_t reserved_bits(int level, uint64_t e)
@@ -357,6 +397,7 @@ static void leaf_check(uint32_t n)
     bool removed = false;
 
     leaf->checked = ++cpu->epoch;
+    leaf->used = true;
     /*
      * For a large page all is in the key, but if it is not global the shared
      * tree may only have it until the next change of the address space.
@@ -403,11 +444,8 @@ static void root_clear(uint64_t *root, bool high)
     memset(root + (high ? 256 : 0), 0, 256 * 8);
 }
 
-/* Lists of tables.  The first half of the area is for the linker. */
-#define table_link  ((uint32_t *)PRIV(OFF_DATA + MB(1)))
-
-/* 0 if there is none.  Tables have numbers from 1. */
-static uint32_t table_alloc(uint32_t *owner)
+/* 0 if there is none */
+static uint32_t table_alloc(TableList *owner)
 {
     uint32_t n = cpu->table_free;
 
@@ -419,23 +457,21 @@ static uint32_t table_alloc(uint32_t *owner)
         return 0;
     }
     clear_page(PRIV(OFF_TABLE_POOL + (uint64_t)(n - 1) * HVDBT_PAGE));
-    table_link[n - 1] = *owner;
-    *owner = n;
+    table_link[n - 1] = owner->first;
+    if (!owner->first) {
+        owner->last = n;
+    }
+    owner->first = n;
     return n;
 }
 
-static void tables_free(uint32_t *owner)
+static void tables_free(TableList *owner)
 {
-    uint32_t n = *owner;
-
-    while (n) {
-        uint32_t next = table_link[n - 1];
-
-        table_link[n - 1] = cpu->table_free;
-        cpu->table_free = n;
-        n = next;
+    if (owner->first) {
+        table_link[owner->last - 1] = cpu->table_free;
+        cpu->table_free = owner->first;
+        owner->first = 0;
     }
-    *owner = 0;
 }
 
 /* The caller makes sure that the old ASID is not used again. */
@@ -446,7 +482,7 @@ static void space_flush(Space *space)
     space->stale = false;
     space->has_1gb = false;
     space->linked_count = 0;
-    if (space->tables) {
+    if (space->tables.first) {
         root_clear(root_of(space, false), false);
         if (!space->shares_kernel) {
             root_clear(root_of(space, true), true);
@@ -468,6 +504,13 @@ static void kernel_tree_flush(void)
     tables_free(&cpu->kernel_tables);
 }
 
+static void leaf_hash_clear(void)
+{
+    cpu->leaf_next = cpu->leaf_hand = 0;
+    memset(&leaf_hash[cpu->leaf_first], 0,
+           sizeof(uint32_t) << cpu->leaf_hash_bits);
+}
+
 /* Drops all shadow tables of this vCPU, so that their memory can be reused. */
 static void tables_reset(void)
 {
@@ -476,13 +519,12 @@ static void tables_reset(void)
         space_flush(&cpu->pairs[i].kernel);
     }
     kernel_tree_flush();
-    cpu->leaf_next = 0;
-    memset(cpu->leaf_hash, 0, sizeof(cpu->leaf_hash));
+    leaf_hash_clear();
     /* The current roots are empty, so nothing comes back. */
     tlbi_all();
 }
 
-/* Makes an empty one, for the first time or after tables_reset(). */
+/* Makes an empty one.  The table is in no tree. */
 static LeafMeta *leaf_init(uint32_t n)
 {
     LeafMeta *leaf = &leaf_meta[n];
@@ -521,12 +563,105 @@ static uint64_t leaf_owner(uint64_t key)
     return cpu->pair->cr3;
 }
 
+static uint32_t leaf_number(uint64_t table_entry)
+{
+    return ((uint64_t)from_ipa(table_entry & A_ADDR) -
+            (PRIV_VA + OFF_LEAF_POOL)) / HVDBT_PAGE;
+}
+
+/* Where a tree can have the leaf table for @va, or NULL */
+static uint64_t *leaf_slot(uint64_t *root, uint64_t va)
+{
+    uint64_t *table = root, e;
+
+    for (int shift = 39; shift > 21; shift -= 9) {
+        e = READ_ONCE(table[va >> shift & 511]);
+        if (!(e & A_VALID)) {
+            return NULL;
+        }
+        table = from_ipa(e & A_ADDR);
+    }
+    return &table[va >> 21 & 511];
+}
+
+static bool tree_has_leaf(uint64_t *root, uint32_t n)
+{
+    const uint64_t *slot = leaf_slot(root, leaf_meta[n].va);
+
+    return slot && (*slot & A_VALID) && leaf_number(*slot) == n;
+}
+
+/* A leaf table is only ever at one place of a tree: that for its address. */
+static bool leaf_is_linked(uint32_t n)
+{
+    LeafMeta *leaf = &leaf_meta[n];
+    bool high = leaf->va >> 63;
+
+    if (leaf->key & KEY_GLOBAL) {
+        return tree_has_leaf(PRIV(cpu->kernel_root), n);
+    }
+    while (leaf->pairs) {
+        const SpacePair *p = &cpu->pairs[__builtin_ctz(leaf->pairs)];
+
+        if (tree_has_leaf(root_of(leaf->key & KEY_USER ? &p->user : &p->kernel,
+                                  high), n)) {
+            return true;
+        }
+        leaf->pairs &= leaf->pairs - 1;
+    }
+    return false;
+}
+
+static void leaf_unhash(uint32_t n)
+{
+    uint32_t *p = leaf_bucket(leaf_meta[n].key, leaf_meta[n].va);
+
+    while (*p != n + 1) {
+        p = &leaf_meta[*p - 1].hash_next;
+    }
+    *p = leaf_meta[n].hash_next;
+}
+
+/* How many tables leaf_alloc() looks at */
+#define LEAF_LOOKS      32
+
+/*
+ * Memory for a leaf table.  Those of a process that has ended are in no tree,
+ * but nobody says that they are not needed any more.  So when there are
+ * leaf_enough of them this goes round, and takes one that is in no tree and was
+ * not used since the last time.  If the guest really uses more there can be
+ * leaf_count, and after that all of them are dropped.
+ *
+ * What the TLB has of the table is under ASIDs that were given up when it was
+ * taken out of its trees.
+ */
+static int64_t leaf_alloc(void)
+{
+    for (int i = 0; cpu->leaf_next >= cpu->leaf_enough && i < LEAF_LOOKS; i++) {
+        uint32_t n = cpu->leaf_first + cpu->leaf_hand;
+        LeafMeta *leaf = &leaf_meta[n];
+
+        cpu->leaf_hand = (cpu->leaf_hand + 1) % cpu->leaf_next;
+        if (leaf->used) {
+            leaf->used = false;
+        } else if (!leaf_is_linked(n)) {
+            leaf_unhash(n);
+            return n;
+        }
+    }
+    if (cpu->leaf_next == cpu->leaf_count) {
+        return -1;
+    }
+    return cpu->leaf_first + cpu->leaf_next++;
+}
+
 /* Finds or makes the leaf table of @va.  -1 if there is no memory. */
 static int64_t leaf_get(uint64_t key, uint64_t va, uint64_t flushed)
 {
     uint32_t *bucket = leaf_bucket(key, va), n;
     uint64_t cr3 = leaf_owner(key);
     LeafMeta *leaf;
+    int64_t new;
 
     for (n = *bucket; n; n = leaf->hash_next) {
         leaf = &leaf_meta[n - 1];
@@ -541,18 +676,22 @@ static int64_t leaf_get(uint64_t key, uint64_t va, uint64_t flushed)
             } else if (leaf->checked < flushed) {
                 leaf_check(n - 1);
             }
+            leaf->used = true;
             return n - 1;
         }
     }
-    if (cpu->leaf_next == cpu->leaf_count) {
+    new = leaf_alloc();
+    if (new < 0) {
         return -1;
     }
-    n = cpu->leaf_first + cpu->leaf_next++;
+    n = new;
     leaf = leaf_init(n);
+    leaf->used = true;
     leaf->key = key;
     leaf->va = va;
     leaf->cr3 = cr3;
     leaf->checked = ++cpu->epoch;
+    /* leaf_alloc() can have changed the list. */
     leaf->hash_next = *bucket;
     *bucket = n + 1;
     return n;
@@ -580,21 +719,18 @@ static uint64_t leaf_key(const Space *space, bool shared, const Walk *w)
            (cpu->s.cr0 & CR0_WP ? KEY_WP : 0);
 }
 
-static uint32_t leaf_number(uint64_t table_entry)
-{
-    return ((uint64_t)from_ipa(table_entry & A_ADDR) -
-            (PRIV_VA + OFF_LEAF_POOL)) / HVDBT_PAGE;
-}
-
 /*
  * Takes a leaf table out of a tree.  What the TLB has of it is under the old
- * ASIDs, which are given up.  The current space needs mmu_activate().
+ * ASIDs, which are given up.  The current space needs mmu_activate().  The
+ * table does not see what is invalidated from now on, and is checked before it
+ * is used again.
  */
 static void leaf_unlink(Space *space, bool shared, uint64_t *slot)
 {
     uint32_t n = leaf_number(*slot);
 
     WRITE_ONCE(*slot, 0);
+    leaf_meta[n].checked = 0;
     if (shared) {
         for (int i = 0; i < SPACE_PAIRS; i++) {
             cpu->pairs[i].kernel.asid = 0;
@@ -621,7 +757,7 @@ static int64_t shadow_entry(uint64_t va, const Walk *w)
     Space *space = cpu->space;
     bool high = va >> 63, shared = high && space->shares_kernel;
     uint64_t *table = root_of(space, high);
-    uint32_t *owner = shared ? &cpu->kernel_tables : &space->tables;
+    TableList *owner = shared ? &cpu->kernel_tables : &space->tables;
     uint64_t flushed = shared ? cpu->kernel_flushed :
                        space->flushed > cpu->global_flushed ? space->flushed :
                        cpu->global_flushed;
@@ -664,6 +800,7 @@ static int64_t shadow_entry(uint64_t va, const Walk *w)
     dsb_ishst();
     WRITE_ONCE(*table, to_ipa(leaf_entry(leaf * 512)) | A_VALID | A_TABLE);
     if (!shared) {
+        leaf_meta[leaf].pairs |= 1u << (cpu->pair - cpu->pairs);
         if (space->linked_count < SPACE_LEAVES) {
             space->linked[space->linked_count] = (LinkedLeaf) { region, leaf };
         }
@@ -673,21 +810,6 @@ static int64_t shadow_entry(uint64_t va, const Walk *w)
         *(shared ? &cpu->kernel_has_1gb : &space->has_1gb) = true;
     }
     return leaf * 512 + (va >> 12 & 511);
-}
-
-/* Where a space can have the leaf table for @va, or NULL */
-static uint64_t *leaf_slot(const Space *space, uint64_t va)
-{
-    uint64_t *table = root_of(space, va >> 63), e;
-
-    for (int shift = 39; shift > 21; shift -= 9) {
-        e = READ_ONCE(table[va >> shift & 511]);
-        if (!(e & A_VALID)) {
-            return NULL;
-        }
-        table = from_ipa(e & A_ADDR);
-    }
-    return &table[va >> 21 & 511];
 }
 
 /* ---- Page tables of the guest ---- */
@@ -955,6 +1077,10 @@ static void prefill(uint64_t va, const Walk *w, uint32_t index)
     }
 }
 
+/* 16 times in 10 s: the kernel really has many of these pages. */
+#define LOCAL_OVERFLOWS     16
+#define LOCAL_OVERFLOW_TIME (10 * 24000000ULL)
+
 /* A page of the kernel's half which other address spaces may not have */
 static void local_page_add(uint64_t va)
 {
@@ -963,7 +1089,13 @@ static void local_page_add(uint64_t va)
             return;
         }
     }
-    if (cpu->local_count == 64) {
+    if (cpu->local_count == LOCAL_PAGES) {
+        uint64_t now = READ_SYSREG(cntvct_el0);
+
+        if (now - cpu->local_overflow_time > LOCAL_OVERFLOW_TIME) {
+            cpu->local_overflow_time = now;
+            cpu->local_overflows = 0;
+        }
         cpu->local_overflows++;
         kernel_tree_flush();
         mmu_activate();
@@ -1043,14 +1175,7 @@ void mmu_fault(void)
     shared = (va >> 63) && cpu->space->shares_kernel;
     cpu->global_private |= w.global && !shared;
     if (shared && !w.global) {
-        if (cpu->local_overflows >= 16) {
-            /* Not a kernel to share anything: page table isolation. */
-            cpu->share_kernel = false;
-            mmu_flush_all();
-            mmu_activate();
-        } else {
-            local_page_add(va & ~0xfffULL);
-        }
+        local_page_add(va & ~0xfffULL);
     }
 
     index = shadow_entry(va, &w);
@@ -1243,6 +1368,8 @@ void mmu_activate(void)
     SpacePair *pair = pair_get(cpu->s.cr3);
     Space *space = cpu->s.cpl == 3 ? &pair->user : &pair->kernel;
     CodeMap *map = space_map(space);
+    uint64_t *window;
+    bool changed = false;
 
     if (cpu->map != map) {
         if (cpu->map) {
@@ -1259,8 +1386,11 @@ void mmu_activate(void)
         map_clear(map);
     }
     map_mode_check(map);
-    root_of(space, false)[HVDBT_WINDOW >> 39] =
-        to_ipa(map_memory(map, 0)) | A_VALID | A_TABLE;
+    window = &root_of(space, false)[HVDBT_WINDOW >> 39];
+    if (*window != (to_ipa(map_memory(map, 0)) | A_VALID | A_TABLE)) {
+        *window = to_ipa(map_memory(map, 0)) | A_VALID | A_TABLE;
+        changed = true;
+    }
     if (space->stale) {
         space_revalidate(space);
     }
@@ -1269,8 +1399,15 @@ void mmu_activate(void)
     }
     if (!space->asid) {
         space->asid = asid_new();
+        changed = true;
     }
-    dsb_ishst();
+    if (changed) {
+        /*
+         * Not always, as it waits for all earlier writes of the guest, too.
+         * What only adds entries needs none: the next fault finds them.
+         */
+        dsb_ishst();
+    }
     WRITE_SYSREG(ttbr1_el1, empty);
     isb();
     WRITE_SYSREG(ttbr0_el1, to_ipa(root_of(space, false)) |
@@ -1301,31 +1438,54 @@ static void pair_flush(SpacePair *pair)
     }
 }
 
-/* Pages of the kernel's half that belong to the address space */
+/* Whether an entry for a page that is not global is right for this CR3 */
+static bool local_page_valid(uint64_t va, uint32_t index)
+{
+    uint64_t key = leaf_meta[index / 512].key;
+    Walk w;
+
+    return !(key & KEY_LARGE) && mmu_walk_upper(va, &w) &&
+           leaf_key(&cpu->pairs[0].kernel, true, &w) == key &&
+           entry_matches(READ_ONCE(*leaf_entry(index)),
+                         READ_ONCE(((uint64_t *)RAM(w.entry_gpa))[index % 512]),
+                         key & ~KEY_GLOBAL);
+}
+
+/*
+ * After a change of CR3, or a flush: pages of the kernel's half that are not
+ * global.  If there are only a few most of them are the same as before, and it
+ * takes less time to look than to have them fault again.
+ */
 static void local_pages_flush(void)
 {
+    uint32_t count = cpu->local_count, kept = 0;
     bool any = false;
 
-    for (uint32_t i = 0; i < cpu->local_count; i++) {
+    for (uint32_t i = 0; i < count; i++) {
         uint64_t va = cpu->local_page[i];
-        uint64_t *slot = leaf_slot(&cpu->pairs[0].kernel, va);
+        uint64_t *slot = leaf_slot(PRIV(cpu->kernel_root), va);
         uint32_t index;
 
         if (!slot || !(*slot & A_VALID)) {
             continue;
         }
         index = leaf_number(*slot) * 512 + (va >> 12 & 511);
-        if (READ_ONCE(*leaf_entry(index))) {
-            entry_remove(index);
-            dsb_ishst();
-            tlbi_page(va);
-            any = true;
+        if (!READ_ONCE(*leaf_entry(index))) {
+            continue;
         }
+        if (count <= LOCAL_PAGES_KEPT && local_page_valid(va, index)) {
+            cpu->local_page[kept++] = va;
+            continue;
+        }
+        entry_remove(index);
+        dsb_ishst();
+        tlbi_page(va);
+        any = true;
     }
-    if (cpu->local_count) {
+    if (count) {
         /* Tables which are not linked now can have some, too. */
         cpu->kernel_flushed = ++cpu->epoch;
-        cpu->local_count = 0;
+        cpu->local_count = kept;
     }
     if (any) {
         dsb_ish();
@@ -1344,23 +1504,36 @@ void mmu_write_cr3(uint64_t v)
     bool keep = (cpu->s.cr4 & CR4_PCIDE) && (v & CR3_NOFLUSH);
     uint64_t cr3 = v & ~CR3_NOFLUSH;
 
-    if (cr3 != cpu->s.cr3 || !keep) {
+    bool same = cr3 == cpu->s.cr3;
+
+    cpu->s.cr3 = cr3;
+    if (!keep && (cpu->s.cr4 & CR4_PCIDE)) {
+        mmu_flush_pcid(cr3 & 0xfff);
+    } else if (!keep || !same) {
         local_pages_flush();
         maps_check_shared();
-    }
-    cpu->s.cr3 = cr3;
-    if (!keep) {
-        if (cpu->s.cr4 & CR4_PCIDE) {
-            mmu_flush_pcid(cr3 & 0xfff);
-        } else {
+        if (!keep) {
             /* Others are flushed when they get into CR3 again. */
             pair_flush(pair_get(cr3));
         }
     }
+    if (cpu->share_kernel && cpu->local_overflows >= LOCAL_OVERFLOWS) {
+        /*
+         * Not a kernel to share anything: page table isolation.  It gets
+         * other lookup tables, so this has to wait for the boundary of an
+         * instruction, and it only matters when CR3 changes.
+         */
+        cpu->share_kernel = false;
+        mmu_flush_all();
+    }
     mmu_activate();
 }
 
-/* All pages of all address spaces.  mmu_activate() has to follow. */
+/*
+ * All pages of all address spaces.  mmu_activate() has to follow, and as that
+ * can empty the current lookup table EL0 has to go on through code_goto(): see
+ * map_clear().
+ */
 void mmu_flush_all(void)
 {
     kernel_tree_flush();
@@ -1413,7 +1586,7 @@ void mmu_flush_nonglobal(void)
 static bool space_flush_page(Space *space, uint64_t va)
 {
     bool shared = (va >> 63) && space->shares_kernel;
-    uint64_t *slot = leaf_slot(space, va), *first;
+    uint64_t *slot = leaf_slot(root_of(space, va >> 63), va), *first;
     uint32_t index;
 
     if (!slot) {
@@ -1488,6 +1661,23 @@ void mmu_flush_page(uint64_t va)
     }
 }
 
+/*
+ * A page fault invalidates what there is for its address, as INVLPG does.  Only
+ * the current address space has to do it, and leaf tables that are not linked
+ * are checked anyway before they are, see leaf_unlink().
+ */
+void mmu_fault_flush(uint64_t va)
+{
+    if (canonical(va) && pair_flush_page(cpu->pair, va)) {
+        dsb_ishst();
+        tlbi_page(va);
+        dsb_ish();
+    }
+    if (!cpu->space->asid) {
+        mmu_activate();
+    }
+}
+
 /* INVPCID for one address.  Other address spaces are rare: flush them. */
 void mmu_flush_page_of(uint32_t pcid, uint64_t va)
 {
@@ -1517,6 +1707,13 @@ void mmu_drop_tables(void)
     mmu_activate();
 }
 
+/*
+ * Leaf tables for one vCPU: twice what it takes to map all memory once, and
+ * some for programs which use theirs sparsely.  With the lists these are 6 to
+ * 8 KB each.  There are no more than twice as many, and as many of the others.
+ */
+#define LEAF_ENOUGH(ram)    (2048 + 2 * ((ram) >> 21))
+
 /* Forgets everything. */
 void mmu_reset(void)
 {
@@ -1531,16 +1728,25 @@ void mmu_reset(void)
     cpu->asid_count = asids / cpus;
     cpu->asid_first = 1 + n * cpu->asid_count;
     cpu->asid_next = 0;
-    cpu->table_count = TABLE_PAGES / cpus;
-    cpu->table_first = n * cpu->table_count;
+    cpu->leaf_first = n * (LEAF_PAGES / cpus);
+    cpu->leaf_enough = LEAF_ENOUGH(config->ram_top);
+    cpu->leaf_count = 2 * cpu->leaf_enough;
+    if (cpu->leaf_count > LEAF_PAGES / cpus) {
+        cpu->leaf_count = LEAF_PAGES / cpus;
+        cpu->leaf_enough = cpu->leaf_count / 2;
+    }
+    cpu->table_first = n * (TABLE_PAGES / cpus);
+    cpu->table_count = cpu->leaf_count < TABLE_PAGES / cpus ?
+                       cpu->leaf_count : TABLE_PAGES / cpus;
     cpu->table_next = cpu->table_free = 0;
-    cpu->leaf_count = LEAF_PAGES / cpus;
-    cpu->leaf_first = n * cpu->leaf_count;
+    cpu->leaf_hash_bits = 31 - __builtin_clz(cpu->leaf_count);
+    leaf_hash_clear();
+    /* From here on @checked is 0 for a leaf table that has to be checked. */
+    cpu->kernel_flushed = ++cpu->epoch;
     cpu->share_kernel = true;
     cpu->local_count = cpu->local_overflows = 0;
     cpu->kernel_has_1gb = cpu->global_private = false;
-    cpu->kernel_tables = 0;
-    memset(cpu->leaf_hash, 0, sizeof(cpu->leaf_hash));
+    cpu->kernel_tables = (TableList) { 0, 0 };
 
     /* The shared root, an empty one, and one with just the monitor */
     cpu->kernel_root = (uint64_t)PRIV(OFF_CPUS + n * CPU_SLOT + KERNEL_ROOT) -

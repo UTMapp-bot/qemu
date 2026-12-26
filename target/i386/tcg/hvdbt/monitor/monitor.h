@@ -111,6 +111,11 @@ typedef struct Walk {
 #define X_NX            (1ULL << 63)
 #define X_ADDR          0x000ffffffffff000ULL
 
+/* Pages of the table pool, by their numbers from 1.  0: none */
+typedef struct TableList {
+    uint32_t first, last;
+} TableList;
+
 /* A leaf table in the trees of a space */
 typedef struct LinkedLeaf {
     uint64_t va;
@@ -123,7 +128,7 @@ typedef struct Space {
     uint64_t flushed;           /* see mmu.c about epochs */
     uint32_t asid;              /* 0: needs one */
     uint32_t root;              /* index of the two pages at OFF_ROOTS */
-    uint32_t tables;            /* its pages of the table pool */
+    TableList tables;           /* its pages of the table pool */
     bool shares_kernel;         /* TTBR1 has the tree for global pages */
     bool stale;                 /* flushed, and not checked or emptied yet */
     bool has_1gb;               /* parts of 1 GB pages */
@@ -133,14 +138,17 @@ typedef struct Space {
 
 /* Pages that a lookup table has code of */
 #define MAP_PAGES 1024
-#define MAP_LARGE 16
+#define MAP_LARGE 64
+#define MAP_LOCAL 64
 typedef struct CodeMap {
     uint64_t page[MAP_PAGES];   /* address, bit 0: global */
     uint32_t frame[MAP_PAGES];
     uint16_t find[2 * MAP_PAGES]; /* hash table of indices, plus 1 */
     uint32_t count, local_count;
+    uint16_t local[MAP_LOCAL];  /* the first of those that are not global */
     uint64_t large[MAP_LARGE];  /* large pages: address, and the level */
-    uint32_t large_count;       /* can be more than there is room for */
+    uint32_t large_count;       /* MAP_LARGE + 1: there are others, too */
+    uint64_t large_first, large_last; /* bytes: all of them are in between */
     uint64_t rstack;            /* R_RS while it is not in use */
     bool ready;                 /* its page tables exist */
     uint8_t check;              /* what may have changed: CHECK_* */
@@ -149,11 +157,21 @@ typedef struct CodeMap {
 
 enum { CHECK_NOTHING, CHECK_LOCAL, CHECK_ALL, CHECK_EMPTY };
 
+/* A word of the code cache, 0 if there is none, and the block that has it */
+#define FOUND_BLOCKS 64
+typedef struct FoundBlock {
+    uint32_t word, block;
+} FoundBlock;
+
 typedef struct SpacePair {
     uint64_t cr3;               /* with PCID; ~0: free */
     uint64_t used;
     Space user, kernel;
 } SpacePair;
+
+/* Pages that are not global in the tree for global ones */
+#define LOCAL_PAGES 64
+#define LOCAL_PAGES_KEPT 16             /* after a flush */
 
 typedef struct MonitorCpu {
     HvdbtCpu s;                 /* first: the host and entry.S know this one */
@@ -179,13 +197,16 @@ typedef struct MonitorCpu {
     bool kernel_has_1gb;        /* as in Space */
     bool global_private;        /* spaces have global pages of their own */
     uint64_t kernel_root;       /* offset of its root */
-    uint32_t kernel_tables;
+    TableList kernel_tables;
     uint32_t asid_first, asid_count, asid_next;
     uint32_t table_first, table_count, table_next, table_free;
-    uint32_t leaf_first, leaf_count, leaf_next;
+    uint32_t leaf_first, leaf_count, leaf_next; /* see leaf_alloc() */
+    uint32_t leaf_enough, leaf_hand;
+    uint32_t leaf_hash_bits;
     bool share_kernel;
     uint32_t local_count, local_overflows;
-    uint64_t local_page[64];    /* pages in that tree which are not global */
+    uint64_t local_overflow_time;   /* when these began to be counted */
+    uint64_t local_page[LOCAL_PAGES]; /* pages there which are not global */
     uint64_t use_count;
     uint64_t code_config;       /* see code_config_check() */
     uint64_t fetched_again;     /* where EC_UNKNOWN was the last exception */
@@ -193,7 +214,7 @@ typedef struct MonitorCpu {
     SpacePair *pair;            /* the current one */
     Space *space;
     CodeMap *map;
-    uint32_t leaf_hash[4096];
+    FoundBlock found[FOUND_BLOCKS];
     SpacePair pairs[SPACE_PAIRS];
 } MonitorCpu;
 
@@ -235,7 +256,8 @@ void mmu_flush_pcid(uint32_t pcid);
 void mmu_flush_nonglobal(void);
 void mmu_flush_page(uint64_t va);
 void mmu_flush_page_of(uint32_t pcid, uint64_t va);
-void frame_pin(uint32_t frame);
+void mmu_fault_flush(uint64_t va);
+bool frame_pin(uint32_t frame);
 void frame_unpin(uint32_t frame);
 uint64_t *map_memory(const CodeMap *map, uint64_t window_offset);
 CodeMap *space_map(const Space *space);
@@ -274,6 +296,7 @@ void raise_pf(uint64_t va, uint32_t error, uint64_t rip);
 void raise_access(uint64_t va, uint32_t n, uint32_t access, bool stack,
                   uint64_t rip);
 void registers_truncate(void);
+void scratch_clear(void);
 void set_cpl(uint32_t cpl, bool compat);
 _Noreturn void leave_vm(uint32_t reason, uint64_t rip, uint64_t detail);
 _Noreturn void fall_back(uint64_t rip, uint64_t detail);

@@ -27,7 +27,7 @@
      1ULL << SVC_INT3 | 1ULL << SVC_FAR | 1ULL << SVC_CR_WRITE | \
      1ULL << SVC_POPF | 1ULL << SVC_SEG_LOAD | 1ULL << SVC_STI | \
      1ULL << SVC_INVLPG | 1ULL << SVC_INVPCID | 1ULL << SVC_XSETBV | \
-     1ULL << SVC_HLT)
+     1ULL << SVC_HLT | 1ULL << SVC_WRMSR)
 
 void monitor_sync(void);
 void monitor_irq(void);
@@ -313,6 +313,10 @@ void monitor_start(void)
     code_config_check();
     if (cpu->s.compat) {
         registers_truncate();
+    }
+    if (cpu->s.cpl == 3) {
+        /* TCG can have done the return from the kernel. */
+        scratch_clear();
     }
     if (cpu->s.tlb_flushed) {
         cpu->s.tlb_flushed = 0;

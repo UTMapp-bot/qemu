@@ -31,7 +31,6 @@ static struct {
 } exits[TR_MAX_INSNS];
 static int exit_count;
 
-#define NOP 0xd503201f
 
 /* ---- Guest memory ---- */
 
@@ -204,7 +203,7 @@ static void emit_lookup(bool call)
     }
 }
 
-/* The second entry, and then the monitor */
+/* The other entries, and then the monitor */
 static void emit_miss(void)
 {
     uint32_t stub = tr_compat ? STUB_LOOKUP_COMPAT : STUB_LOOKUP;
@@ -684,7 +683,7 @@ void tr_translate(const TrRequest *request, TrResult *result)
         add_entry(in, entry_kind(in));
         if (!i) {
             /* Becomes an SVC when the block is dropped. */
-            E(NOP);
+            E(INSN_NOP);
         }
         if (!tr_alignment_keeps(in)) {
             tr_alignment_forget();

@@ -69,16 +69,17 @@
 #define OFF_FRAME_FLAGS     MB(64)      /* r: a byte for each guest frame */
 #define OFF_LEAF_META       MB(128)     /* rw: LeafMeta */
 #define OFF_LEAF_POOL       MB(144)     /* rw: last level shadow tables */
-#define OFF_RMAP            MB(656)     /* rw: a word for each entry of them */
-#define OFF_TABLE_POOL      MB(912)     /* rw: other shadow tables */
-#define OFF_FRAMES          MB(1168)    /* rw: frame words */
-#define OFF_MAPS            MB(1680)    /* rw: CodeMap memory */
-#define OFF_BLOCKS          MB(2704)    /* r: BlockEntry */
-#define OFF_INSNS           MB(2768)    /* r: InsnEntry */
-#define OFF_HASH            MB(2896)    /* r: HashEntry */
-#define OFF_CODE            MB(3024)    /* rx: translated code */
+#define OFF_RMAP_NEXT       MB(656)     /* rw: a word for each entry of them */
+#define OFF_RMAP_PREV       MB(912)     /* rw: the same */
+#define OFF_TABLE_POOL      MB(1168)    /* rw: other shadow tables */
+#define OFF_FRAMES          MB(1424)    /* rw: frame words */
+#define OFF_MAPS            MB(1936)    /* rw: CodeMap memory */
+#define OFF_BLOCKS          MB(2960)    /* r: BlockEntry */
+#define OFF_INSNS           MB(3024)    /* r: InsnEntry */
+#define OFF_HASH            MB(3152)    /* r: HashEntry */
+#define OFF_CODE            MB(3280)    /* rx: translated code */
 #define CODE_BYTES          MB(128)     /* what a branch can reach */
-#define OFF_END             MB(3152)
+#define OFF_END             MB(3408)
 
 /* The code of runtime/ comes first. */
 #define OFF_STUBS           OFF_CODE
@@ -109,6 +110,7 @@
 #define RSTACK_EMPTY        (WINDOW_RSTACK + HVDBT_PAGE - 16)
 #define LOOKUP_BITS         13
 #define LOOKUP_ENTRIES      (1 << LOOKUP_BITS)
+#define LOOKUP_WAYS         4
 
 /* OFF_FRAME_FLAGS */
 #define FRAME_RAM           1           /* guest RAM, or like it */
@@ -166,6 +168,7 @@
 #define SVC_COUNT           44
 
 #define INSN_SVC(n)         (0xd4000001 | (n) << 5)
+#define INSN_NOP            0xd503201f  /* the first of each block */
 
 /* Calls of the monitor to the host: HVC with the number in x0 */
 #define CALL_TRANSLATE      1   /* offset, mode, frame, 2nd frame: code */
@@ -248,9 +251,9 @@ typedef struct KernelPage {
     uint64_t kernel_gs_base;
     uint64_t irq_waiting;       /* STI has to call the monitor */
     uint64_t shadow_rip;        /* STI or MOV SS protects this instruction */
-    /* Copies, for reading */
     uint64_t tpr;               /* CR8 */
     uint64_t irq_below_tpr;     /* a lower TPR may let an interrupt come */
+    /* Copies, for reading */
     uint64_t cr0, cr2, cr3, cr4;
     uint16_t sel[6];            /* not CS and SS */
 } KernelPage;
@@ -388,8 +391,8 @@ typedef struct LookupEntry {
 } LookupEntry;
 
 /*
- * The first entry that is tried for an address.  The second one is its
- * neighbour, with the lowest bit inverted.
+ * The first entry that is tried for an address.  The others of LOOKUP_WAYS are
+ * those with other values of the lowest two bits.
  */
 static inline uint32_t hvdbt_lookup_index(uint64_t rip)
 {
@@ -397,6 +400,46 @@ static inline uint32_t hvdbt_lookup_index(uint64_t rip)
 
     asm(".arch_extension crc\n crc32cx %w0, wzr, %x1" : "=r" (crc) : "r" (rip));
     return crc & (LOOKUP_ENTRIES - 1);
+}
+
+/* Whether nobody finds this entry at once */
+static inline bool hvdbt_lookup_displaced(const LookupEntry *entry, uint32_t at)
+{
+    uint64_t rip = entry[at].rip;
+
+    /* The addresses of a kernel have bit 62 set, too. */
+    if (rip >> 62 == 2) {
+        rip &= ~LOOKUP_COMPAT;
+    }
+    return hvdbt_lookup_index(rip) != at;
+}
+
+/*
+ * The new entry goes to its first place, where translated code finds it at
+ * once.  What was there gets another one: an old one of the new address, an
+ * empty one, or one that is not the first place of what is in it.
+ */
+static inline void hvdbt_lookup_set(LookupEntry *entry, uint64_t tag,
+                                    uint32_t index, uint64_t code)
+{
+    uint32_t to = index ^ 1, best = 0;
+
+    if (entry[index].rip != tag && entry[index].code) {
+        for (uint32_t i = 1; i < LOOKUP_WAYS; i++) {
+            uint32_t at = index ^ i;
+            uint32_t rank = entry[at].code && entry[at].rip == tag ? 3 :
+                            !entry[at].code ? 2 :
+                            hvdbt_lookup_displaced(entry, at) ? 1 : 0;
+
+            if (rank > best) {
+                best = rank;
+                to = at;
+            }
+        }
+        entry[to] = entry[index];
+    }
+    entry[index].rip = tag;
+    entry[index].code = code;
 }
 
 _Static_assert(sizeof(HvdbtCpu) <= 0x1000, "HvdbtCpu");

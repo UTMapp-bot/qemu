@@ -284,6 +284,7 @@ static void cr_write(void)
         cpu->s.cr0 = v | 1 << 4;
         fpu_trap_update();
         if (changed & CR0_WP) {
+            go_to(rip_next());
             mmu_flush_all();
             mmu_activate();
         }
@@ -406,6 +407,7 @@ static void msr_write(void)
         }
         cpu->s.efer = v;
         if (changed & EFER_NXE) {
+            go_to(rip_next());
             mmu_flush_all();
             mmu_activate();
         }
