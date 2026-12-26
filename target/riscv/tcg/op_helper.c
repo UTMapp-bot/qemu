@@ -674,7 +674,12 @@ void HELPER(wrs_nto)(CPURISCVState *env)
     }
 }
 
-void HELPER(tlb_flush)(CPURISCVState *env)
+/*
+ * SFENCE.VMA for an address, an ASID, both or neither, as @regs says. The
+ * entries kept for other address spaces are flushed too: see write_satp().
+ */
+void HELPER(sfence_vma)(CPURISCVState *env, target_ulong addr,
+                        target_ulong asid, uint32_t regs)
 {
     CPUState *cs = env_cpu(env);
     if (!env->virt_enabled &&
@@ -684,6 +689,13 @@ void HELPER(tlb_flush)(CPURISCVState *env)
     } else if (env->virt_enabled &&
                (env->priv == PRV_U || get_field(env->hstatus, HSTATUS_VTVM))) {
         riscv_raise_exception(env, RISCV_EXCP_VIRT_INSTRUCTION_FAULT, GETPC());
+    } else if (env->virt_enabled || env->xl != MXL_RV64) {
+        tlb_flush(cs);
+    } else if (regs & SFENCE_VMA_ADDR) {
+        /* One of any address space, which is more than an ASID asks for. */
+        tlb_flush_page(cs, addr);
+    } else if (regs & SFENCE_VMA_ASID) {
+        tlb_flush_asid(cs, SATP_MMUIDX_MAP, asid);
     } else {
         tlb_flush(cs);
     }

@@ -42,6 +42,14 @@
 #define MMUIdx_M            3
 #define MMU_2STAGE_BIT      (1 << 2)
 #define MMU_IDX_SS_WRITE    (1 << 3)
+/* Those that SATP translates outside of guests */
+#define SATP_MMUIDX_MAP     ((1 << MMUIdx_U | 1 << MMUIdx_S |           \
+                              1 << MMUIdx_S_SUM) *                      \
+                             (1 | 1 << MMU_IDX_SS_WRITE))
+
+/* Which registers SFENCE.VMA has: see HELPER(sfence_vma) */
+#define SFENCE_VMA_ADDR     1
+#define SFENCE_VMA_ASID     2
 
 static inline privilege_mode_t mmuidx_priv(int mmu_idx)
 {
