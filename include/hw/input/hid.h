@@ -51,6 +51,10 @@ struct HIDState {
     uint8_t abs_inset;
     /* tablet: a byte for the horizontal wheel follows in the report */
     bool has_hwheel;
+    /* tablet: and one for a pen, see hid_pen_state() */
+    bool has_pen;
+    bool pen_away;
+    QEMUTimer *pen_timer;
 };
 
 void hid_init(HIDState *hs, int kind, HIDEventFunc event);

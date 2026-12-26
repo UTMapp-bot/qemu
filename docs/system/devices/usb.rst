@@ -112,7 +112,9 @@ option or the ``device_add`` monitor command. Available devices are:
    the rest over the screen; ``abs-inset=15`` makes up for that. Do not set it
    for guests that use the whole range, such as Mac OS X 10.4.0: their pointer
    would not reach the edges of the screen. ``extra-controls=on`` adds a
-   horizontal wheel.
+   horizontal wheel. ``tip-pressure=on`` makes it a pen as well, which presses
+   on the tablet while the left button is down: programs in Mac OS X, such as
+   Photoshop, then paint with the pressure of a pen.
 
 ``usb-storage,drive=drive_id``
    Mass storage device backed by drive_id (see the :ref:`disk images`
