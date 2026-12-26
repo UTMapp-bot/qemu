@@ -197,6 +197,11 @@ hcall:
         b       .
 
         .section .reset, "ax"
+#ifdef RCG_POWERMAC_G5
+        li      3, 0
+        .long   0x7c600164              /* mtmsrd 3: to 32-bit mode */
+        isync
+#endif
         lis     3, start@ha
         addi    3, 3, start@l
         mtctr   3

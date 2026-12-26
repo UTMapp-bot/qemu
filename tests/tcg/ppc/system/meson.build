@@ -1,4 +1,4 @@
-# mmu-switch tests address translation. The others are of RCG's gadgets, which
+# mmu-switch and slb-switch test address translation. The others are of RCG's gadgets, which
 # run PowerPC instructions under TCTI, so they need a build with it. Their cases
 # come from the tables the gadgets are made from, and what they do must be what
 # TCG does without them. 32-bit and 64-bit CPUs run the same tests on different
@@ -46,6 +46,21 @@ foreach target, machine : rcg_machines
     tests += {'mmu-switch.c': {
       'cflags': [cflags],
       'qemu_args': [machine_args, '-cpu', '7400', '-bios'],
+    }}
+  elif config_all_devices.has_key('CONFIG_POWERMAC_G5')
+    # 32-bit code for a 64-bit CPU
+    tests += {'slb-switch.c': {
+      'cflags': ['-nostdlib', '-ffreestanding', '-msoft-float', '-O1',
+                 rcg_machines['ppc']['cflags'], '-DRCG_POWERMAC_G5',
+                 '-I', minilib_dir, '-I', meson.current_build_dir(),
+                 minilib_printf, boot,
+                 '-Wl,-T', link_script, '-Wl,--build-id=none',
+                 '-Wl,--no-warn-rwx-segments', '-lgcc'],
+      'qemu_args': ['-M', 'powermac7_3', '-nodefaults', '-display', 'none',
+                    '-device', 'pvpanic-pci,bus=pci.0,addr=4,events=5',
+                    '-device', 'pci-serial,bus=pci.0,addr=5,chardev=out',
+                    '-chardev', 'stdio,id=out', '-accel', 'tcg',
+                    '-action', 'panic=exit-failure', '-bios'],
     }}
   endif
 
