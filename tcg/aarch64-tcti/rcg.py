@@ -849,31 +849,45 @@ class Body:
                       *([f"mov {result}, {t}"] if result else []),
                       f"b {join}b"]
 
-    def lookup_tb(self, pc, flags):
+    def lookup_tb(self, pc, flags, cs_base=None):
         """ Goes on with the TB for the guest's pc in the x register pc, as
         TCTI's lookup_tb_predict gadget does for any target, but with what
         that one gets from tcg_lookup_key known: the state's flags are the
-        32-bit word at the operand flags of env, and its cs_base is always
-        0. The gadget's words are LOOKUP_WORDS, tcg_lookup_key.own names it,
-        and the pc is in env already, for the helper. Clobbers all of the
-        registers for values. """
-        assert self.spec.words == LOOKUP_WORDS, self.spec.name
+        32-bit word at flags, an operand like "%[flags]", of env, or a word
+        of the gadget with that name. So is its cs_base, which without it is
+        always 0. The gadget's words end with LOOKUP_WORDS. Either
+        tcg_lookup_key.own names it, or the translator emits it with an
+        exit_tb after it, which only makes the TB end there. The pc is in env
+        already, for the helper. Clobbers all of the registers for values, and
+        the words before LOOKUP_WORDS. """
+        assert self.spec.words[-len(LOOKUP_WORDS):] == LOOKUP_WORDS, \
+            self.spec.name
         helper, level, mask, code = (self.word(x) for x in LOOKUP_WORDS)
-        tb, h, t = "x1", "x2", "x3"
-        flags_reg, cflags, jc, entry = "w9", "w10", "x11", "x12"
+        state = [self.word(x) for x in (flags, cs_base) if x in self.word_regs]
+        used = {pc, helper, level, mask, code, *state}
+        free = iter(r for r in self.h.scratch if r not in used)
+        tb, h, t, t2, jc, entry, cflags = (next(free) for _ in range(7))
+        cflags = w(cflags)
         second, hit, wrong, miss = (*self._labels(), *self._labels())
         done, _ = self._labels()
+        if state:
+            flags_reg = w(state[0])
+        else:
+            flags_reg = w(next(free))
+            self.emit(f"ldr {flags_reg}, [{self.env}, {flags}]")
 
         def way(fail):
             return [f"ldp {tb}, {t}, [{entry}, %[jc_array]]",
                     f"cbz {tb}, {fail}f", f"cmp {t}, {pc}", f"b.ne {fail}f",
-                    f"ldp {w(t)}, w13, [{tb}, %[tb_flags]]",
-                    f"cmp {w(t)}, {flags_reg}", f"ccmp w13, {cflags}, #0, eq",
-                    f"b.ne {fail}f"]
+                    *([f"ldr {t}, [{tb}, %[tb_cs_base]]",
+                       f"cmp {t}, {self.word(cs_base)}", f"b.ne {fail}f"]
+                      if cs_base else []),
+                    f"ldp {w(t)}, {w(t2)}, [{tb}, %[tb_flags]]",
+                    f"cmp {w(t)}, {flags_reg}",
+                    f"ccmp {w(t2)}, {cflags}, #0, eq", f"b.ne {fail}f"]
 
         self.emit(
-            f"ldr {flags_reg}, [{self.env}, {flags}]",
-            f"mov x10, %[cflags_ofs]", f"ldr {cflags}, [{self.env}, x10]",
+            f"mov {h}, %[cflags_ofs]", f"ldr {cflags}, [{self.env}, {h}]",
             f"mov {jc}, %[jc_ofs]", f"ldr {jc}, [{self.env}, {jc}]",
             # Breakpoints, and the log bits that want each TB
             f"mov {h}, %[bp_ofs]", f"ldr {h}, [{self.env}, {h}]",
@@ -898,7 +912,7 @@ class Body:
         self.cold += [
             f"{second}:", f"eor {h}, {h}, #1",
             f"add {entry}, {jc}, {h}, lsl #4", *way(miss), f"b {hit}b",
-            f"{wrong}:", f"str {t}, [x28, #-8]", f"mov {code}, {t}",
+            f"{wrong}:", f"str {t}, [x28, #-8]",
             f"mov x28, {t}", f"ldr {w(h)}, [{self.env}, %[exit_ofs]]",
             f"tbnz {w(h)}, #31, {done}b",
             f"tbnz {cflags}, %[icount_bit], {done}b",
@@ -932,6 +946,7 @@ LOOKUP_OPERANDS = {
     "hash_page": "TCTI_LK_PAGE_MASK",
     "hash_addr": "TCTI_LK_ADDR_MASK",
     "tb_flags": "offsetof(TranslationBlock, flags)",
+    "tb_cs_base": "offsetof(TranslationBlock, cs_base)",
     "tb_code": "offsetof(TranslationBlock, tc.ptr)",
     "icount_bit": "__builtin_ctz(CF_USE_ICOUNT)",
     "exit_check_size": "TCTI_EXIT_CHECK_SIZE",

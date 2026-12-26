@@ -297,7 +297,11 @@ target describes its state in ``tcg_lookup_key``
 (``include/tcg/lookup-key.h``). A target whose ``cs_base`` is always 0 can have
 faster ones, which know where its state is and also set the pc: write them with
 ``Body.lookup_tb()``, and name them in ``tcg_lookup_key.own`` with the gadget
-that sets the pc and that each takes the place of.
+that sets the pc and that each takes the place of. If the translator knows all
+of the state at the jump but the pc, which it does where it could use
+``goto_tb``, no state in ``env`` is needed: ``lookup_tb()`` also takes flags and
+``cs_base`` from words of the gadget. The translator emits such a gadget with
+``raises`` set, as it leaves the TB, and an ``exit_tb`` after it.
 
 ``-trace 'rcg_*'`` shows as ``rcg_jumps`` where it was used. If it never is, look
 at ``-d op`` and ``-d out_asm`` for what is between the branch and the jump.
