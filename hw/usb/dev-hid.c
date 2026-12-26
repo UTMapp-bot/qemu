@@ -36,6 +36,20 @@
 #include "hw/core/qdev-properties.h"
 #include "qom/object.h"
 
+/* The descriptors of a tablet with more in its report than the usual one */
+typedef struct USBTabletDesc {
+    uint8_t report[128];
+    uint16_t report_len;        /* 0 if this is not used */
+    struct {
+        uint8_t hid[9];
+        USBDescOther other;
+        USBDescIface iface;
+        USBDescConfig conf;
+        USBDescDevice device;
+    } speed[2];
+    USBDesc usb1, usb2;
+} USBTabletDesc;
+
 struct USBHIDState {
     USBDevice dev;
     USBEndpoint *intr;
@@ -43,6 +57,7 @@ struct USBHIDState {
     uint32_t usb_version;
     char *display;
     uint32_t head;
+    USBTabletDesc tablet_desc;
 };
 
 #define TYPE_USB_HID "usb-hid"
@@ -523,6 +538,13 @@ static const uint8_t qemu_tablet_hid_report_descriptor[] = {
     0xc0,		/* End Collection */
 };
 
+/* For extra-controls, after the vertical wheel */
+static const uint8_t qemu_tablet_hid_hwheel[] = {
+    0x05, 0x0c,		/*     Usage Page (Consumer) */
+    0x0a, 0x38, 0x02,	/*     Usage (AC Pan) */
+    0x81, 0x06,		/*     Input (Data, Variable, Relative) */
+};
+
 static const uint8_t qemu_keyboard_hid_report_descriptor[] = {
     0x05, 0x01,		/* Usage Page (Generic Desktop) */
     0x09, 0x06,		/* Usage (Keyboard) */
@@ -593,6 +615,10 @@ static void usb_hid_handle_control(USBDevice *dev, USBPacket *p,
                 memcpy(data, qemu_mouse_hid_report_descriptor,
                        sizeof(qemu_mouse_hid_report_descriptor));
                 p->actual_length = sizeof(qemu_mouse_hid_report_descriptor);
+            } else if (hs->kind == HID_TABLET && us->tablet_desc.report_len) {
+                memcpy(data, us->tablet_desc.report,
+                       us->tablet_desc.report_len);
+                p->actual_length = us->tablet_desc.report_len;
             } else if (hs->kind == HID_TABLET) {
                 memcpy(data, qemu_tablet_hid_report_descriptor,
                        sizeof(qemu_tablet_hid_report_descriptor));
@@ -725,12 +751,60 @@ static void usb_hid_initfn(USBDevice *dev, int kind,
     }
 }
 
+/* The descriptors of the usual tablet, with a longer one for the report */
+static void usb_tablet_init_desc(USBTabletDesc *d, const HIDState *hs)
+{
+    static const USBDescDevice *const devices[] = {
+        &desc_device_tablet, &desc_device_tablet2,
+    };
+    /* Both collections end after what is added */
+    size_t len = sizeof(qemu_tablet_hid_report_descriptor) - 2;
+
+    QEMU_BUILD_BUG_ON(sizeof(qemu_tablet_hid_report_descriptor) +
+                      sizeof(qemu_tablet_hid_hwheel) > sizeof(d->report));
+    memcpy(d->report, qemu_tablet_hid_report_descriptor, len);
+    if (hs->has_hwheel) {
+        memcpy(d->report + len, qemu_tablet_hid_hwheel,
+               sizeof(qemu_tablet_hid_hwheel));
+        len += sizeof(qemu_tablet_hid_hwheel);
+    }
+    d->report[len++] = 0xc0;    /* End Collection */
+    d->report[len++] = 0xc0;    /* End Collection */
+    d->report_len = len;
+
+    for (int i = 0; i < ARRAY_SIZE(devices); i++) {
+        typeof(d->speed[0]) *s = &d->speed[i];
+
+        s->device = *devices[i];
+        s->conf = s->device.confs[0];
+        s->device.confs = &s->conf;
+        s->iface = s->conf.ifs[0];
+        s->conf.ifs = &s->iface;
+        s->other = s->iface.descs[0];
+        s->iface.descs = &s->other;
+        memcpy(s->hid, s->other.data, sizeof(s->hid));
+        s->other.data = s->hid;
+        stw_le_p(&s->hid[7], len);
+    }
+    d->usb1 = desc_tablet;
+    d->usb1.full = &d->speed[0].device;
+    d->usb2 = desc_tablet2;
+    d->usb2.full = &d->speed[0].device;
+    d->usb2.high = &d->speed[1].device;
+}
+
 static void usb_tablet_realize(USBDevice *dev, Error **errp)
 {
     USBHIDState *us = USB_HID(dev);
 
     if (us->hid.abs_inset > 50) {
         error_setg(errp, "abs-inset must be between 0 and 50");
+        return;
+    }
+    if (us->hid.has_hwheel) {
+        usb_tablet_init_desc(&us->tablet_desc, &us->hid);
+        usb_hid_initfn(dev, HID_TABLET, &us->tablet_desc.usb1,
+                       &us->tablet_desc.usb2, errp);
         return;
     }
     usb_hid_initfn(dev, HID_TABLET, &desc_tablet, &desc_tablet2, errp);
@@ -803,6 +877,7 @@ static const Property usb_tablet_properties[] = {
         DEFINE_PROP_STRING("display", USBHIDState, display),
         DEFINE_PROP_UINT32("head", USBHIDState, head, 0),
         DEFINE_PROP_UINT8("abs-inset", USBHIDState, hid.abs_inset, 0),
+        DEFINE_PROP_BOOL("extra-controls", USBHIDState, hid.has_hwheel, false),
 };
 
 static void usb_tablet_class_initfn(ObjectClass *klass, const void *data)
