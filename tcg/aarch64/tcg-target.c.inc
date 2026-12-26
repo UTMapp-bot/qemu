@@ -695,6 +695,8 @@ typedef enum {
     Iqrr_e_FNEG       = 0x2ea0f800,
     Iqrr_e_FCVTZU     = 0x2ea1b800,
     Iqrr_e_FSQRT      = 0x2ea1f800,
+    /* AdvSIMD across lanes.  */
+    Iqrr_e_UMINV      = 0x2e31a800,
 
     /* System instructions.  */
     NOP               = 0xd503201f,
@@ -1323,7 +1325,7 @@ static bool tcg_out_mov(TCGContext *s, TCGType type, TCGReg ret, TCGReg arg)
             tcg_out_movr(s, type, ret, arg);
             break;
         } else if (ret < 32) {
-            tcg_out_insn(s, simd_copy, UMOV, type, ret, arg, 0, 0);
+            tcg_out_insn(s, simd_copy, UMOV, type, ret, arg, 4 << type, 0);
             break;
         } else if (arg < 32) {
             tcg_out_insn(s, simd_copy, INS, 0, ret, arg, 4 << type, 0);
@@ -3561,6 +3563,14 @@ static void tcg_out_vec_op(TCGContext *s, TCGOpcode opc,
         /* The table is in two consecutive registers, a1 and a2. */
         tcg_out_insn(s, qrrr_e, TBL2, 1, 0, a0, a1, args[3]);
         break;
+    case INDEX_op_uminv_vec:
+        if (vece == MO_64) {
+            tcg_out_mov(s, TCG_TYPE_I64, a0, a1);
+        } else {
+            tcg_out_insn(s, qrr_e, UMINV, is_q, vece, TCG_VEC_TMP0, a1);
+            tcg_out_mov(s, TCG_TYPE_I32, a0, TCG_VEC_TMP0);
+        }
+        break;
         break;
     case INDEX_op_fp1_vec:
         tcg_out_fp1_vec(s, args[2], is_scalar, is_q, vece == MO_64, a0, a1);
@@ -3619,6 +3629,8 @@ int tcg_can_emit_vec_op(TCGOpcode opc, TCGType type, unsigned vece)
         return vece < MO_64;
     case INDEX_op_tbl_vec:
         return type == TCG_TYPE_V128 && vece == MO_8;
+    case INDEX_op_uminv_vec:
+        return type == TCG_TYPE_V128 ? vece <= MO_32 : vece != MO_32;
     case INDEX_op_fp1_vec:
     case INDEX_op_fp2_vec:
     case INDEX_op_fpmadd_vec:
@@ -3730,6 +3742,8 @@ tcg_target_op_def(TCGOpcode op, TCGType type, unsigned flags)
     case INDEX_op_sari_vec:
     case INDEX_op_fp1_vec:
         return C_O1_I1(w, w);
+    case INDEX_op_uminv_vec:
+        return C_O1_I1(r, w);
     case INDEX_op_ld_vec:
     case INDEX_op_dupm_vec:
         return C_O1_I1(w, r);
