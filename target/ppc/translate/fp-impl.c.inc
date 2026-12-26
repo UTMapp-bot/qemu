@@ -43,17 +43,26 @@ static void gen_set_cr1_from_fpscr(DisasContext *ctx)
  * registers.  They cannot raise an exception.
  */
 
-/* Twice the bits of a double, which drops the sign, for some limits */
+/* Twice the bits of a double, which drops the sign */
 #define FP_2X_INF       (0x7ffull << 53)
-#define FP_2X_MIN       (0x001ull << 53)        /* smallest normal double */
-#define FP_2X_MIN_S     (0x381ull << 53)        /* smallest normal single */
-#define FP_2X_MAX_S     ((0x47full << 53) - (1ull << 30)) /* largest single */
+
+/*
+ * The exponents of results that need no second look: those of normal numbers,
+ * but for the smallest, which may have been tiny before rounding.  A single
+ * with the largest exponent may come from an overflow.
+ */
+#define FP_EXP_INF      0x7ff
+#define FP_EXP_MIN      0x002
+#define FP_EXP_MAX      0x7fe
+#define FP_EXP_MIN_S    0x382
+#define FP_EXP_MAX_S    0x47d
 
 static bool can_use_host_fp(DisasContext *ctx, uint32_t hflags)
 {
 #ifndef CONFIG_USER_ONLY
     return !(ctx->insns_flags2 & PPC2_VSX)
         && tcg_can_emit_vec_op(INDEX_op_fp2_vec, TCG_TYPE_V64, MO_64) > 0
+        && tcg_can_emit_vec_op(INDEX_op_uminv_vec, TCG_TYPE_V64, MO_64) > 0
         /* What follows cannot leave a TB early. */
         && !(hflags & ((1 << HFLAGS_SE) | (1 << HFLAGS_BE) |
                        (1 << HFLAGS_INSN_CNT)))
@@ -111,8 +120,7 @@ static TCGv_i64 host_fp_bits(TCGv_vec src)
 {
     TCGv_i64 t = tcg_temp_new_i64();
 
-    tcg_gen_st_vec(src, tcg_env, FP_DEFERRED(scratch));
-    tcg_gen_ld_i64(t, tcg_env, FP_DEFERRED(scratch));
+    tcg_gen_uminv_vec(MO_64, t, src);
     return t;
 }
 
@@ -123,15 +131,15 @@ static void gen_defer_fpscr(PPCDeferredFpOp op)
                    tcg_env, FP_DEFERRED(word));
 }
 
-/* Go to the slow path unless min < 2 * |bits| < max, for the limits above. */
-static void gen_fp_check_range(TCGv_i64 bits, uint64_t min, uint64_t max,
-                               TCGLabel *slow)
+/* Go to the slow path unless the exponent is one from min to max. */
+static void gen_fp_check_exponent(TCGv_i64 bits, int min, int max,
+                                  TCGLabel *slow)
 {
     TCGv_i64 t = tcg_temp_new_i64();
 
-    tcg_gen_shli_i64(t, bits, 1);
-    tcg_gen_subi_i64(t, t, min + 1);
-    tcg_gen_brcondi_i64(TCG_COND_GEU, t, max - min - 1, slow);
+    tcg_gen_extract_i64(t, bits, 52, 11);
+    tcg_gen_subi_i64(t, t, min);
+    tcg_gen_brcondi_i64(TCG_COND_GTU, t, max - min, slow);
 }
 
 /*
@@ -146,7 +154,7 @@ static TCGv_vec gen_fp_round_single(TCGv_vec src, TCGLabel *slow)
     TCGv_i64 bits = host_fp_bits(src);
     TCGv_i64 t = tcg_temp_new_i64();
 
-    gen_fp_check_range(bits, FP_2X_MIN_S, FP_2X_MAX_S + 1, slow);
+    gen_fp_check_exponent(bits, FP_EXP_MIN_S, FP_EXP_MAX_S, slow);
     tcg_gen_shli_i64(t, bits, 64 - 29);
     tcg_gen_brcondi_i64(TCG_COND_EQ, t, INT64_MIN, slow);
     tcg_gen_fp1_vec(TCG_FP_F64_TO_F32, MO_64, r, src);
@@ -233,10 +241,10 @@ static void gen_fp_host(DisasContext *ctx, PPCDeferredFpOp op,
         /* A tiny sum is exact, and so are zeros. */
         TCGv_i64 t = tcg_temp_new_i64();
 
-        tcg_gen_shli_i64(t, host_fp_bits(r), 1);
-        tcg_gen_brcondi_i64(TCG_COND_GEU, t, FP_2X_INF, slow);
+        tcg_gen_extract_i64(t, host_fp_bits(r), 52, 11);
+        tcg_gen_brcondi_i64(TCG_COND_EQ, t, FP_EXP_INF, slow);
     } else {
-        gen_fp_check_range(host_fp_bits(r), FP_2X_MIN, FP_2X_INF, slow);
+        gen_fp_check_exponent(host_fp_bits(r), FP_EXP_MIN, FP_EXP_MAX, slow);
     }
     set_fpr_vec(frt, r);
     if (Rc(ctx->opcode)) {
