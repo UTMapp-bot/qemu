@@ -45,6 +45,7 @@ struct MC146818RtcState {
     QEMUTimer *coalesced_timer;
     Notifier clock_reset_notifier;
     LostTickPolicy lost_tick_policy;
+    uint8_t acpi_io_ports;
     Notifier suspend_notifier;
     QLIST_ENTRY(MC146818RtcState) link;
 };
