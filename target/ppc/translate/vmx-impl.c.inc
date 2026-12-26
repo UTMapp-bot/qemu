@@ -108,6 +108,13 @@ static TCGv_vec gen_vmx_permute(TCGv_vec a, TCGv_vec b, const uint8_t *index)
     return t;
 }
 
+/* As one access, the register is not a pair that a later load has to join. */
+static bool have_vmx_ldst_vec(void)
+{
+    return !HOST_BIG_ENDIAN &&
+        tcg_can_emit_vec_op(INDEX_op_qemu_ld_vec, TCG_TYPE_V128, MO_128) > 0;
+}
+
 static bool trans_LVX(DisasContext *ctx, arg_X *a)
 {
     TCGv EA;
@@ -118,9 +125,17 @@ static bool trans_LVX(DisasContext *ctx, arg_X *a)
         return true;
     }
     gen_set_access_type(ctx, ACCESS_INT);
-    avr = tcg_temp_new_i128();
     EA = do_ea_calc(ctx, a->ra, cpu_gpr[a->rb]);
     tcg_gen_andi_tl(EA, EA, ~0xf);
+    if (have_vmx_ldst_vec()) {
+        TCGv_vec v = tcg_temp_new_vec(TCG_TYPE_V128);
+
+        tcg_gen_qemu_ld_vec(v, EA, ctx->mem_idx,
+                            DEF_MEMOP(MO_128 | MO_ATOM_IFALIGN_PAIR));
+        set_avr_vec(a->rt, v);
+        return true;
+    }
+    avr = tcg_temp_new_i128();
     tcg_gen_qemu_ld_i128(avr, EA, ctx->mem_idx,
                          DEF_MEMOP(MO_128 | MO_ATOM_IFALIGN_PAIR));
     set_avr_full(a->rt, avr);
@@ -144,9 +159,14 @@ static bool trans_STVX(DisasContext *ctx, arg_STVX *a)
         return true;
     }
     gen_set_access_type(ctx, ACCESS_INT);
-    avr = tcg_temp_new_i128();
     EA = do_ea_calc(ctx, a->ra, cpu_gpr[a->rb]);
     tcg_gen_andi_tl(EA, EA, ~0xf);
+    if (have_vmx_ldst_vec()) {
+        tcg_gen_qemu_st_vec(get_avr_vec(a->rt), EA, ctx->mem_idx,
+                            DEF_MEMOP(MO_128 | MO_ATOM_IFALIGN_PAIR));
+        return true;
+    }
+    avr = tcg_temp_new_i128();
     get_avr_full(avr, a->rt);
     tcg_gen_qemu_st_i128(avr, EA, ctx->mem_idx,
                          DEF_MEMOP(MO_128 | MO_ATOM_IFALIGN_PAIR));
