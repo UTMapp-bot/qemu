@@ -10,6 +10,7 @@
 typedef struct HIDPointerEvent {
     int32_t xdx, ydy; /* relative iff it's a mouse, otherwise absolute */
     int32_t dz, buttons_state;
+    int32_t dw; /* horizontal wheel, positive is to the right */
 } HIDPointerEvent;
 
 #define QUEUE_LENGTH    16 /* should be enough for a triple-click */
@@ -48,6 +49,8 @@ struct HIDState {
     QemuInputHandlerState *s;
     /* tablet: percentage of each axis that the guest cuts off */
     uint8_t abs_inset;
+    /* tablet: a byte for the horizontal wheel follows in the report */
+    bool has_hwheel;
 };
 
 void hid_init(HIDState *hs, int kind, HIDEventFunc event);
