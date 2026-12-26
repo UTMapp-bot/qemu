@@ -102,6 +102,9 @@ if have_block
     'test-timed-average': [],
     'test-uuid': [],
   }
+  if host_os != 'windows'
+    tests += {'test-poll-ns': []}
+  endif
   if gnutls.found() and \
      tasn1.found() and \
      host_os != 'windows'

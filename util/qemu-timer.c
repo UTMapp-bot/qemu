@@ -40,6 +40,10 @@
 #include <poll.h>
 #endif
 
+#ifdef __APPLE__
+#include <sys/event.h>
+#endif
+
 #ifdef CONFIG_PRCTL_PR_SET_TIMERSLACK
 #include <sys/prctl.h>
 #endif
@@ -321,6 +325,47 @@ int qemu_timeout_ns_to_ms(int64_t ns)
 }
 
 
+#ifdef __APPLE__
+/*
+ * There is no ppoll(), and what has a timeout may return a lot later than that,
+ * so that the host saves power. A timer of a kqueue has nanoseconds, and can be
+ * exempt from the latter, which only matters for a short timeout. The kqueue is a
+ * file descriptor to poll for.
+ */
+static void qemu_timeout_fd_close(gpointer p)
+{
+    close(GPOINTER_TO_INT(p));
+}
+
+/*
+ * Return a file descriptor that becomes readable after @timeout, or -1. There is
+ * one for each thread.
+ */
+static int qemu_timeout_fd(int64_t timeout)
+{
+    static GPrivate key = G_PRIVATE_INIT(qemu_timeout_fd_close);
+    int queue = GPOINTER_TO_INT(g_private_get(&key));
+    uint32_t critical = timeout < 100 * SCALE_MS ? NOTE_CRITICAL : 0;
+    struct kevent change[2];
+
+    if (!queue) {
+        queue = kqueue();
+        if (queue <= 0) {
+            return -1;
+        }
+        g_private_set(&key, GINT_TO_POINTER(queue));
+    }
+    /* An earlier timeout that is over would still be reported otherwise. */
+    EV_SET(&change[0], 0, EVFILT_TIMER, EV_DELETE | EV_RECEIPT, 0, 0, NULL);
+    EV_SET(&change[1], 0, EVFILT_TIMER, EV_ADD | EV_ONESHOT | EV_RECEIPT,
+           NOTE_NSECONDS | critical, timeout, NULL);
+    if (kevent(queue, change, 2, change, 2, NULL) != 2 || change[1].data) {
+        return -1;
+    }
+    return queue;
+}
+#endif
+
 /* qemu implementation of g_poll which uses a nanosecond timeout but is
  * otherwise identical to g_poll
  */
@@ -343,6 +388,29 @@ int qemu_poll_ns(GPollFD *fds, guint nfds, int64_t timeout)
         return ppoll((struct pollfd *)fds, nfds, &ts, NULL);
     }
 #else
+#ifdef __APPLE__
+    int queue = timeout > 0 ? qemu_timeout_fd(timeout) : -1;
+
+    if (queue >= 0) {
+        g_autofree GPollFD *heap = NULL;
+        GPollFD stack[32], *all = stack;
+        int ret;
+
+        if (nfds >= ARRAY_SIZE(stack)) {
+            all = heap = g_new(GPollFD, nfds + 1);
+        }
+
+        for (guint i = 0; i < nfds; i++) {
+            all[i] = fds[i];
+        }
+        all[nfds] = (GPollFD){ .fd = queue, .events = G_IO_IN };
+        ret = g_poll(all, nfds + 1, -1);
+        for (guint i = 0; i < nfds; i++) {
+            fds[i].revents = all[i].revents;
+        }
+        return ret > 0 && all[nfds].revents ? ret - 1 : ret;
+    }
+#endif
     return g_poll(fds, nfds, qemu_timeout_ns_to_ms(timeout));
 #endif
 }
