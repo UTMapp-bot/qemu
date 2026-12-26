@@ -48,7 +48,7 @@ def align(data, n):
     return data + bytes(-len(data) % n)
 
 
-def prepare(source, tree):
+def prepare(source, patches, tree):
     """A copy with the line ends of Unix and with the changes for the card"""
     for d in ('QemuVGADriver/src', 'shared'):
         os.makedirs(os.path.join(tree, d))
@@ -57,9 +57,9 @@ def prepare(source, tree):
                 text = h.read().replace(b'\r\n', b'\n').replace(b'\r', b'\n')
             with open(os.path.join(tree, d, f), 'wb') as h:
                 h.write(text)
-    for f in sorted(os.listdir(HERE)):
+    for f in sorted(os.listdir(patches)):
         if f.endswith('.patch'):
-            with open(os.path.join(HERE, f), 'rb') as h:
+            with open(os.path.join(patches, f), 'rb') as h:
                 subprocess.run(['patch', '-s', '-p1', '-d', tree], stdin=h,
                                check=True)
 
@@ -309,6 +309,8 @@ def main():
     p = argparse.ArgumentParser()
     p.add_argument('--clang', default='clang',
                    help='clang with support for PowerPC')
+    p.add_argument('driver', choices=['r300'],
+                   help='directory with the patches for it')
     p.add_argument('source', help='directory of QemuMacDrivers')
     p.add_argument('output')
     args = p.parse_args()
@@ -317,7 +319,7 @@ def main():
         p.error('%s not found' % args.clang)
     with tempfile.TemporaryDirectory() as tmp:
         tree = os.path.join(tmp, 'src')
-        prepare(args.source, tree)
+        prepare(args.source, os.path.join(HERE, args.driver), tree)
         obj = compile_all(os.path.abspath(clang), tree)
     with open(args.output, 'wb') as h:
         h.write(make_pef(*link(obj)))
