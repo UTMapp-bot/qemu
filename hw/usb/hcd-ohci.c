@@ -1406,13 +1406,32 @@ static void ohci_set_frame_interval(OHCIState *ohci, uint16_t val)
     ohci->fi = val;
 }
 
+static void ohci_attach(USBPort *port1);
+static void ohci_child_detach(USBPort *port1, USBDevice *dev);
+
+/*
+ * A port without power does not see its device. The device forgets its address
+ * and configuration, and is found again when the power comes back.
+ */
 static void ohci_port_power(OHCIState *ohci, int i, int p)
 {
+    OHCIPort *port = &ohci->rhport[i];
+    USBDevice *dev = port->port.dev;
+    bool is_attached = dev && dev->attached;
+    uint32_t old_state = port->ctrl;
+
     if (p) {
-        ohci->rhport[i].ctrl |= OHCI_PORT_PPS;
+        port->ctrl |= OHCI_PORT_PPS;
+        if (is_attached && !(old_state & (OHCI_PORT_PPS | OHCI_PORT_CCS))) {
+            ohci_attach(&port->port);
+        }
     } else {
-        ohci->rhport[i].ctrl &= ~(OHCI_PORT_PPS | OHCI_PORT_CCS |
-                                  OHCI_PORT_PSS | OHCI_PORT_PRS);
+        port->ctrl &= ~(OHCI_PORT_PPS | OHCI_PORT_CCS | OHCI_PORT_PES |
+                        OHCI_PORT_PSS | OHCI_PORT_PRS);
+        if (is_attached && (old_state & OHCI_PORT_CCS)) {
+            ohci_child_detach(&port->port, dev);
+            usb_device_reset(dev);
+        }
     }
 }
 
