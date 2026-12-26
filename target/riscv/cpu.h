@@ -730,6 +730,7 @@ void riscv_ctr_add_entry(CPURISCVState *env, uint64_t src, uint64_t dst,
                          enum CTRType type, privilege_mode_t prev_priv,
                          bool prev_virt);
 void riscv_ctr_clear(CPURISCVState *env);
+bool riscv_ctr_enabled(CPURISCVState *env);
 
 void riscv_translate_init(void);
 void riscv_translate_code(CPUState *cs, TranslationBlock *tb,
@@ -783,6 +784,8 @@ FIELD(EXT_TB_FLAGS, ALTFMT, 32, 1)
 FIELD(EXT_TB_FLAGS, BIG_ENDIAN, 33, 1)
 /* sdext single-step needs a TB flag to build 1-insn TBs */
 FIELD(EXT_TB_FLAGS, SDEXT_STEP, 34, 1)
+/* Whether jumps and branches in this mode go to the control transfer records */
+FIELD(EXT_TB_FLAGS, CTR_ENABLED, 35, 1)
 
 #ifdef TARGET_RISCV32
 #define riscv_cpu_mxl(env)  ((void)(env), MXL_RV32)
