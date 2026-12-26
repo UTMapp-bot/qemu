@@ -343,6 +343,8 @@ Limits
   as long as they last.
 * RAM has to be one block, without ``maxmem``, and end below 256 GB in the
   physical address space.  There can be 64 vCPUs.
+* The time stamp counter runs at 1 GHz, so the engine is not used if
+  ``tsc-frequency`` is something else.
 
 Tests
 =====

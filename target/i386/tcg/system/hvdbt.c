@@ -893,6 +893,9 @@ static const char *hvdbt_make_config(CPUState *cs)
     if (x86ms->above_4g_mem_size && x86ms->above_4g_mem_start != HIGH_RAM) {
         return "the high part of guest memory is not at 4 GB";
     }
+    if (env->user_tsc_khz && env->user_tsc_khz != 1000000) {
+        return "its time stamp counter does not have another frequency";
+    }
     hv.ram_base = memory_region_get_ram_addr(ms->ram);
     hv.ram_bytes = ms->ram_size;
     hv.below_4g = x86ms->above_4g_mem_size ? x86ms->below_4g_mem_size :

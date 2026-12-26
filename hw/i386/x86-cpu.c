@@ -24,6 +24,7 @@
 #include "system/whpx.h"
 #include "system/mshv.h"
 #include "system/cpu-timers.h"
+#include "exec/icount.h"
 #include "trace.h"
 
 #include "hw/i386/x86.h"
@@ -35,7 +36,15 @@
 /* TSC handling */
 uint64_t cpu_get_tsc(CPUX86State *env)
 {
-    return cpus_get_elapsed_ticks();
+    uint64_t ticks = cpus_get_elapsed_ticks();
+
+#if defined(__APPLE__) && defined(__aarch64__)
+    /* The ticks of this host are nanoseconds, see cpu_get_host_ticks(). */
+    if (env->user_tsc_khz && !icount_enabled()) {
+        ticks = (__uint128_t)ticks * env->user_tsc_khz / 1000000;
+    }
+#endif
+    return ticks;
 }
 
 /* IRQ handling */
