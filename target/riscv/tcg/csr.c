@@ -3541,6 +3541,9 @@ static RISCVException write_senvcfg(CPURISCVState *env, int csrno,
 
     if (env_archcpu(env)->cfg.ext_svukte) {
         mask |= SENVCFG_UKTE;
+        if ((val ^ env->senvcfg) & SENVCFG_UKTE) {
+            tlb_flush(env_cpu(env));
+        }
     }
 
     env->senvcfg = (env->senvcfg & ~mask) | (val & mask);
@@ -4660,6 +4663,25 @@ static RISCVException write_satp(CPURISCVState *env, int csrno,
         return RISCV_EXCP_NONE;
     }
 
+    if (riscv_cpu_mxl(env) == MXL_RV64 && !env->virt_enabled &&
+        get_field(val, SATP64_MODE) != VM_1_10_MBARE &&
+        get_field(val, SATP64_MODE) == get_field(env->satp, SATP64_MODE) &&
+        get_field(val, SATP64_ASID) != get_field(env->satp, SATP64_ASID)) {
+        /*
+         * Another address space: the entries of this one may stay, as they
+         * are the guest's to flush, and those of the new one be used again,
+         * even if it has got another root. Any other change of SATP flushes
+         * all, which QEMU has always done.
+         */
+        uint32_t old = get_field(env->satp, SATP64_ASID);
+
+        env->satp = val;
+        /* Twice, for tlb_flush_asid() to find either half. */
+        tlb_switch_asid(env_cpu(env), SATP_MMUIDX_MAP, old * 0x10001,
+                        (uint32_t)get_field(val, SATP64_ASID) * 0x10001);
+        return RISCV_EXCP_NONE;
+    }
+
     env->satp = legalize_xatp(env, env->satp, val);
     return RISCV_EXCP_NONE;
 }
@@ -4889,6 +4911,9 @@ static RISCVException write_hstatus(CPURISCVState *env, int csrno,
         riscv_cpu_mxl(env) != MXL_RV64 ||
         get_field(val, HSTATUS_HUPMM) == PMM_FIELD_RESERVED) {
         mask &= ~HSTATUS_HUPMM;
+    }
+    if ((val ^ env->hstatus) & mask & HSTATUS_HUKTE) {
+        tlb_flush(env_cpu(env));
     }
     env->hstatus = (env->hstatus & ~mask) | (val & mask);
 
@@ -5475,6 +5500,10 @@ static RISCVException write_vsstatus(CPURISCVState *env, int csrno,
         }
     } else {
         val &= ~SSTATUS_SDT;
+    }
+    /* As write_mstatus(), for the entries of HLV and HSV */
+    if ((val ^ env->vsstatus) & MSTATUS_MXR) {
+        tlb_flush(env_cpu(env));
     }
     env->vsstatus = (env->vsstatus & ~mask) | (uint64_t)val;
     return RISCV_EXCP_NONE;
