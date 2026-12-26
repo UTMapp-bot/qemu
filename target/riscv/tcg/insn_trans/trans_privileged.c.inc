@@ -176,11 +176,21 @@ static bool trans_wfi(DisasContext *ctx, arg_wfi *a)
 #endif
 }
 
+#ifndef CONFIG_USER_ONLY
+static void gen_sfence_vma(DisasContext *ctx, int rs1, int rs2)
+{
+    int regs = (rs1 ? SFENCE_VMA_ADDR : 0) | (rs2 ? SFENCE_VMA_ASID : 0);
+
+    gen_helper_sfence_vma(tcg_env, get_gpr(ctx, rs1, EXT_NONE),
+                          get_gpr(ctx, rs2, EXT_NONE), tcg_constant_i32(regs));
+}
+#endif
+
 static bool trans_sfence_vma(DisasContext *ctx, arg_sfence_vma *a)
 {
 #ifndef CONFIG_USER_ONLY
     decode_save_opc(ctx, 0);
-    gen_helper_tlb_flush(tcg_env);
+    gen_sfence_vma(ctx, a->rs1, a->rs2);
     return true;
 #endif
     return false;

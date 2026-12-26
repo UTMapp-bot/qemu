@@ -1091,6 +1091,7 @@ static bool check_svukte_addr(CPURISCVState *env, vaddr addr)
  * @env: CPURISCVState
  * @physical: This will be set to the calculated physical address
  * @prot: The returned protection attributes
+ * @page_size: If not NULL, this will be set to the size of the guest's page
  * @addr: The virtual address or guest physical address to be translated
  * @fault_pte_addr: If not NULL, this will be set to fault pte address
  *                  when a error occurs on pte address translation.
@@ -1103,7 +1104,7 @@ static bool check_svukte_addr(CPURISCVState *env, vaddr addr)
  * @is_debug: Is this access from a debugger or the monitor?
  */
 static int get_physical_address(CPURISCVState *env, hwaddr *physical,
-                                int *ret_prot, vaddr addr,
+                                int *ret_prot, uint64_t *page_size, vaddr addr,
                                 hwaddr *fault_pte_addr,
                                 int access_type, int mmu_idx,
                                 bool first_stage, bool two_stage,
@@ -1124,6 +1125,10 @@ static int get_physical_address(CPURISCVState *env, hwaddr *physical,
     target_ulong napot_mask;
     bool is_sstack_idx = ((mmu_idx & MMU_IDX_SS_WRITE) == MMU_IDX_SS_WRITE);
     bool sstack_page = false;
+
+    if (page_size) {
+        *page_size = TARGET_PAGE_SIZE;
+    }
 
     if (do_svukte_check(env, first_stage, mode, virt) &&
         !check_svukte_addr(env, addr)) {
@@ -1262,7 +1267,7 @@ static int get_physical_address(CPURISCVState *env, hwaddr *physical,
             hwaddr vbase;
 
             /* Do the second stage translation on the base PTE address. */
-            int vbase_ret = get_physical_address(env, &vbase, &vbase_prot,
+            int vbase_ret = get_physical_address(env, &vbase, &vbase_prot, NULL,
                                                  base, NULL, MMU_DATA_LOAD,
                                                  MMUIdx_U, false, true,
                                                  is_debug, false);
@@ -1547,7 +1552,7 @@ static int get_physical_address(CPURISCVState *env, hwaddr *physical,
         if (two_stage && first_stage) {
             int gpa_prot;
             hwaddr gpa_paddr;
-            int gpa_ret = get_physical_address(env, &gpa_paddr, &gpa_prot,
+            int gpa_ret = get_physical_address(env, &gpa_paddr, &gpa_prot, NULL,
                                                pte_gpa, NULL, MMU_DATA_STORE,
                                                MMUIdx_U, false, true,
                                                is_debug, false);
@@ -1608,6 +1613,9 @@ static int get_physical_address(CPURISCVState *env, hwaddr *physical,
     /* For superpage mappings, make a fake leaf PTE for the TLB's benefit. */
     target_ulong vpn = addr >> PGSHIFT;
 
+    if (page_size) {
+        *page_size = 1ull << (PGSHIFT + ptshift + napot_bits);
+    }
     napot_mask = (1 << napot_bits) - 1;
     *physical = (((ppn & ~napot_mask) | (vpn & napot_mask) |
                   (vpn & (((target_ulong)1 << ptshift) - 1))
@@ -1679,13 +1687,13 @@ bool riscv_cpu_translate_for_debug(CPUState *cs, vaddr addr,
     int prot;
     int mmu_idx = riscv_env_mmu_index(&cpu->env, false);
 
-    if (get_physical_address(env, &phys_addr, &prot, addr, NULL, 0, mmu_idx,
-                             true, env->virt_enabled, true, false)) {
+    if (get_physical_address(env, &phys_addr, &prot, NULL, addr, NULL, 0,
+                             mmu_idx, true, env->virt_enabled, true, false)) {
         return false;
     }
 
     if (env->virt_enabled) {
-        if (get_physical_address(env, &phys_addr, &prot, phys_addr, NULL,
+        if (get_physical_address(env, &phys_addr, &prot, NULL, phys_addr, NULL,
                                  0, MMUIdx_U, false, true, true, false)) {
             return false;
         }
@@ -1794,6 +1802,7 @@ bool riscv_cpu_tlb_fill(CPUState *cs, vaddr address, int size,
     privilege_mode_t mode = mmuidx_priv(mmu_idx);
     /* default TLB page size */
     hwaddr tlb_size = TARGET_PAGE_SIZE;
+    uint64_t page_size = TARGET_PAGE_SIZE;
 
     env->guest_phys_fault_addr = 0;
 
@@ -1803,7 +1812,7 @@ bool riscv_cpu_tlb_fill(CPUState *cs, vaddr address, int size,
     pmu_tlb_fill_incr_ctr(cpu, access_type);
     if (two_stage_lookup) {
         /* Two stage lookup */
-        ret = get_physical_address(env, &pa, &prot, address,
+        ret = get_physical_address(env, &pa, &prot, NULL, address,
                                    &env->guest_phys_fault_addr, access_type,
                                    mmu_idx, true, true, false, probe);
         /*
@@ -1825,7 +1834,7 @@ bool riscv_cpu_tlb_fill(CPUState *cs, vaddr address, int size,
             /* Second stage lookup */
             im_address = pa;
 
-            ret = get_physical_address(env, &pa, &prot2, im_address, NULL,
+            ret = get_physical_address(env, &pa, &prot2, NULL, im_address, NULL,
                                        access_type, MMUIdx_U, false, true,
                                        false, probe);
 
@@ -1863,7 +1872,7 @@ bool riscv_cpu_tlb_fill(CPUState *cs, vaddr address, int size,
         }
     } else {
         /* Single stage lookup */
-        ret = get_physical_address(env, &pa, &prot, address, NULL,
+        ret = get_physical_address(env, &pa, &prot, &page_size, address, NULL,
                                    access_type, mmu_idx, true, false, false,
                                    probe);
 
@@ -1891,8 +1900,13 @@ bool riscv_cpu_tlb_fill(CPUState *cs, vaddr address, int size,
     }
 
     if (ret == TRANSLATE_SUCCESS) {
+        /*
+         * The entry is for one page, but an SFENCE.VMA for any address in a
+         * larger one of the guest's has to find it.
+         */
         tlb_set_page(cs, address & ~(tlb_size - 1), pa & ~(tlb_size - 1),
-                     prot, mmu_idx, tlb_size);
+                     prot, mmu_idx,
+                     tlb_size == TARGET_PAGE_SIZE ? page_size : tlb_size);
         return true;
     } else if (probe) {
         return false;

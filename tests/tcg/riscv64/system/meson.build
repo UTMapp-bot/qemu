@@ -89,6 +89,17 @@ tests += {
   }
 }
 
+minilib_dir = meson.current_source_dir() / '..' / '..' / 'minilib'
+minilib_cflags = ['-O2', '-mcmodel=medany', '-I', minilib_dir]
+minilib_printf = files(minilib_dir / 'printf.c')
+
+tests += {
+  'system/asid-switch.c': setup + {
+    'cflags': [cflags, minilib_cflags, minilib_printf],
+    'qemu_args': ['-cpu', 'rv64,svinval=true,svnapot=true', qemu_args],
+  },
+}
+
 # RCG runs instructions as gadgets under TCTI, so these tests need a build with
 # it. Their cases come from the tables its gadgets are made from, and what the
 # gadgets do must be what TCG does without them.
@@ -108,11 +119,10 @@ if get_option('tcg_threaded_interpreter')
                                                  '@OUTPUT@'])}
   endforeach
 
-  minilib_dir = meson.current_source_dir() / '..' / '..' / 'minilib'
   # Zicfilp would want landing pads for jump tables.
-  rcg_cflags = [cflags, '-O2', '-mcmodel=medany', '-fno-jump-tables', '-I', minilib_dir,
+  rcg_cflags = [cflags, minilib_cflags, '-fno-jump-tables',
                 '-I', meson.current_build_dir(), files('rcg-boot.S'),
-                files(minilib_dir / 'printf.c')]
+                minilib_printf]
   prog_rcg_diff = find_program('../../scripts/rcg-diff.sh')
   # The cases that each includes
   rcg_tests = {'rcg-insns': 'insns', 'rcg-random': 'insns',
