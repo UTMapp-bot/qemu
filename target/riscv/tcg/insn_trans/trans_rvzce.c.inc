@@ -205,7 +205,7 @@ static bool gen_pop(DisasContext *ctx, arg_cmpp *a, bool ret, bool ret_val)
     if (ret) {
         TCGv ret_addr = get_gpr(ctx, xRA, EXT_SIGN);
 #ifndef CONFIG_USER_ONLY
-        if (ctx->cfg_ptr->ext_smctr || ctx->cfg_ptr->ext_ssctr) {
+        if (ctx->ctr_enabled) {
             TCGv type = tcg_constant_tl(CTRDATA_TYPE_RETURN);
             TCGv src = tcg_temp_new();
             gen_pc_plus_diff(src, ctx, 0);
@@ -320,7 +320,7 @@ static bool trans_cm_jalt(DisasContext *ctx, arg_cm_jalt *a)
     }
 
 #ifndef CONFIG_USER_ONLY
-    if (ctx->cfg_ptr->ext_smctr || ctx->cfg_ptr->ext_ssctr) {
+    if (ctx->ctr_enabled) {
         if (a->index >= 32) {
             TCGv type = tcg_constant_tl(CTRDATA_TYPE_DIRECT_CALL);
             gen_helper_ctr_add_entry(tcg_env, cpu_pc, addr, type);

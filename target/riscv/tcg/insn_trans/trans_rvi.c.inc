@@ -165,7 +165,7 @@ static bool trans_jalr(DisasContext *ctx, arg_jalr *a)
     gen_set_gpr(ctx, a->rd, succ_pc);
 
 #ifndef CONFIG_USER_ONLY
-    if (ctx->cfg_ptr->ext_smctr || ctx->cfg_ptr->ext_ssctr) {
+    if (ctx->ctr_enabled) {
         gen_ctr_jalr(ctx, a, target_pc);
     }
 #endif
@@ -286,7 +286,7 @@ static bool gen_branch(DisasContext *ctx, arg_b *a, TCGCond cond)
     }
 
 #ifndef CONFIG_USER_ONLY
-    if (ctx->cfg_ptr->ext_smctr || ctx->cfg_ptr->ext_ssctr) {
+    if (ctx->ctr_enabled) {
         TCGv type = tcg_constant_tl(CTRDATA_TYPE_NONTAKEN_BRANCH);
         TCGv dest = tcg_temp_new();
         TCGv src = tcg_temp_new();
@@ -312,7 +312,7 @@ static bool gen_branch(DisasContext *ctx, arg_b *a, TCGCond cond)
         gen_exception_inst_addr_mis(ctx, target_pc);
     } else {
 #ifndef CONFIG_USER_ONLY
-        if (ctx->cfg_ptr->ext_smctr || ctx->cfg_ptr->ext_ssctr) {
+        if (ctx->ctr_enabled) {
             TCGv type = tcg_constant_tl(CTRDATA_TYPE_TAKEN_BRANCH);
             TCGv dest = tcg_temp_new();
             TCGv src = tcg_temp_new();
