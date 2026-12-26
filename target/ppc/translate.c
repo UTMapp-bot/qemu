@@ -193,6 +193,7 @@ struct HostFpSlowPath {
     TCGLabel *label;
     void (*gen)(DisasContext *ctx, const HostFpSlowPath *sp);
     uint32_t opcode;
+    target_ulong cia;
     TCGv_i32 val;                   /* lfs: what was loaded */
     target_ulong nip;               /* the next instruction */
 };
