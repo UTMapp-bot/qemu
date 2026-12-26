@@ -78,6 +78,8 @@ qtests_i386 = \
   (config_all_devices.has_key('CONFIG_I440FX') ? ['test-x86-cpuid-compat'] : []) +          \
   (config_all_devices.has_key('CONFIG_I440FX') and
    config_all_devices.has_key('CONFIG_VOODOO') ? ['voodoo-test'] : []) +                    \
+  (config_all_devices.has_key('CONFIG_I440FX') and
+   config_all_devices.has_key('CONFIG_VGA_PCI') ? ['vga-mac-accel-test'] : []) +            \
   (config_all_devices.has_key('CONFIG_ISA_TESTDEV') ? ['endianness-test'] : []) +           \
   ['boot-serial-test'] + \
   (host_os != 'windows' and
