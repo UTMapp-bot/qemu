@@ -167,7 +167,7 @@ typedef struct MonitorCpu {
     uint64_t rip;
     uint64_t pc;                /* of the instruction which got us here */
     uint64_t last_rip;          /* of the last block which was looked up */
-    bool irq_waiting, irq_below_tpr, stop_wanted;
+    bool irq_waiting, stop_wanted;
     bool shadow_running;        /* the instruction at shadow_rip is executed */
     bool stepping, step_enabled;
     uint32_t steps;             /* since the last boundary */
