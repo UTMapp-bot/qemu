@@ -34,6 +34,12 @@ config IDE_MACIO
     select IDE_BUS
     select IDE_DEV
 
+config IDE_K2
+    bool
+    select IDE_MACIO
+    select IDE_PCI
+    select MAC_DBDMA
+
 config IDE_MMIO
     bool
     select IDE_BUS
