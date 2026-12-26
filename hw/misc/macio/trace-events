@@ -21,6 +21,10 @@ macio_gpio_irq_deassert(int gpio) "deasserting GPIO %d"
 macio_gpio_write(uint64_t addr, uint64_t val) "addr 0x%"PRIx64" val 0x%"PRIx64
 macio_gpio_read(uint64_t addr, uint64_t val) "addr 0x%"PRIx64" val 0x%"PRIx64
 
+# keywest_i2c.c
+keywest_i2c_read(uint64_t addr, uint8_t val) "addr 0x%"PRIx64" val 0x%02x"
+keywest_i2c_write(uint64_t addr, uint8_t val) "addr 0x%"PRIx64" val 0x%02x"
+
 # pmu.c
 pmu_adb_poll(int olen) "ADB autopoll, olen=%d"
 pmu_one_sec_timer(void) "PMU one sec..."
