@@ -1,0 +1,31 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Bruno=20Castell=C3=B3?= <bfcastello@gmail.com>
+Date: Fri, 27 Nov 2026 22:10:15 +0100
+Subject: [PATCH] QemuVGADriver: report the refresh rate as a Fixed value
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+VDResolutionInfoRec.csRefreshRate is a Fixed (16.16) number. Passing a
+plain 60 made the Monitors control panel list every resolution as 0 Hz.
+
+Signed-off-by: Bruno Castelló <bfcastello@gmail.com>
+
+Assisted-by: Claude:claude-opus-5-6
+---
+ QemuVGADriver/src/DriverQDCalls.c | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/QemuVGADriver/src/DriverQDCalls.c b/QemuVGADriver/src/DriverQDCalls.c
+index a538ec6..1414594 100644
+--- a/QemuVGADriver/src/DriverQDCalls.c
++++ b/QemuVGADriver/src/DriverQDCalls.c
+@@ -703,7 +703,7 @@ GraphicsCoreGetNextResolution(VDResolutionInfoRec *resInfo)
+ 	resInfo->csDisplayModeID	= id;
+ 	resInfo->csHorizontalPixels	= width;
+ 	resInfo->csVerticalLines	= height;
+-	resInfo->csRefreshRate		= 60;
++	resInfo->csRefreshRate		= 60L << 16;	/* Fixed */
+ 	resInfo->csMaxDepthMode		= MAX_DEPTH_MODE; /* XXX Calculate if it fits ! */
+ 
+ 	return noErr;

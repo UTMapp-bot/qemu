@@ -43,6 +43,7 @@ enum {
 
 typedef struct { UInt32 hi, lo; } AbsoluteTime;
 typedef struct { SInt16 top, left, bottom, right; } Rect;
+typedef struct { SInt16 v, h; } Point;
 typedef struct { UInt16 red, green, blue; } RGBColor;
 typedef struct { SInt16 value; RGBColor rgb; } ColorSpec;
 typedef struct { UInt8 majorRev, minorAndBugRev, stage, nonRelRev; } NumVersion;
@@ -196,6 +197,7 @@ enum { kISTChipInterruptSource = 0 };
 void *PoolAllocateResident(ByteCount size, Boolean clear);
 OSStatus PoolDeallocate(void *p);
 void SynchronizeIO(void);
+void BlockZero(void *p, ByteCount size);
 AbsoluteTime UpTime(void);
 AbsoluteTime AddDurationToAbsolute(Duration duration, AbsoluteTime time);
 OSStatus SetInterruptTimer(const AbsoluteTime *time,
@@ -395,10 +397,76 @@ typedef struct {
     UInt32 csReserved2;
 } VDSupportsHardwareCursorRec;
 
+typedef struct {
+    void *csCursorRef;
+    UInt32 csReserved1;
+    UInt32 csReserved2;
+} VDSetHardwareCursorRec;
+
+typedef struct {
+    SInt32 csCursorX;
+    SInt32 csCursorY;
+    UInt32 csCursorVisible;
+    UInt32 csReserved1;
+    UInt32 csReserved2;
+} VDDrawHardwareCursorRec;
+
+typedef struct {
+    SInt32 csCursorX;
+    SInt32 csCursorY;
+    UInt32 csCursorVisible;
+    UInt32 csCursorSet;
+    UInt32 csReserved1;
+    UInt32 csReserved2;
+} VDHardwareCursorDrawStateRec;
+
+/* What a hardware cursor looks like, and the cursor of the guest as one */
+
+enum {
+    kHardwareCursorDescriptorMajorVersion = 1,
+    kHardwareCursorDescriptorMinorVersion = 0,
+    kHardwareCursorInfoMajorVersion = 1,
+    kHardwareCursorInfoMinorVersion = 0,
+};
+
+enum { kTransparentEncoding, kInvertingEncoding };
+enum {
+    kTransparentEncodedPixel = 1 << (kTransparentEncoding << 1),
+    kInvertingEncodedPixel = 1 << (kInvertingEncoding << 1),
+};
+
+typedef struct CursorColorTable *CTabPtr;
+
+typedef struct {
+    UInt16 majorVersion;
+    UInt16 minorVersion;
+    UInt32 height;
+    UInt32 width;
+    UInt32 bitDepth;
+    UInt32 maskBitDepth;
+    UInt32 numColors;
+    UInt32 *colorEncodings;
+    UInt32 flags;
+    UInt32 supportedSpecialEncodings;
+    UInt32 specialEncodings[16];
+} HardwareCursorDescriptorRec;
+
+typedef struct {
+    UInt16 majorVersion;
+    UInt16 minorVersion;
+    UInt32 cursorHeight;
+    UInt32 cursorWidth;
+    CTabPtr colorMap;
+    Ptr hardwareCursor;
+    UInt32 reserved[6];
+} HardwareCursorInfoRec;
+
+Boolean VSLPrepareCursorForHardwareCursor(void *cursor,
+                                          HardwareCursorDescriptorRec *desc,
+                                          HardwareCursorInfoRec *info);
+
 /* the driver does not look into these */
 typedef void VDGetGammaListRec, VDRetrieveGammaRec, VDPowerStateRec;
-typedef void VDSetHardwareCursorRec, VDDrawHardwareCursorRec;
-typedef void VDHardwareCursorDrawStateRec;
 
 #pragma pack(pop)
 

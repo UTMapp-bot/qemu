@@ -309,7 +309,7 @@ def main():
     p = argparse.ArgumentParser()
     p.add_argument('--clang', default='clang',
                    help='clang with support for PowerPC')
-    p.add_argument('driver', choices=['r300'],
+    p.add_argument('driver', choices=['accel', 'r300'],
                    help='directory with the patches for it')
     p.add_argument('source', help='directory of QemuMacDrivers')
     p.add_argument('output')
