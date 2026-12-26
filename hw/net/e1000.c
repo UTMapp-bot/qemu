@@ -429,6 +429,20 @@ set_rx_control(E1000State *s, int index, uint32_t val)
               qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL) + 1000);
 }
 
+/*
+ * The PHY's own status register says whether the link is up now, and has the
+ * global link status, which some drivers wait for instead.
+ */
+static uint16_t
+phy_spec_status(E1000State *s)
+{
+    const uint16_t link = M88E1000_PSSR_LINK | M88E1000_PSSR_GLOBAL_LINK;
+    uint16_t status = s->phy_reg[M88E1000_PHY_SPEC_STATUS];
+
+    return s->mac_reg[STATUS] & E1000_STATUS_LU ? status | link :
+                                                  status & ~link;
+}
+
 static void
 set_mdic(E1000State *s, int index, uint32_t val)
 {
@@ -443,7 +457,8 @@ set_mdic(E1000State *s, int index, uint32_t val)
             DBGOUT(MDIC, "MDIC read reg %x unhandled\n", addr);
             val |= E1000_MDIC_ERROR;
         } else
-            val = (val ^ data) | s->phy_reg[addr];
+            val = (val ^ data) | (addr == M88E1000_PHY_SPEC_STATUS ?
+                                  phy_spec_status(s) : s->phy_reg[addr]);
     } else if (val & E1000_MDIC_OP_WRITE) {
         DBGOUT(MDIC, "MDIC write reg 0x%x, value 0x%x\n", addr, data);
         if (!(phy_regcap[addr] & PHY_W)) {
