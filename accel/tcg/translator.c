@@ -213,7 +213,7 @@ void translator_lookup_and_goto_ptr(DisasContextBase *db, TCGv_i64 pc)
 #ifndef CONFIG_USER_ONLY
     const uint32_t special = CF_COUNT_MASK | CF_NO_GOTO_TB | CF_NO_GOTO_PTR |
                              CF_SINGLE_STEP | CF_MEMI_ONLY | CF_USE_ICOUNT |
-                             CF_NOIRQ | CF_PCREL | CF_BP_PAGE | CF_STEP_ATOMIC;
+                             CF_NOIRQ | CF_BP_PAGE | CF_STEP_ATOMIC;
     const intptr_t cpu = -(intptr_t)sizeof(CPUState);
     TranslationBlock *tb = db->tb;
     uint32_t cflags = tb_cflags(tb);
