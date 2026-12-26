@@ -73,6 +73,15 @@ static void *probe_contiguous(CPUPPCState *env, target_ulong addr, uint32_t nb,
     return NULL;
 }
 
+#ifndef CONFIG_USER_ONLY
+/* A store that is not in place in its TB: NIP is that of the instruction. */
+void HELPER(stfs_slow)(CPUPPCState *env, target_ulong addr, uint64_t val,
+                       uint32_t oi)
+{
+    cpu_stl_mmu(env, addr, HELPER(tosingle)(val), oi, 0);
+}
+#endif
+
 void HELPER(LMW)(CPUPPCState *env, target_ulong addr, uint32_t reg)
 {
     uintptr_t raddr = GETPC();

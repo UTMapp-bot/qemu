@@ -40,7 +40,7 @@ static void gen_set_cr1_from_fpscr(DisasContext *ctx)
  * takes a slow path after the end of the TB: NaNs, infinities and what may
  * have been tiny before rounding.  The slow paths leave the TB for the next
  * instruction, as a label within the TB would make TCG forget all it keeps in
- * registers.  They cannot raise an exception.
+ * registers.  If they raise an exception, they have to set NIP before.
  */
 
 /* Twice the bits of a double, which drops the sign */
@@ -97,6 +97,7 @@ static TCGLabel *gen_fp_slow_path(DisasContext *ctx,
     sp->label = gen_new_label();
     sp->gen = gen;
     sp->opcode = ctx->opcode;
+    sp->cia = ctx->cia;
     sp->nip = ctx->base.pc_next;
     QSIMPLEQ_INSERT_TAIL(&ctx->fp_slow_paths, sp, next);
     return sp->label;
@@ -394,6 +395,47 @@ static void gen_fp_host_lfs(DisasContext *ctx, int frt, TCGv_i32 val)
     set_fpr_vec(frt, r);
 }
 
+/* This is one that stores: nothing here belongs to an instruction of the TB. */
+static void gen_fp_host_slow_stfs(DisasContext *ctx, const HostFpSlowPath *sp)
+{
+    uint32_t opcode = sp->opcode;
+    bool x_form = opc1(opcode) == 31;
+    bool update = opcode & (x_form ? 32 << 1 : 1 << 26);
+    MemOpIdx oi = make_memop_idx(DEF_MEMOP(MO_UL), ctx->mem_idx);
+    TCGv_i64 val = tcg_temp_new_i64();
+    TCGv ea = do_ea_calc(ctx, rA(opcode), x_form ? cpu_gpr[rB(opcode)] :
+                         tcg_constant_tl((int16_t)opcode));
+
+    gen_update_nip(ctx, sp->cia);
+    tcg_gen_st8_i32(tcg_constant_i32(1), tcg_env,
+                    offsetof(CPUState, neg.can_do_io) - sizeof(CPUState));
+    get_fpr(val, rS(opcode));
+    gen_helper_stfs_slow(tcg_env, ea, val, tcg_constant_i32(oi));
+    if (update) {
+        tcg_gen_mov_tl(cpu_gpr[rA(opcode)], ea);
+    }
+}
+
+/*
+ * The host rounds, and makes a quiet NaN of a signaling one, where SINGLE() in
+ * the Power ISA cuts bits off: leave to the helper what is not a single.
+ */
+static void gen_fp_host_stfs(DisasContext *ctx, int frs, TCGv ea)
+{
+    TCGLabel *slow = gen_fp_slow_path(ctx, gen_fp_host_slow_stfs);
+    TCGv_vec v = get_fpr_vec(frs);
+    TCGv_vec s = tcg_temp_new_vec(TCG_TYPE_V64);
+    TCGv_vec t = tcg_temp_new_vec(TCG_TYPE_V64);
+    TCGv_i32 val = tcg_temp_new_i32();
+
+    tcg_gen_fp1_vec(TCG_FP_F64_TO_F32, MO_64, s, v);
+    tcg_gen_fp1_vec(TCG_FP_F32_TO_F64, MO_64, t, s);
+    tcg_gen_fp2_vec(TCG_FP_CMP_EQ, MO_64, t, t, v);
+    tcg_gen_brcondi_i64(TCG_COND_EQ, host_fp_bits(t), 0, slow);
+    tcg_gen_extrl_i64_i32(val, host_fp_bits(s));
+    tcg_gen_qemu_st_i32(val, ea, ctx->mem_idx, DEF_MEMOP(MO_UL));
+}
+
 static void gen_host_fp_slow_paths(DisasContext *ctx)
 {
     HostFpSlowPath *sp;
@@ -428,6 +470,11 @@ static void gen_fp_host_frsqrte(DisasContext *ctx, int frt, int frb)
 }
 
 static void gen_fp_host_lfs(DisasContext *ctx, int frt, TCGv_i32 val)
+{
+    g_assert_not_reached();
+}
+
+static void gen_fp_host_stfs(DisasContext *ctx, int frs, TCGv ea)
 {
     g_assert_not_reached();
 }
@@ -1470,7 +1517,9 @@ static bool do_lsfpsd(DisasContext *ctx, int rt, int ra, int rb, target_long si,
     gen_set_access_type(ctx, ACCESS_FLOAT);
     t0 = tcg_temp_new_i64();
     ea = do_ea_calc(ctx, ra, rb < 0 ? tcg_constant_tl(si) : cpu_gpr[rb]);
-    if (store) {
+    if (store && single && ctx->fp_host_cvt) {
+        gen_fp_host_stfs(ctx, rt, ea);
+    } else if (store) {
         get_fpr(t0, rt);
         if (single) {
             gen_qemu_st32fs(ctx, t0, ea);

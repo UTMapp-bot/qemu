@@ -96,6 +96,7 @@ DEF_HELPER_2(fpscr_clrbit, void, env, i32)
 DEF_HELPER_2(fpscr_setbit, void, env, i32)
 #ifndef CONFIG_USER_ONLY
 DEF_HELPER_1(fp_host_slow, i64, env)
+DEF_HELPER_4(stfs_slow, void, env, tl, i64, i32)
 #endif
 DEF_HELPER_FLAGS_1(todouble, TCG_CALL_NO_RWG_SE, i64, i32)
 DEF_HELPER_FLAGS_1(tosingle, TCG_CALL_NO_RWG_SE, i32, i64)
