@@ -1,11 +1,12 @@
-PowerMac family boards (``g3beige``, ``mac99``)
+PowerMac family boards (``g3beige``, ``mac99``, ``powermac7_3``)
 ==================================================================
 
 Use the executable ``qemu-system-ppc`` to simulate a complete PowerMac
-PowerPC system.
+PowerPC system, or ``qemu-system-ppc64`` for one with a 64-bit CPU.
 
 - ``g3beige``              Heathrow based PowerMac
 - ``mac99``                Mac99 based PowerMac
+- ``powermac7_3``          Power Mac G5, see below
 
 Supported devices
 -----------------
@@ -59,6 +60,35 @@ Since version 0.9.1, QEMU uses OpenBIOS https://www.openbios.org/ for
 the g3beige and mac99 PowerMac and the 40p machines. OpenBIOS is a free
 (GPL v2) portable firmware implementation. The goal is to implement a
 100% IEEE 1275-1994 (referred to as Open Firmware) compliant firmware.
+
+Power Mac G5
+------------
+
+``powermac7_3`` is a Power Mac G5 of 2004 for Mac OS X 10.4 and 10.5::
+
+  qemu-system-ppc64 -M powermac7_3 -smp 2 -m 2G \
+      -drive if=mtd,format=qcow2,file=nvram.qcow2 \
+      -drive file=disk.qcow2 -cdrom install.iso -boot d
+
+It has
+
+ *  up to four PowerPC 970FX CPUs
+ *  the U3 host bridge with an AGP slot and an IOMMU, and the K2 I/O chip
+ *  two SATA ports for hard disks, ``sata.0`` and ``sata.1``, and an ATA-100
+    bus, ``ide.0``, for optical drives
+ *  Ethernet (``sungem``), two USB 1.1 controllers and sound
+ *  NVRAM, with which Mac OS X can set the startup disk
+
+The NVRAM lasts as long as QEMU runs. With a drive for it (``if=mtd``, 16 KiB)
+it is kept; a new one has to be empty. ``-prom-env`` only sets variables of a new
+one.
+
+RAM beyond 2 GiB is at 4 GiB. PCI cards go to the bus of the AGP slot,
+``pci.0``.
+
+The machine starts ``openbios-ppc-g5``, which is OpenBIOS with support for it.
+The one for ``mac99`` does not work. ``mac99`` with a 64-bit CPU stays what it
+was, a machine with the devices of a G4, for Linux.
 
 ATI Radeon graphics
 -------------------
