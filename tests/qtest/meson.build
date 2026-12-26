@@ -80,6 +80,8 @@ qtests_i386 = \
    config_all_devices.has_key('CONFIG_VOODOO') ? ['voodoo-test'] : []) +                    \
   (config_all_devices.has_key('CONFIG_ISA_TESTDEV') ? ['endianness-test'] : []) +           \
   ['boot-serial-test'] + \
+  (host_os != 'windows' and
+   config_all_devices.has_key('CONFIG_SERIAL_ISA') ? ['serial-test'] : []) +                \
   (config_all_devices.has_key('CONFIG_ISA_IPMI_KCS') ? ['ipmi-kcs-test'] : []) +            \
   (host_os == 'linux' and                                                                  \
    config_all_devices.has_key('CONFIG_ISA_IPMI_BT') and
