@@ -9,6 +9,7 @@
 
 #include "qemu/osdep.h"
 #include "qemu/bswap.h"
+#include "qemu/timer.h"
 #include "libqtest-single.h"
 #include "qemu/module.h"
 #include "libqos/usb.h"
@@ -553,6 +554,145 @@ static void test_ohci_port_power(void *obj, void *data,
     guest_free(alloc, t.hcca);
 }
 
+/* The next report of an input device */
+static void ohci_get_report(OHCITransferTest *t, uint8_t *report,
+                            unsigned int len)
+{
+    uint32_t expected[] = { PERIODIC_TD(t) };
+    unsigned int i;
+
+    ohci_periodic(t, false, 1, true, len);
+    for (i = 0; i < 100; i++) {
+        ohci_step(t);
+        if ((ohci_mem_readl(t, PERIODIC_ED(t) + 8) & ~15U) ==
+            PERIODIC_TAIL(t)) {
+            break;
+        }
+    }
+    g_assert_cmpuint(i, <, 100);
+    g_assert_cmpuint(TD_CC(ohci_mem_readl(t, PERIODIC_TD(t))), ==, CC_NOERROR);
+    qtest_memread(t->qts, ISO_BUF(t), report, len);
+    ohci_drain_done(t, expected, G_N_ELEMENTS(expected));
+}
+
+static void send_button(OHCITransferTest *t, const char *button, bool down)
+{
+    qtest_qmp_assert_success(t->qts,
+        "{ 'execute': 'input-send-event', 'arguments': { 'events': ["
+        "  { 'type': 'btn', 'data': { 'button': %s, 'down': %i } } ] } }",
+        button, down);
+}
+
+static void send_position(OHCITransferTest *t, int x, int y)
+{
+    qtest_qmp_assert_success(t->qts,
+        "{ 'execute': 'input-send-event', 'arguments': { 'events': ["
+        "  { 'type': 'abs', 'data': { 'axis': 'x', 'value': %d } },"
+        "  { 'type': 'abs', 'data': { 'axis': 'y', 'value': %d } } ] } }",
+        x, y);
+}
+
+/* The report descriptor of an input device, which is in use after that */
+static unsigned int ohci_get_report_desc(OHCITransferTest *t, uint8_t *desc,
+                                         unsigned int size)
+{
+    const uint8_t get_config[8] = { 0x80, 6, 0, 2, 0, 0, 34, 0 };
+    const uint8_t configure[8] = { 0, 9, 1, 0, 0, 0, 0, 0 };
+    uint8_t get_report[8] = { 0x81, 6, 0, 0x22, 0, 0, 0, 0 };
+    unsigned int len;
+
+    ohci_control(t, get_config, 34);
+    qtest_memread(t->qts, CTRL_BUF(t), desc, 34);
+    g_assert_cmpuint(desc[18 + 1], ==, 0x21);   /* the HID descriptor */
+    len = lduw_le_p(&desc[18 + 7]);
+    g_assert_cmpuint(len, <=, size);
+    stw_le_p(&get_report[6], len);
+    ohci_control(t, get_report, len);
+    qtest_memread(t->qts, CTRL_BUF(t), desc, len);
+    g_assert_cmphex(desc[0], ==, 0x05);
+    g_assert_cmphex(desc[len - 1], ==, 0xc0);
+    ohci_control(t, configure, 0);
+    return len;
+}
+
+/* usb-kbd as an Apple keyboard, with the keys that only a JIS keyboard has */
+static void test_ohci_apple_layout(void *obj, void *data,
+                                   QGuestAllocator *alloc)
+{
+    const uint8_t get_device[8] = { 0x80, 6, 0, 1, 0, 0, 18, 0 };
+    const uint8_t keys[] = { 0x26, 0xff, 0x00, 0x05, 0x07, 0x19, 0x00,
+                             0x2a, 0xff, 0x00, 0x81, 0x00, 0xc0 };
+    uint8_t desc[128], report[8];
+    OHCITransferTest t;
+    unsigned int len;
+
+    ohci_transfer_init(&t, obj, alloc);
+    ohci_control(&t, get_device, 18);
+    qtest_memread(t.qts, CTRL_BUF(&t), desc, 18);
+    g_assert_cmphex(lduw_le_p(&desc[8]), ==, 0x05ac);
+    g_assert_cmphex(lduw_le_p(&desc[10]), ==, 0x0222);
+
+    len = ohci_get_report_desc(&t, desc, sizeof(desc));
+    g_assert_cmpmem(&desc[len - sizeof(keys)], sizeof(keys),
+                    keys, sizeof(keys));
+    qtest_qmp_assert_success(t.qts,
+        "{ 'execute': 'input-send-event', 'arguments': { 'events': ["
+        "  { 'type': 'key', 'data': { 'down': true, 'key': "
+        "    { 'type': 'qcode', 'data': 'yen' } } } ] } }");
+    ohci_get_report(&t, report, sizeof(report));
+    g_assert_cmpmem(report, 8, "\x00\x00\x89\x00\x00\x00\x00\x00", 8);
+
+    qpci_iounmap(t.pci, t.bar);
+    guest_free(alloc, t.data);
+    guest_free(alloc, t.desc);
+    guest_free(alloc, t.hcca);
+}
+
+/* usb-tablet with a horizontal wheel and a pen, which are the last two bytes */
+static void test_ohci_tablet(void *obj, void *data, QGuestAllocator *alloc)
+{
+    uint8_t desc[128], report[8];
+    OHCITransferTest t;
+
+    ohci_transfer_init(&t, obj, alloc);
+    ohci_get_report_desc(&t, desc, sizeof(desc));
+
+    /* A stroke: motion must not move the place where the button changed */
+    send_position(&t, 0x1000, 0x2000);
+    ohci_get_report(&t, report, sizeof(report));
+    g_assert_cmpmem(report, 8, "\x00\x00\x10\x00\x20\x00\x00\x01", 8);
+    send_button(&t, "left", true);
+    send_position(&t, 0x1100, 0x2000);
+    send_position(&t, 0x1200, 0x2000);
+    ohci_get_report(&t, report, sizeof(report));
+    g_assert_cmpmem(report, 8, "\x01\x00\x10\x00\x20\x00\x00\x03", 8);
+    ohci_get_report(&t, report, sizeof(report));
+    g_assert_cmpmem(report, 8, "\x01\x00\x12\x00\x20\x00\x00\x03", 8);
+
+    /* It does not leave the range while it is down, but some time after that */
+    qtest_clock_step(t.qts, 3 * NANOSECONDS_PER_SECOND);
+    send_button(&t, "left", false);
+    ohci_get_report(&t, report, sizeof(report));
+    g_assert_cmpmem(report, 8, "\x00\x00\x12\x00\x20\x00\x00\x01", 8);
+    qtest_clock_step(t.qts, 3 * NANOSECONDS_PER_SECOND);
+    ohci_get_report(&t, report, sizeof(report));
+    g_assert_cmpmem(report, 8, "\x00\x00\x12\x00\x20\x00\x00\x00", 8);
+
+    send_button(&t, "wheel-right", true);
+    send_button(&t, "wheel-right", false);
+    ohci_get_report(&t, report, sizeof(report));
+    g_assert_cmpmem(report, 8, "\x00\x00\x12\x00\x20\x00\x01\x01", 8);
+    send_button(&t, "wheel-left", true);
+    send_button(&t, "wheel-left", false);
+    ohci_get_report(&t, report, sizeof(report));
+    g_assert_cmpmem(report, 8, "\x00\x00\x12\x00\x20\x00\xff\x01", 8);
+
+    qpci_iounmap(t.pci, t.bar);
+    guest_free(alloc, t.data);
+    guest_free(alloc, t.desc);
+    guest_free(alloc, t.hcca);
+}
+
 static void test_ohci_hotplug(void *obj, void *data, QGuestAllocator *alloc)
 {
     usb_test_hotplug(global_qtest, "ohci", "1", NULL);
@@ -603,7 +743,23 @@ static void register_ohci_pci_test(void)
                                "bus=ohci.0,port=1",
     };
 
+    QOSGraphTestOptions tablet_opts = {
+        .edge.after_cmd_line = "-global pci-host-bridge.bypass-iommu=on "
+                               "-device usb-tablet,bus=ohci.0,port=1,"
+                               "extra-controls=on,tip-pressure=on",
+    };
+
+    QOSGraphTestOptions keyboard_opts = {
+        .edge.after_cmd_line = "-global pci-host-bridge.bypass-iommu=on "
+                               "-device usb-kbd,bus=ohci.0,port=1,"
+                               "apple-layout=jis",
+    };
+
     qos_add_test("ohci_pci-test-hotplug", "pci-ohci", test_ohci_hotplug, NULL);
+    qos_add_test("ohci_pci-tablet", "pci-ohci", test_ohci_tablet,
+                 &tablet_opts);
+    qos_add_test("ohci_pci-apple-layout", "pci-ohci", test_ohci_apple_layout,
+                 &keyboard_opts);
     if (!qtest_has_device("usb-audio")) {
         return;
     }
