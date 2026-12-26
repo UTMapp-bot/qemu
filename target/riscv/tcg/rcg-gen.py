@@ -7,6 +7,18 @@ gadget that does the whole instruction, where TCG would run a gadget for
 each of its TCG ops: see docs/devel/tcg-rcg.rst. The tables below list the
 instructions there is a gadget for, and rcg.c.inc picks from them.
 
+Floating point runs on the host's FPU where that gives exactly what softfloat
+does, flags included. The host computes with its default FPCR, so a gadget
+takes its result if
+
+- the guest rounds to nearest,
+- the guest's NX flag is set already, for an operation that may be inexact, and
+- the operands or the result show that no other flag is raised: a normal result
+  above the smallest one cannot have overflowed, underflowed or come from a
+  NaN.
+
+Anything else, which includes every NaN, goes to the helper that TCG calls.
+
 The options are those of every target's generator (see rcg.py).
 """
 
@@ -126,6 +138,9 @@ RI = {
     "bexti": ("lsr {r}, {a}, {i}", "and {r}, {r}, #1"),
 }
 
+# The upper half of a register that holds a float.
+BOX = "#0xffffffff00000000"
+
 # Of one register.
 RX = {
     "mv": ("mov {r}, {a}",),
@@ -144,6 +159,8 @@ RX = {
               "fmov {wr}, s0"),
     "rev8": ("rev {r}, {a}",),
     "orc_b": ("fmov d0, {a}", "cmtst v0.8b, v0.8b, v0.8b", "fmov {r}, d0"),
+    # FMV.W.X
+    "box": ("mov {wr}, {wa}", f"orr {{r}}, {{r}}, {BOX}"),
 }
 
 # Branches: the host's condition for a comparison of rs1 and rs2, of rs1 and
@@ -161,9 +178,44 @@ BRANCHES_ZERO = {
 LOADS = {
     "lb": (8, True), "lbu": (8, False), "lh": (16, True), "lhu": (16, False),
     "lw": (32, True), "lwu": (32, False), "ld": (64, False),
+    "flw": (32, False),
 }
 STORES = {"sb": 8, "sh": 16, "sw": 32, "sd": 64}
 
+# Floating point: the letter of the format, and what the host calls its
+# registers, with the bits of its values.
+FORMATS = {"s": ("s", 32), "d": ("d", 64)}
+
+# The operations that round: the host's instruction with the operands n, m and
+# a, how many there are, and when a result of zero is exact: always, if one of
+# the operands named is zero, or "" where that is not known.
+ARITH = {
+    "fadd": ("fadd {r}, {n}, {m}", 2, "always"),
+    "fsub": ("fsub {r}, {n}, {m}", 2, "always"),
+    "fmul": ("fmul {r}, {n}, {m}", 2, "nm"),
+    "fdiv": ("fdiv {r}, {n}, {m}", 2, "n"),
+    "fsqrt": ("fsqrt {r}, {n}", 1, "always"),
+    "fmadd": ("fmadd {r}, {n}, {m}, {a}", 3, ""),
+    "fmsub": ("fnmsub {r}, {n}, {m}, {a}", 3, ""),
+    "fnmsub": ("fmsub {r}, {n}, {m}, {a}", 3, ""),
+    "fnmadd": ("fnmadd {r}, {n}, {m}, {a}", 3, ""),
+}
+# The comparisons, by the host's condition.
+COMPARE = {"feq": "eq", "flt": "mi", "fle": "ls"}
+MINMAX = {"fmin": "fminnm", "fmax": "fmaxnm"}
+SIGNS = ("fsgnj", "fsgnjn", "fsgnjx")
+# Of one operand and itself: FMV.S, FNEG.S and FABS.S. Those of doubles are MV,
+# XORI and ANDI.
+SIGNS_ONE = {"fmv_s": None, "fneg_s": "eor {x}, {x}, #0x80000000",
+             "fabs_s": "and {x}, {x}, #0xffffffff7fffffff"}
+
+# The rounding modes that an instruction can name, and the letter of the
+# host's conversion to integer for each. "dyn" is that in frm, which a gadget
+# does if it is RNE.
+ROUNDING = {"rne": (0, "n"), "rtz": (1, "z"), "rdn": (2, "m"), "rup": (3, "p"),
+            "rmm": (4, "a"), "dyn": (7, "n")}
+
+TO_INT = ("w", "wu", "l", "lu")
 
 class Insn(rcg.Gadget):
     """ An instruction's gadget: body(g) writes it with the Body g. """
@@ -178,6 +230,8 @@ class Insn(rcg.Gadget):
 
 
 class RISCVBody(rcg.Body):
+    helper_prefix = "target_riscv_helper_"
+
     def store(self, *args, **kw):
         super().store(*args, **kw)
         # In a slow path, the ordered twin's barrier must also order the store
@@ -186,6 +240,79 @@ class RISCVBody(rcg.Body):
         assert not self.spec.ordered or "dmb ishst" in self.cold
         self.cold = ["dmb ish" if line == "dmb ishst" else line
                      for line in self.cold]
+
+    def fp_load(self, fmt, *words):
+        """ d0 or s0 and up = the registers at words, after checking that
+        singles are boxed: if one is not, goes to the slow path, whose label
+        it returns. """
+        f, bits = FORMATS[fmt]
+        slow, _ = self._labels()
+        if bits == 32:
+            regs = (A, B, T)[:len(words)]
+            for reg, word in zip(regs, words):
+                self.emit(f"ldr {reg}, [{self.env}, {self.word(word)}]")
+            for reg in regs[1:]:
+                self.emit(f"and {A}, {A}, {reg}")
+            self.emit(f"mvn {A}, {A}, asr #32", f"cbnz {A}, {slow}f")
+        for n, word in enumerate(words):
+            self.emit(f"ldr {f}{n}, [{self.env}, {self.word(word)}]")
+        return slow
+
+    def fp_status(self, slow, rm, inexact=True):
+        """ Goes to slow unless the guest rounds as the instruction with the
+        rounding mode rm can expect of the host, and, with inexact, NX is set
+        already. """
+        if inexact or rm == "dyn":
+            # Both are in one word: see RISCV.assumptions.
+            self.emit(f"ldr {T}, [{self.env}, %[fp_state]]")
+        if inexact:
+            self.emit(f"tbz {T}, %[fp_inexact], {slow}f")
+        if rm == "dyn":
+            self.emit(f"tst {T}, #0xff", f"b.ne {slow}f")
+
+    def fp_result(self, slow, fmt, zero):
+        """ R = the result in d2 or s2, if it is a normal number above the
+        smallest one, or a zero that is exact: always, or only if one of the
+        registers in zero is one. """
+        f, bits = FORMATS[fmt]
+        at, exp, most = (52, 11, 2044) if bits == 64 else (23, 8, 252)
+        r = R if bits == 64 else WR
+        odd, ok = self._labels() if zero else (slow, None)
+        self.emit(f"fmov {r}, {f}2", f"ubfx {T}, {R}, #{at}, #{exp}",
+                  f"sub {T}, {T}, #2", f"cmp {T}, #{most}", f"b.hi {odd}f")
+        if zero:
+            self.emit(f"{ok}:")
+            self.cold += [f"{odd}:", f"fcmp {f}2, #0.0", f"b.ne {slow}f"]
+            if zero == "always":
+                self.cold.append(f"b {ok}b")
+            else:
+                for reg in zero:
+                    self.cold += [f"fcmp {reg}, #0.0", f"b.eq {ok}b"]
+                self.cold.append(f"b {slow}f")
+        self.box(fmt)
+
+    def box(self, fmt):
+        if FORMATS[fmt][1] == 32:
+            self.emit(f"orr {R}, {R}, {BOX}")
+
+    def fp_end(self, slow, helper, words, rm=None):
+        """ Stores R in d, and writes the slow path that gets it from the
+        helper, with the values at words, after setting the rounding mode as
+        TCG does before one that uses it. """
+        join, _ = self._labels()
+        self.emit(f"{join}:", f"str {R}, [{self.env}, {self.word('d')}]")
+        keep = [self.word(word) for word in (*words, "d")]
+        store = []
+        if rm:
+            save, restore = self._save(keep)
+            store = [*save, f"mov x0, {self.env}",
+                     f"mov w1, #{ROUNDING[rm][0]}",
+                     f"bl {self.c_symbol('set_rounding_mode')}", *restore]
+        self.call_helper(
+            slow, join, helper,
+            [f"ldr x{n}, [{self.env}, {self.word(word)}]"
+             for n, word in enumerate(words, 1)],
+            store=store, keep=keep, raises=bool(rm), result=R)
 
 
 def lines_body(lines, words):
@@ -227,6 +354,8 @@ def load_body(name, align):
     def body(g):
         address(g)
         g.load(A, ADDR, width, signed=signed, align=align)
+        if name == "flw":
+            g.emit(f"orr {A}, {A}, {BOX}")
         g.write_env(A, "d")
     return body
 
@@ -261,17 +390,175 @@ def lookup_body(g):
     g.lookup_tb(ADDR, "flags", "cs_base")
 
 
+def arith_body(op, fmt, rm):
+    insn, count, zero = ARITH[op]
+    f = FORMATS[fmt][0]
+    if zero != "always":
+        zero = [f"{f}{'nm'.index(operand)}" for operand in zero]
+
+    def body(g):
+        words = ["s1", "s2", "s3"][:count]
+        slow = g.fp_load(fmt, *words)
+        g.fp_status(slow, rm)
+        # The third operand is in v2, which the result may overwrite.
+        g.emit(insn.format(r=f"{f}2", n=f"{f}0", m=f"{f}1", a=f"{f}2"))
+        g.fp_result(slow, fmt, zero)
+        g.fp_end(slow, f"{op}_{fmt}", words, rm)
+    return body
+
+
+def compare_body(op, fmt):
+    def body(g):
+        f = FORMATS[fmt][0]
+        slow = g.fp_load(fmt, "s1", "s2")
+        g.emit(f"fcmp {f}0, {f}1", f"b.vs {slow}f",
+               f"cset {R}, {COMPARE[op]}")
+        g.fp_end(slow, f"{op}_{fmt}", ["s1", "s2"])
+    return body
+
+
+def minmax_body(op, fmt):
+    def body(g):
+        f, bits = FORMATS[fmt]
+        slow = g.fp_load(fmt, "s1", "s2")
+        g.emit(f"fcmp {f}0, {f}1", f"b.vs {slow}f",
+               f"{MINMAX[op]} {f}0, {f}0, {f}1",
+               f"fmov {R if bits == 64 else WR}, {f}0")
+        g.box(fmt)
+        g.fp_end(slow, f"{op}_{fmt}", ["s1", "s2"])
+    return body
+
+
+def boxed(g, *regs):
+    """ Makes each of regs that does not hold a boxed single the default NaN,
+    as the instructions do that are not arithmetic. """
+    for reg in regs:
+        nan, ok = g._labels()
+        g.emit(f"mvn {T}, {reg}, asr #32", f"cbnz {T}, {nan}f", f"{ok}:")
+        g.cold += [f"{nan}:", f"movn {reg}, #0xffff",
+                   f"movk {reg}, #0x7fc0, lsl #16", f"b {ok}b"]
+
+
+def sign_body(op, fmt):
+    def body(g):
+        g.read_env(A, "s1")
+        g.read_env(B, "s2")
+        sign = 63
+        if fmt == "s":
+            sign = 31
+            boxed(g, A, B)
+        if op == "fsgnjx":
+            g.emit(f"eor {B}, {B}, {A}")
+        elif op == "fsgnjn":
+            g.emit(f"mvn {B}, {B}")
+        g.emit(f"lsr {T}, {B}, #{sign}", f"bfi {A}, {T}, #{sign}, #1")
+        g.write_env(A, "d")
+    return body
+
+
+def sign_one_body(line):
+    def body(g):
+        g.read_env(A, "s1")
+        boxed(g, A)
+        if line:
+            g.emit(line.format(x=A))
+        g.write_env(A, "d")
+    return body
+
+
+def to_int_body(to, fmt, rm):
+    """ FCVT to the integer to, whose slow path does what does not fit. """
+    def body(g):
+        f = FORMATS[fmt][0]
+        slow = g.fp_load(fmt, "s1")
+        g.fp_status(slow, rm)
+        letter = ROUNDING[rm][1]
+        if to == "lu":
+            # Less than 0, or a NaN
+            g.emit(f"fcmp {f}0, #0.0", f"b.lt {slow}f",
+                   f"fcvt{letter}u {R}, {f}0", f"cmn {R}, #1",
+                   f"b.eq {slow}f")
+        else:
+            g.emit(f"fcvt{letter}s {R}, {f}0", f"fcmp {f}0, {f}0",
+                   f"b.vs {slow}f")
+            if to == "l":
+                # V is set for the lowest by the first and the highest by the
+                # second.
+                g.emit(f"cmp {R}, #1", f"ccmn {R}, #1, #1, vc")
+                g.emit(f"b.vs {slow}f")
+            else:
+                g.emit(f"cmp {R}, {w(R)}, {'sxtw' if to == 'w' else 'uxtw'}",
+                       f"b.ne {slow}f")
+                if to == "wu":
+                    g.emit(f"sxtw {R}, {WR}")
+        g.fp_end(slow, f"fcvt_{to}_{fmt}", ["s1"], rm)
+    return body
+
+
+def exact(fmt, frm):
+    """ Whether the conversion from frm to fmt is always exact. """
+    return fmt == "d" and frm in ("w", "wu", "s")
+
+
+def from_int_body(fmt, frm, rm):
+    def body(g):
+        f, bits = FORMATS[fmt]
+        slow, _ = g._labels()
+        src = B if frm.startswith("l") else w(B)
+        g.read_env(B, "s1", 64 if frm.startswith("l") else 32)
+        if rm:
+            g.fp_status(slow, rm, not exact(fmt, frm))
+        g.emit(f"{'u' if frm.endswith('u') else 's'}cvtf {f}0, {src}",
+               f"fmov {R if bits == 64 else WR}, {f}0")
+        g.box(fmt)
+        if rm:
+            g.fp_end(slow, f"fcvt_{fmt}_{frm}", ["s1"], rm)
+        else:
+            g.write_env(R, "d")
+    return body
+
+
+def fp_convert_body(fmt, rm):
+    """ FCVT.S.D, or FCVT.D.S, which is exact. """
+    def body(g):
+        frm = {"s": "d", "d": "s"}[fmt]
+        slow = g.fp_load(frm, "s1")
+        if rm or fmt == "s":
+            g.fp_status(slow, rm, fmt == "s")
+        if fmt == "d":
+            g.emit("fcmp s0, s0", f"b.vs {slow}f", "fcvt d0, s0",
+                   f"fmov {R}, d0")
+        else:
+            # A zero is exact only if it was one.
+            g.emit("fcvt s2, d0")
+            g.fp_result(slow, fmt, ["d0"])
+        g.fp_end(slow, f"fcvt_{fmt}_{frm}", ["s1"], rm)
+    return body
+
+
 class RISCV(rcg.Target):
-    files = ("int", "mem")
+    files = ("int", "mem", "fp")
     # imm is any 64 bits, and ofs the displacement of a load or a store.
-    word_names = ("d", "s1", "s2", "ofs", "imm", "flags", "cs_base",
+    word_names = ("d", "s1", "s2", "s3", "ofs", "imm", "flags", "cs_base",
                   *rcg.LOOKUP_WORDS)
-    narrow = ("d", "s1", "s2", "ofs")
+    narrow = ("d", "s1", "s2", "s3", "ofs")
     body_class = RISCVBody
     operands = {
         "pc": "offsetof(CPURISCVState, pc)",
+        # frm, in the low byte, and in the high half fp_status with the flags
+        # first
+        "fp_state": "offsetof(CPURISCVState, frm)",
+        "fp_inexact": "32 + __builtin_ctz(float_flag_inexact)",
         **rcg.LOOKUP_OPERANDS,
     }
+    assumptions = (
+        "float_flag_inexact >= 1 << 16",
+        "sizeof_field(CPURISCVState, frm) != 1",
+        "offsetof(CPURISCVState, frm) % 8",
+        "offsetof(CPURISCVState, fp_status) != "
+        "offsetof(CPURISCVState, frm) + 4",
+    )
+
     def __init__(self):
         super().__init__()
         self.harness = rcg.TctiHarness("addi_env_goto_tb")
@@ -301,6 +588,7 @@ class RISCV(rcg.Target):
         yield Insn("lookup", state, lookup_body)
 
         yield from self.memory_gadgets()
+        yield from self.fp_gadgets()
 
     def memory_gadgets(self):
         def forms(name, words, body, width, **kw):
@@ -321,6 +609,39 @@ class RISCV(rcg.Target):
             yield from forms(name, ["s2", "s1", "ofs", "oi", "tlb"],
                              functools.partial(store_body, width), width,
                              stores=True)
+
+    def fp_gadgets(self):
+        def insn(name, count, body):
+            return Insn(name, ["d", "s1", "s2", "s3"][:count + 1], body,
+                        file="fp")
+
+        for fmt in FORMATS:
+            for op, (_, count, _) in ARITH.items():
+                for rm in ("rne", "dyn"):
+                    yield insn(f"{op}_{fmt}_{rm}", count,
+                               arith_body(op, fmt, rm))
+            for op in COMPARE:
+                yield insn(f"{op}_{fmt}", 2, compare_body(op, fmt))
+            for op in MINMAX:
+                yield insn(f"{op}_{fmt}", 2, minmax_body(op, fmt))
+            for op in SIGNS:
+                yield insn(f"{op}_{fmt}", 2, sign_body(op, fmt))
+            for to in TO_INT:
+                for rm in ROUNDING:
+                    yield insn(f"fcvt_{to}_{fmt}_{rm}", 1,
+                               to_int_body(to, fmt, rm))
+                # One that is exact does not round, but an frm that is not
+                # valid makes it illegal.
+                for rm in (None if exact(fmt, to) else "rne", "dyn"):
+                    yield insn(f"fcvt_{fmt}_{to}_{rm or 'any'}", 1,
+                               from_int_body(fmt, to, rm))
+        for op, line in SIGNS_ONE.items():
+            yield insn(op, 1, sign_one_body(line))
+        for fmt, rms in ("s", ("rne", "dyn")), ("d", (None, "dyn")):
+            frm = {"s": "d", "d": "s"}[fmt]
+            for rm in rms:
+                yield insn(f"fcvt_{fmt}_{frm}_{rm or 'any'}", 1,
+                           fp_convert_body(fmt, rm))
 
     def file(self, spec):
         return spec.file
