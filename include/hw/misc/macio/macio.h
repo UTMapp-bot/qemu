@@ -123,6 +123,11 @@ struct MacIOState {
     uint64_t frequency;
 };
 
+/* What all of them have, for the subclasses to call */
+bool macio_common_realize(PCIDevice *d, Error **errp);
+/* The timer of the New World ones */
+void macio_add_timer(MacIOState *s);
+
 #define TYPE_OLDWORLD_MACIO "macio-oldworld"
 OBJECT_DECLARE_SIMPLE_TYPE(OldWorldMacIOState, OLDWORLD_MACIO)
 

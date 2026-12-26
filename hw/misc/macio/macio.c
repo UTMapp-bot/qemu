@@ -90,7 +90,7 @@ static void macio_bar_setup(MacIOState *s)
     macio_escc_legacy_setup(s);
 }
 
-static bool macio_common_realize(PCIDevice *d, Error **errp)
+bool macio_common_realize(PCIDevice *d, Error **errp)
 {
     MacIOState *s = MACIO(d);
     SysBusDevice *sbd;
@@ -100,13 +100,6 @@ static bool macio_common_realize(PCIDevice *d, Error **errp)
     }
     sbd = SYS_BUS_DEVICE(&s->dbdma);
     memory_region_add_subregion(&s->bar, 0x08000,
-                                sysbus_mmio_get_region(sbd, 0));
-
-    if (!qdev_realize(DEVICE(&s->screamer), BUS(&s->macio_bus), errp)) {
-        return false;
-    }
-    sbd = SYS_BUS_DEVICE(&s->screamer);
-    memory_region_add_subregion(&s->bar, 0x14000,
                                 sysbus_mmio_get_region(sbd, 0));
 
     qdev_prop_set_uint32(DEVICE(&s->escc), "disabled", 0);
@@ -120,6 +113,18 @@ static bool macio_common_realize(PCIDevice *d, Error **errp)
     macio_bar_setup(s);
     pci_register_bar(d, 0, PCI_BASE_ADDRESS_SPACE_MEMORY, &s->bar);
 
+    return true;
+}
+
+static bool macio_realize_screamer(MacIOState *s, Error **errp)
+{
+    SysBusDevice *sbd = SYS_BUS_DEVICE(&s->screamer);
+
+    if (!qdev_realize(DEVICE(&s->screamer), BUS(&s->macio_bus), errp)) {
+        return false;
+    }
+    memory_region_add_subregion(&s->bar, 0x14000,
+                                sysbus_mmio_get_region(sbd, 0));
     return true;
 }
 
@@ -149,7 +154,7 @@ static void macio_oldworld_realize(PCIDevice *d, Error **errp)
     DeviceState *pic_dev = DEVICE(&os->pic);
     SysBusDevice *sbd;
 
-    if (!macio_common_realize(d, errp)) {
+    if (!macio_common_realize(d, errp) || !macio_realize_screamer(s, errp)) {
         return;
     }
 
@@ -233,6 +238,7 @@ static void macio_oldworld_init(Object *obj)
     qdev_prop_set_uint32(dev, "size", MACIO_NVRAM_SIZE);
     qdev_prop_set_uint32(dev, "it_shift", 4);
 
+    object_initialize_child(obj, "screamer", &s->screamer, TYPE_SCREAMER);
     qdev_prop_set_bit(DEVICE(&s->screamer), "byte-swap", true);
 
     for (i = 0; i < 2; i++) {
@@ -274,15 +280,23 @@ static const MemoryRegionOps timer_ops = {
     .endianness = DEVICE_LITTLE_ENDIAN,
 };
 
+void macio_add_timer(MacIOState *s)
+{
+    MemoryRegion *timer_memory = g_new(MemoryRegion, 1);
+
+    memory_region_init_io(timer_memory, OBJECT(s), &timer_ops, NULL, "timer",
+                          0x1000);
+    memory_region_add_subregion(&s->bar, 0x15000, timer_memory);
+}
+
 static void macio_newworld_realize(PCIDevice *d, Error **errp)
 {
     MacIOState *s = MACIO(d);
     NewWorldMacIOState *ns = NEWWORLD_MACIO(d);
     DeviceState *pic_dev = DEVICE(&ns->pic);
     SysBusDevice *sbd;
-    MemoryRegion *timer_memory = NULL;
 
-    if (!macio_common_realize(d, errp)) {
+    if (!macio_common_realize(d, errp) || !macio_realize_screamer(s, errp)) {
         return;
     }
 
@@ -312,11 +326,7 @@ static void macio_newworld_realize(PCIDevice *d, Error **errp)
         return;
     }
 
-    /* Timer */
-    timer_memory = g_new(MemoryRegion, 1);
-    memory_region_init_io(timer_memory, OBJECT(s), &timer_ops, NULL, "timer",
-                          0x1000);
-    memory_region_add_subregion(&s->bar, 0x15000, timer_memory);
+    macio_add_timer(s);
 
     if (ns->has_pmu) {
         /* GPIOs */
@@ -378,6 +388,8 @@ static void macio_newworld_init(Object *obj)
 
     object_initialize_child(obj, "gpio", &ns->gpio, TYPE_MACIO_GPIO);
 
+    object_initialize_child(obj, "screamer", &s->screamer, TYPE_SCREAMER);
+
     for (i = 0; i < 2; i++) {
         macio_init_ide(s, &ns->ide[i], i);
     }
@@ -395,8 +407,6 @@ static void macio_instance_init(Object *obj)
     object_initialize_child(obj, "dbdma", &s->dbdma, TYPE_MAC_DBDMA);
 
     object_initialize_child(obj, "escc", &s->escc, TYPE_ESCC);
-
-    object_initialize_child(obj, "screamer", &s->screamer, TYPE_SCREAMER);
 }
 
 static const VMStateDescription vmstate_macio_oldworld = {
