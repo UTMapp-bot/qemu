@@ -20,12 +20,15 @@
 #include "qemu/osdep.h"
 #include "qemu/units.h"
 #include "cpu.h"
+#include "exec/cputlb.h"
 #include "exec/page-protection.h"
 #include "exec/target_page.h"
 #include "qemu/error-report.h"
 #include "qemu/qemu-print.h"
+#include "qemu/xxhash.h"
 #include "system/hw_accel.h"
 #include "system/memory.h"
+#include "system/tcg.h"
 #include "kvm_ppc.h"
 #include "mmu-hash64.h"
 #include "exec/log.h"
@@ -83,6 +86,172 @@ static ppc_slb_t *slb_lookup(PowerPCCPU *cpu, target_ulong eaddr)
     return NULL;
 }
 
+/*
+ * The TLB of a 970 is tagged with VSIDs, and an OS may change the SLB each time
+ * it enters or leaves the kernel, switches to another process or needs a window
+ * into one. QEMU's TLB is not tagged, so keep one for each of the last few
+ * contents of the SLB, see tlb_switch_context(). A content has a number as its
+ * key; which entry of the SLB a segment is in does not matter.
+ *
+ * This is only for the 970: other CPUs flush for each invalidation.
+ */
+#define NB_SLB_SETS 8       /* the TLB in use and those set aside */
+
+typedef struct SLBSet {
+    uint64_t key;           /* 0 if there is no TLB for it */
+    uint64_t used;
+    uint64_t hash;
+    int nb;
+    struct {
+        uint64_t esid, vsid;
+    } e[MAX_SLB_ENTRIES];
+} SLBSet;
+
+typedef struct PPCHash64SLBSets {
+    uint64_t time;
+    /* What the TLB in use is for, and whether it has other translations, too */
+    int active;
+    bool mixed;
+    SLBSet set[NB_SLB_SETS];
+} PPCHash64SLBSets;
+
+/* An SLB entry has changed: a new TLB is due at the next synchronizing event */
+static void slb_changed(CPUPPCState *env, uint32_t flush)
+{
+    if (tcg_enabled() && env->mmu_model == POWERPC_MMU_64B) {
+        flush = TLB_NEED_SR_SWITCH;
+    }
+    env->tlb_need_flush |= flush;
+}
+
+#ifdef CONFIG_TCG
+static void slb_get_set(PowerPCCPU *cpu, SLBSet *set)
+{
+    set->nb = 0;
+    set->hash = 0;
+    for (int i = 0; i < cpu->hash64_opts->slb_size; i++) {
+        ppc_slb_t *slb = &cpu->env.slb[i];
+
+        if (slb->esid & SLB_ESID_V) {
+            set->e[set->nb].esid = slb->esid;
+            set->e[set->nb].vsid = slb->vsid;
+            /* The sum does not depend on the order */
+            set->hash += qemu_xxhash4(slb->esid, slb->vsid);
+            set->nb++;
+        }
+    }
+}
+
+static bool slb_set_has(const SLBSet *set, int hint, uint64_t esid,
+                        uint64_t vsid)
+{
+    if (hint < set->nb && set->e[hint].esid == esid &&
+        set->e[hint].vsid == vsid) {
+        return true;
+    }
+    for (int i = 0; i < set->nb; i++) {
+        if (set->e[i].esid == esid && set->e[i].vsid == vsid) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool slb_set_is_subset(const SLBSet *a, const SLBSet *b)
+{
+    for (int i = 0; i < a->nb; i++) {
+        if (!slb_set_has(b, i, a->e[i].esid, a->e[i].vsid)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+static void slb_set_assign(PPCHash64SLBSets *s, SLBSet *set, const SLBSet *slb)
+{
+    set->hash = slb->hash;
+    set->nb = slb->nb;
+    memcpy(set->e, slb->e, sizeof(slb->e[0]) * slb->nb);
+}
+
+void ppc_hash64_switch_slb(PowerPCCPU *cpu)
+{
+    PPCHash64SLBSets *s = cpu->slb_sets;
+    SLBSet *old = &s->set[s->active], *new = NULL, *victim = NULL;
+    SLBSet slb;
+
+    slb_get_set(cpu, &slb);
+    for (int i = 0; i < NB_SLB_SETS; i++) {
+        SLBSet *set = &s->set[i];
+
+        if (set == old && s->mixed) {
+            continue;
+        }
+        if (set->key && set->hash == slb.hash && set->nb == slb.nb &&
+            slb_set_is_subset(set, &slb)) {
+            new = set;
+            break;
+        }
+        if (set != old && (!victim || set->used < victim->used)) {
+            victim = set;
+        }
+    }
+    if (!new && !s->mixed && slb_set_is_subset(old, &slb)) {
+        /* There are only new entries, so all in this TLB is still right */
+        slb_set_assign(s, old, &slb);
+        new = old;
+    }
+    if (!new) {
+        new = victim;
+        new->key = ++s->time;
+        slb_set_assign(s, new, &slb);
+    }
+    if (new != old) {
+        tlb_switch_context(CPU(cpu), PPC_TRANSLATED_MMUIDX_BITS,
+                           s->mixed ? NULL : &old->key, &new->key,
+                           sizeof(new->key));
+        if (s->mixed) {
+            old->key = 0;
+            old->used = 0;
+        }
+        s->active = new - s->set;
+        s->mixed = false;
+    }
+    new->used = ++s->time;
+}
+
+/* All TLBs are empty now */
+void ppc_hash64_slb_flushed(PowerPCCPU *cpu)
+{
+    PPCHash64SLBSets *s = cpu->slb_sets;
+    SLBSet *set = &s->set[s->active], slb;
+
+    for (int i = 0; i < NB_SLB_SETS; i++) {
+        s->set[i].key = 0;
+        s->set[i].used = 0;
+    }
+    slb_get_set(cpu, &slb);
+    slb_set_assign(s, set, &slb);
+    set->key = ++s->time;
+    set->used = s->time;
+    s->mixed = false;
+}
+
+/*
+ * Until the switch, new translations get into the old TLB. If one is made with
+ * a new entry of the SLB, this TLB is of no use later.
+ */
+void ppc_hash64_slb_fill(PowerPCCPU *cpu, vaddr eaddr)
+{
+    PPCHash64SLBSets *s = cpu->slb_sets;
+    ppc_slb_t *slb = slb_lookup(cpu, eaddr);
+
+    if (slb && !slb_set_has(&s->set[s->active], 0, slb->esid, slb->vsid)) {
+        s->mixed = true;
+    }
+}
+#endif /* CONFIG_TCG */
+
 void dump_slb(PowerPCCPU *cpu)
 {
     CPUPPCState *env = &cpu->env;
@@ -131,7 +300,7 @@ void HELPER(SLBIA)(CPUPPCState *env, uint32_t ih)
      * invalidated.
      */
 
-    env->tlb_need_flush |= TLB_NEED_LOCAL_FLUSH;
+    slb_changed(env, TLB_NEED_LOCAL_FLUSH);
 
     starting_entry = 1; /* default for IH=0,1,2,6 */
 
@@ -222,8 +391,11 @@ static void __helper_slbie(CPUPPCState *env, target_ulong addr,
          *      and we still don't have a tlb_flush_mask(env, n, mask)
          *      in QEMU, we just invalidate all TLBs
          */
-        env->tlb_need_flush |=
-            (global == false ? TLB_NEED_LOCAL_FLUSH : TLB_NEED_GLOBAL_FLUSH);
+        if (global) {
+            env->tlb_need_flush |= TLB_NEED_GLOBAL_FLUSH;
+        } else {
+            slb_changed(env, TLB_NEED_LOCAL_FLUSH);
+        }
     }
 }
 
@@ -279,6 +451,9 @@ int ppc_store_slb(PowerPCCPU *cpu, target_ulong slot,
         return -1;
     }
 
+    if (slb->esid != esid || slb->vsid != vsid) {
+        slb_changed(env, 0);
+    }
     slb->esid = esid;
     slb->vsid = vsid;
     slb->sps = sps;
@@ -1259,11 +1434,15 @@ void ppc_hash64_init(PowerPCCPU *cpu)
     }
 
     cpu->hash64_opts = g_memdup2(pcc->hash64_opts, sizeof(*cpu->hash64_opts));
+    if (env->mmu_model == POWERPC_MMU_64B) {
+        cpu->slb_sets = g_new0(PPCHash64SLBSets, 1);
+    }
 }
 
 void ppc_hash64_finalize(PowerPCCPU *cpu)
 {
     g_free(cpu->hash64_opts);
+    g_free(cpu->slb_sets);
 }
 
 const PPCHash64Options ppc_hash64_opts_basic = {

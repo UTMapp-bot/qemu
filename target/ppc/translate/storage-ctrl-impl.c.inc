@@ -193,6 +193,10 @@ static bool do_tlbie(DisasContext *ctx, arg_X_tlbie *a, bool local)
     gen_priv_exception(ctx, POWERPC_EXCP_PRIV_OPC);
     return true;
 #else
+#if defined(TARGET_PPC64)
+    /* The bit is a part of RS since Power ISA 2.06 */
+    bool large = a->rs & 1;
+#endif
     TCGv_i32 t1;
     int rb;
 
@@ -226,6 +230,15 @@ static bool do_tlbie(DisasContext *ctx, arg_X_tlbie *a, bool local)
         }
     }
 
+#if defined(TARGET_PPC64)
+    if (ctx->tlbie_pages && !ctx->hash32 && (large || local)) {
+        /* What names a page of 4 KiB on all CPUs is done below */
+        gen_helper_tlbie_970(tcg_env, cpu_gpr[rb],
+                             tcg_constant_i32(local), tcg_constant_i32(large));
+        return true;
+    }
+#endif
+
     if (!local && NARROW_MODE(ctx)) {
         TCGv t0 = tcg_temp_new();
         tcg_gen_ext32u_tl(t0, cpu_gpr[rb]);
@@ -256,8 +269,8 @@ static bool do_tlbie(DisasContext *ctx, arg_X_tlbie *a, bool local)
         gen_helper_tlbie(tcg_env, cpu_gpr[rb]);
     }
 
-    /* The helper sees to the other CPUs for the 32-bit hash MMU. */
-    if (local || ctx->hash32) {
+    /* The helper sees to the other CPUs for these MMUs. */
+    if (local || ctx->tlbie_pages) {
         return true;
     }
 
