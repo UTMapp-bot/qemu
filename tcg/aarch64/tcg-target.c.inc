@@ -565,10 +565,16 @@ typedef enum {
     Ifp_rr_FSQRT       = 0x1e21c000,
     Ifp_rr_FCVT_DS     = 0x1e22c000,    /* single to double */
     Ifp_rr_FCVT_SD     = 0x1e624000,    /* double to single */
+    Ifp_rr_FRINTN      = 0x1e244000,
+    Ifp_rr_FRINTP      = 0x1e24c000,
+    Ifp_rr_FRINTM      = 0x1e254000,
+    Ifp_rr_FRINTZ      = 0x1e25c000,
     Ifp_rrr_FMUL       = 0x1e200800,
     Ifp_rrr_FDIV       = 0x1e201800,
     Ifp_rrr_FADD       = 0x1e202800,
     Ifp_rrr_FSUB       = 0x1e203800,
+    Ifp_rrr_FMAX       = 0x1e204800,
+    Ifp_rrr_FMIN       = 0x1e205800,
     Ifp_rrrr_FMADD     = 0x1f000000,
     Ifp_rrrr_FNMSUB    = 0x1f208000,
 
@@ -621,6 +627,11 @@ typedef enum {
     Irrr_e_USHL       = 0x7e204400,
     Irrr_e_SUB        = 0x7e208400,
     Irrr_e_CMEQ       = 0x7e208c00,
+    /* ... with the element size, 32 or 64 bits, in bit 22 */
+    Irrr_e_FCMEQ      = 0x5e20e400,
+    Irrr_e_FCMGE      = 0x7e20e400,
+    Irrr_e_FCMGT      = 0x7ea0e400,
+    Irrr_e_FACGT      = 0x7ea0ec00,
 
     /* AdvSIMD scalar two-reg misc */
     Isimd_rr_CMGT0    = 0x5e208800,
@@ -678,6 +689,12 @@ typedef enum {
     Iqrrr_e_FSUB      = 0x0ea0d400,
     Iqrrr_e_FMUL      = 0x2e20dc00,
     Iqrrr_e_FDIV      = 0x2e20fc00,
+    Iqrrr_e_FMAX      = 0x0e20f400,
+    Iqrrr_e_FMIN      = 0x0ea0f400,
+    Iqrrr_e_FCMEQ     = 0x0e20e400,
+    Iqrrr_e_FCMGE     = 0x2e20e400,
+    Iqrrr_e_FCMGT     = 0x2ea0e400,
+    Iqrrr_e_FACGT     = 0x2ea0ec00,
 
     /* AdvSIMD two-reg misc.  */
     Iqrr_e_CMGT0      = 0x0e208800,
@@ -695,6 +712,11 @@ typedef enum {
     Iqrr_e_FNEG       = 0x2ea0f800,
     Iqrr_e_FCVTZU     = 0x2ea1b800,
     Iqrr_e_FSQRT      = 0x2ea1f800,
+    Iqrr_e_FRINTN     = 0x0e218800,
+    Iqrr_e_FRINTM     = 0x0e219800,
+    Iqrr_e_FRINTP     = 0x0ea18800,
+    Iqrr_e_FRINTZ     = 0x0ea19800,
+
     /* AdvSIMD across lanes.  */
     Iqrr_e_UMINV      = 0x2e31a800,
 
@@ -3161,6 +3183,10 @@ static void tcg_out_fp1_vec(TCGContext *s, TCGFpOp1 op, bool is_scalar,
         [TCG_FP_TO_UINT] = { Isimd_rr_FCVTZU, Iqrr_e_FCVTZU },
         [TCG_FP_FROM_SINT] = { Isimd_rr_SCVTF, Iqrr_e_SCVTF },
         [TCG_FP_FROM_UINT] = { Isimd_rr_UCVTF, Iqrr_e_UCVTF },
+        [TCG_FP_ROUND_NEAREST] = { Ifp_rr_FRINTN, Iqrr_e_FRINTN },
+        [TCG_FP_ROUND_ZERO] = { Ifp_rr_FRINTZ, Iqrr_e_FRINTZ },
+        [TCG_FP_ROUND_UP] = { Ifp_rr_FRINTP, Iqrr_e_FRINTP },
+        [TCG_FP_ROUND_DOWN] = { Ifp_rr_FRINTM, Iqrr_e_FRINTM },
     };
 
     switch (op) {
@@ -3192,6 +3218,12 @@ static void tcg_out_fp2_vec(TCGContext *s, TCGFpOp2 op, bool is_scalar,
         [TCG_FP_SUB] = { Ifp_rrr_FSUB, Iqrrr_e_FSUB },
         [TCG_FP_MUL] = { Ifp_rrr_FMUL, Iqrrr_e_FMUL },
         [TCG_FP_DIV] = { Ifp_rrr_FDIV, Iqrrr_e_FDIV },
+        [TCG_FP_MAX] = { Ifp_rrr_FMAX, Iqrrr_e_FMAX },
+        [TCG_FP_MIN] = { Ifp_rrr_FMIN, Iqrrr_e_FMIN },
+        [TCG_FP_CMP_EQ] = { Irrr_e_FCMEQ, Iqrrr_e_FCMEQ },
+        [TCG_FP_CMP_GE] = { Irrr_e_FCMGE, Iqrrr_e_FCMGE },
+        [TCG_FP_CMP_GT] = { Irrr_e_FCMGT, Iqrrr_e_FCMGT },
+        [TCG_FP_CMP_ABS_GT] = { Irrr_e_FACGT, Iqrrr_e_FACGT },
     };
 
     if (is_scalar) {
