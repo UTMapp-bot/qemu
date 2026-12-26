@@ -107,4 +107,11 @@ QEMU_BUILD_BUG_ON(offsetof(TranslationBlock, cflags) !=
                   offsetof(TranslationBlock, flags) + 4);
 QEMU_BUILD_BUG_ON(sizeof_field(TranslationBlock, cs_base) != 8);
 
+/*
+ * The symbol of an RCG gadget: two targets may have one of the same name, and
+ * a program with both in it must link.
+ */
+#define RCG_SYMBOL(NAME) \
+    asm(stringify(TARGET_ARCH_PREFIX) "_rcg_gadget_" NAME)
+
 #endif /* TCTI_GADGET_DEFS_H */
