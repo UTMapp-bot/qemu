@@ -23,6 +23,7 @@
 #include "exec/translation-block.h"
 #include "exec/target_page.h"
 #include "tcg/tcg-op.h"
+#include "tcg/lookup-key.h"
 #include "qemu/log.h"
 #include "qemu/qemu-print.h"
 #include "exec/translator.h"
@@ -95,6 +96,14 @@ void m68k_tcg_init(void)
 
     NULL_QREG = tcg_global_mem_new(tcg_env, -4, "NULL");
     store_dummy = tcg_global_mem_new(tcg_env, -8, "NULL");
+
+    /* m68k_get_tb_cpu_state(), for a back end's lookup */
+    tcg_lookup_key.flags_ofs = offsetof(CPUM68KState, hflags);
+    tcg_lookup_key.extra_ofs = offsetof(CPUM68KState, hflags);
+    tcg_lookup_key.zero_ofs = offsetof(CPUM68KState, hflags);
+    tcg_lookup_key.cs_base_ofs = offsetof(CPUM68KState, hflags);
+    tcg_lookup_key.pc_ofs = offsetof(CPUM68KState, pc);
+    tcg_lookup_key.pc32 = true;
 }
 
 /* internal defines */

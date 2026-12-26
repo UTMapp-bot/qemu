@@ -151,6 +151,9 @@ typedef struct CPUArchState {
     int pending_vector;
     int pending_level;
 
+    /* What m68k_get_tb_cpu_state() has for flags: see m68k_update_hflags(). */
+    uint32_t hflags;
+
     /* Fields up to this point are cleared by a CPU reset */
     struct {} end_reset_fields;
 
@@ -200,6 +203,7 @@ void m68k_translate_code(CPUState *cs, TranslationBlock *tb,
 void m68k_cpu_init_gdb(M68kCPU *cpu);
 uint32_t cpu_m68k_get_ccr(CPUM68KState *env);
 void cpu_m68k_set_ccr(CPUM68KState *env, uint32_t);
+void m68k_update_hflags(CPUM68KState *env);
 void cpu_m68k_set_sr(CPUM68KState *env, uint32_t);
 void cpu_m68k_restore_fp_status(CPUM68KState *env);
 void cpu_m68k_set_fpcr(CPUM68KState *env, uint32_t val);

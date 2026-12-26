@@ -176,10 +176,12 @@ void HELPER(m68k_movec_to)(CPUM68KState *env, uint32_t reg, uint32_t val)
     /* MC680[12346]0 */
     case M68K_CR_SFC:
         env->sfc = val & 7;
+        m68k_update_hflags(env);
         return;
     /* MC680[12346]0 */
     case M68K_CR_DFC:
         env->dfc = val & 7;
+        m68k_update_hflags(env);
         return;
     /* MC680[12346]0 */
     case M68K_CR_VBR:
@@ -431,6 +433,7 @@ void HELPER(set_macsr)(CPUM68KState *env, uint32_t val)
         }
     }
     env->macsr = val;
+    m68k_update_hflags(env);
 }
 
 void m68k_switch_sp(CPUM68KState *env)
@@ -1065,6 +1068,7 @@ uint32_t HELPER(sats)(uint32_t val, uint32_t v)
 void cpu_m68k_set_sr(CPUM68KState *env, uint32_t sr)
 {
     env->sr = sr & 0xffe0;
+    m68k_update_hflags(env);
     cpu_m68k_set_ccr(env, sr);
     m68k_switch_sp(env);
 }
