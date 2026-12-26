@@ -51,12 +51,7 @@ enum { SSE_HOST_ADD, SSE_HOST_SUB, SSE_HOST_MUL, SSE_HOST_DIV };
 enum { SSE_HOST_PACKSSWB, SSE_HOST_PACKUSWB, SSE_HOST_PACKSSDW,
        SSE_HOST_PACKUSDW };
 
-/*
- * Under TCTI a helper is a large part of what an SSE instruction costs. Native
- * code gets the same results from softfloat's own use of the host FPU.
- */
-#if defined(__aarch64__) && !HOST_BIG_ENDIAN && \
-    defined(CONFIG_TCG_THREADED_INTERPRETER)
+#if defined(__aarch64__) && !HOST_BIG_ENDIAN
 #include <arm_neon.h>
 
 #define FPSR_IOC (1 << 0)
@@ -1431,6 +1426,21 @@ static inline bool sse_host_pmovx(void *d, const void *s, int bytes,
     }
     return true;
 }
+
+#ifndef CONFIG_TCG_THREADED_INTERPRETER
+/*
+ * For arithmetic with single numbers softfloat is faster in native code. It uses
+ * the host's FPU as well, but has less to check first.
+ */
+#define sse_host_ss(...) false
+#define sse_host_sd(...) false
+#define sse_host_minmax_ss(...) false
+#define sse_host_minmax_sd(...) false
+#define sse_host_plain_s(...) false
+#define sse_host_plain_d(...) false
+#define sse_host_fma_ss(...) false
+#define sse_host_fma_sd(...) false
+#endif
 
 #else
 
