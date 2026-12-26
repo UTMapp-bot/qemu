@@ -521,6 +521,7 @@ static inline void gen_ext(TCGv res, TCGv val, int opsize, int sign)
 
 static void gen_flush_flags(DisasContext *s)
 {
+    bool synced = false;
     TCGv t0, t1;
 
     switch (s->cc_op) {
@@ -578,18 +579,19 @@ static void gen_flush_flags(DisasContext *s)
         break;
 
     case CC_OP_DYNAMIC:
+        /* This also assigns to env->cc_op. */
         gen_helper_flush_flags(tcg_env, QREG_CC_OP);
-        s->cc_op_synced = 1;
+        synced = true;
         break;
 
     default:
         gen_helper_flush_flags(tcg_env, tcg_constant_i32(s->cc_op));
-        s->cc_op_synced = 1;
+        synced = true;
         break;
     }
 
-    /* Note that flush_flags also assigned to env->cc_op.  */
     s->cc_op = CC_OP_FLAGS;
+    s->cc_op_synced = synced;
 }
 
 static inline TCGv gen_extend(DisasContext *s, TCGv val, int opsize, int sign)
