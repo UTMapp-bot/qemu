@@ -741,6 +741,17 @@ static uint64_t riscv_ctr_get_control(CPURISCVState *env,
 }
 
 /*
+ * Whether a jump that does not leave the current mode may be recorded. If not,
+ * riscv_ctr_add_entry() has nothing to do for one.
+ */
+bool riscv_ctr_enabled(CPURISCVState *env)
+{
+    return (riscv_cpu_cfg(env)->ext_smctr || riscv_cpu_cfg(env)->ext_ssctr) &&
+           (riscv_ctr_get_control(env, env->priv, env->virt_enabled) &
+            riscv_ctr_priv_to_mask(env->priv, env->virt_enabled));
+}
+
+/*
  * This function assumes that src privilege and target privilege are not same
  * and src privilege is less than target privilege. This includes the virtual
  * state as well.
