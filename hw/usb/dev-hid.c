@@ -545,6 +545,25 @@ static const uint8_t qemu_tablet_hid_hwheel[] = {
     0x81, 0x06,		/*     Input (Data, Variable, Relative) */
 };
 
+/*
+ * For tip-pressure, the last one. Mac OS X takes a part of the range of the
+ * pressure off at its ends, in a way that depends on the version. There is
+ * nothing to take from a range of 0 to 1.
+ */
+static const uint8_t qemu_tablet_hid_pen[] = {
+    0x05, 0x0d,		/*     Usage Page (Digitizer) */
+    0x09, 0x32,		/*     Usage (In Range) */
+    0x09, 0x30,		/*     Usage (Tip Pressure) */
+    0x15, 0x00,		/*     Logical Minimum (0) */
+    0x25, 0x01,		/*     Logical Maximum (1) */
+    0x75, 0x01,		/*     Report Size (1) */
+    0x95, 0x02,		/*     Report Count (2) */
+    0x81, 0x02,		/*     Input (Data, Variable, Absolute) */
+    0x75, 0x06,		/*     Report Size (6) */
+    0x95, 0x01,		/*     Report Count (1) */
+    0x81, 0x01,		/*     Input (Constant) */
+};
+
 static const uint8_t qemu_keyboard_hid_report_descriptor[] = {
     0x05, 0x01,		/* Usage Page (Generic Desktop) */
     0x09, 0x06,		/* Usage (Keyboard) */
@@ -761,12 +780,18 @@ static void usb_tablet_init_desc(USBTabletDesc *d, const HIDState *hs)
     size_t len = sizeof(qemu_tablet_hid_report_descriptor) - 2;
 
     QEMU_BUILD_BUG_ON(sizeof(qemu_tablet_hid_report_descriptor) +
-                      sizeof(qemu_tablet_hid_hwheel) > sizeof(d->report));
+                      sizeof(qemu_tablet_hid_hwheel) +
+                      sizeof(qemu_tablet_hid_pen) > sizeof(d->report));
     memcpy(d->report, qemu_tablet_hid_report_descriptor, len);
     if (hs->has_hwheel) {
         memcpy(d->report + len, qemu_tablet_hid_hwheel,
                sizeof(qemu_tablet_hid_hwheel));
         len += sizeof(qemu_tablet_hid_hwheel);
+    }
+    if (hs->has_pen) {
+        memcpy(d->report + len, qemu_tablet_hid_pen,
+               sizeof(qemu_tablet_hid_pen));
+        len += sizeof(qemu_tablet_hid_pen);
     }
     d->report[len++] = 0xc0;    /* End Collection */
     d->report[len++] = 0xc0;    /* End Collection */
@@ -801,7 +826,7 @@ static void usb_tablet_realize(USBDevice *dev, Error **errp)
         error_setg(errp, "abs-inset must be between 0 and 50");
         return;
     }
-    if (us->hid.has_hwheel) {
+    if (us->hid.has_hwheel || us->hid.has_pen) {
         usb_tablet_init_desc(&us->tablet_desc, &us->hid);
         usb_hid_initfn(dev, HID_TABLET, &us->tablet_desc.usb1,
                        &us->tablet_desc.usb2, errp);
@@ -878,6 +903,7 @@ static const Property usb_tablet_properties[] = {
         DEFINE_PROP_UINT32("head", USBHIDState, head, 0),
         DEFINE_PROP_UINT8("abs-inset", USBHIDState, hid.abs_inset, 0),
         DEFINE_PROP_BOOL("extra-controls", USBHIDState, hid.has_hwheel, false),
+        DEFINE_PROP_BOOL("tip-pressure", USBHIDState, hid.has_pen, false),
 };
 
 static void usb_tablet_class_initfn(ObjectClass *klass, const void *data)
