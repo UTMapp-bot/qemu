@@ -1001,6 +1001,14 @@ int hvf_arch_get_registers(CPUState *cpu)
                                   &val);
         assert_hvf_ok(ret);
 
+        if (hvf_id == HV_SYS_REG_AFSR0_EL1 || hvf_id == HV_SYS_REG_AFSR1_EL1) {
+            /*
+             * These are constants for QEMU, but the framework leaves a value of
+             * its own there when a guest of the guest has run.
+             */
+            val = 0;
+        }
+
         arm_cpu->cpreg_values[i] = val;
     }
     if (cpu_isar_feature(aa64_sme, arm_cpu)) {
