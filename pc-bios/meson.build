@@ -2,6 +2,7 @@ roms = []
 if unpack_edk2_blobs
   fds = [
     'edk2-aarch64-code.fd',
+    'edk2-aarch64-el2-code.fd',
     'edk2-aarch64-secure-code.fd',
     'edk2-aarch64-vars.fd',
     'edk2-arm-code.fd',

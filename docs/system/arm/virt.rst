@@ -116,6 +116,19 @@ virtualization
   Set ``on``/``off`` to enable/disable emulating a guest CPU which implements the
   Arm Virtualization Extensions. The default is ``off``.
 
+  With Hypervisor.framework on macOS this needs macOS 15, an M3 or later, and
+  ``-accel hvf,kernel-irqchip=on``. Two things are different there:
+
+  - The EL1 virtual timer never expires for code that runs at EL2. Linux does
+    not use it there, but ``edk2-aarch64-code.fd`` does and hangs. Use
+    ``edk2-aarch64-el2-code.fd`` instead, which has the physical timer.
+  - Whenever memory is taken away from the guest, QEMU stops its CPUs for a
+    moment and discards what the framework has cached for guests of the guest.
+    Those are slower for a moment then. Avoid displays with their own memory,
+    like ``bochs-display`` or ``VGA``, in such guests: with them this happens
+    each time the picture has changed. If it fails, the guest is stopped with
+    an error and has to be started again.
+
 mte
   Set ``on``/``off`` to enable/disable emulating a guest CPU which implements the
   Arm Memory Tagging Extensions. The default is ``off``.
