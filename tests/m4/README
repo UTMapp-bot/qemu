@@ -1,0 +1,10 @@
+Programs for testing the integration branches on a Mac with an M3 or later.
+GUIDE.md says what to run and what to expect.
+
+nested.elf   nested virtualization without an operating system; source nested.c, start.S, link.ld
+nested.py    starts nested.elf in all ways, see NESTED.md; build-nested.sh builds nested.elf
+engine.py    runs all tests of the x86-64 engine that need no operating system: paging*.elf,
+             segments.elf and vga-memory.elf; sources in tests/tcg/x86_64/system
+random.elf   random x86 instructions, started by random.sh; source random.c
+
+This branch is integrate/all with this directory. It is for testing only.
