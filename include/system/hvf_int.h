@@ -75,6 +75,7 @@ int hvf_arch_init(void);
 hv_return_t hvf_arch_vm_create(MachineState *ms, uint32_t pa_range);
 uint32_t hvf_arch_get_default_ipa_bit_size(void);
 uint32_t hvf_arch_get_max_ipa_bit_size(void);
+uint32_t hvf_arch_get_ipa_bit_size(void);
 void hvf_kick_vcpu_thread(CPUState *cpu);
 uint32_t hvf_get_ipa_granule_size(void);
 uint64_t hvf_stage2_page_size(void);
@@ -92,6 +93,32 @@ int hvf_arch_put_registers(CPUState *);
 int hvf_arch_get_registers(CPUState *);
 /* Must be called by the owning thread */
 void hvf_arch_update_guest_debug(CPUState *cpu);
+
+/*
+ * For nested virtualization, see target/arm/hvf/nested.c. Without it the
+ * functions for memory do nothing.
+ */
+#ifdef __aarch64__
+void hvf_nested_init(void);
+bool hvf_nested_active(void);
+bool hvf_nested_run_begin(void);
+void hvf_nested_run_end(void);
+void hvf_nested_mem_lock(void);
+void hvf_nested_mem_unlock(void);
+void hvf_nested_mem_writable(hwaddr start, uint64_t size);
+void hvf_nested_mem_untracked(hwaddr start, uint64_t size);
+void hvf_nested_mem_cleaned(hwaddr start, uint64_t size);
+void hvf_nested_mem_removed(hwaddr start, uint64_t size);
+void hvf_nested_mem_commit(void);
+#else
+static inline void hvf_nested_mem_lock(void) { }
+static inline void hvf_nested_mem_unlock(void) { }
+static inline void hvf_nested_mem_writable(hwaddr start, uint64_t size) { }
+static inline void hvf_nested_mem_untracked(hwaddr start, uint64_t size) { }
+static inline void hvf_nested_mem_cleaned(hwaddr start, uint64_t size) { }
+static inline void hvf_nested_mem_removed(hwaddr start, uint64_t size) { }
+static inline void hvf_nested_mem_commit(void) { }
+#endif
 
 bool hvf_is_unmapped_ram(hwaddr addr);
 void hvf_protect_clean_range(hwaddr addr, size_t size);

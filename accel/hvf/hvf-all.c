@@ -164,8 +164,11 @@ void hvf_protect_clean_range(hwaddr addr, size_t size)
 
 void hvf_unprotect_dirty_range(hwaddr addr, size_t size)
 {
+    hvf_nested_mem_lock();
     do_hv_vm_protect(addr, size,
                      HV_MEMORY_READ | HV_MEMORY_WRITE | HV_MEMORY_EXEC);
+    hvf_nested_mem_writable(addr, size);
+    hvf_nested_mem_unlock();
 }
 
 /* Whether @addr is in RAM that could not be mapped. Called with the BQL. */
@@ -245,6 +248,7 @@ static void hvf_set_phys_mem(MemoryRegionSection *section, bool add)
         trace_hvf_vm_unmap(gpa, size);
         ret = hv_vm_unmap(gpa, size);
         assert_hvf_ok(ret);
+        hvf_nested_mem_removed(gpa, size);
         return;
     }
 
@@ -277,6 +281,11 @@ static void hvf_set_phys_mem(MemoryRegionSection *section, bool add)
                      flags & HV_MEMORY_EXEC ?  'X' : '-');
     ret = hv_vm_map(mem, gpa, size, flags);
     assert_hvf_ok(ret);
+    if (writable && memory_region_get_dirty_log_mask(area)) {
+        hvf_nested_mem_lock();
+        hvf_nested_mem_writable(gpa, size);
+        hvf_nested_mem_unlock();
+    }
 }
 
 /*
@@ -303,6 +312,8 @@ static void hvf_log_start(MemoryListener *listener,
         hvf_section_is_aligned(section)) {
         hvf_protect_clean_range(section->offset_within_address_space,
                                 int128_get64(section->size));
+        hvf_nested_mem_removed(section->offset_within_address_space,
+                               int128_get64(section->size));
     }
 }
 
@@ -317,8 +328,11 @@ static void hvf_log_stop(MemoryListener *listener,
      */
     if (new == 0 && hvf_section_is_aligned(section) &&
         hvf_section_is_writable(section)) {
-        hvf_unprotect_dirty_range(section->offset_within_address_space,
-                                  int128_get64(section->size));
+        do_hv_vm_protect(section->offset_within_address_space,
+                         int128_get64(section->size),
+                         HV_MEMORY_READ | HV_MEMORY_WRITE | HV_MEMORY_EXEC);
+        hvf_nested_mem_untracked(section->offset_within_address_space,
+                                 int128_get64(section->size));
     }
 }
 
@@ -343,7 +357,10 @@ static void hvf_log_clear(MemoryListener *listener,
      */
     start = QEMU_ALIGN_DOWN(start, page_size);
     end = QEMU_ALIGN_UP(end, page_size);
+    hvf_nested_mem_lock();
     hvf_protect_clean_range(start, end - start);
+    hvf_nested_mem_cleaned(start, end - start);
+    hvf_nested_mem_unlock();
 }
 
 static void hvf_region_add(MemoryListener *listener,
@@ -358,9 +375,15 @@ static void hvf_region_del(MemoryListener *listener,
     hvf_set_phys_mem(section, false);
 }
 
+static void hvf_commit(MemoryListener *listener)
+{
+    hvf_nested_mem_commit();
+}
+
 static MemoryListener hvf_memory_listener = {
     .name = "hvf",
     .priority = MEMORY_LISTENER_PRIORITY_ACCEL,
+    .commit = hvf_commit,
     .region_add = hvf_region_add,
     .region_del = hvf_region_del,
     .log_start = hvf_log_start,

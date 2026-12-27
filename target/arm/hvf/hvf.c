@@ -1410,6 +1410,12 @@ uint32_t hvf_arch_get_default_ipa_bit_size(void)
     return 0;
 }
 
+/* The size of the guest physical address space that the VM has */
+uint32_t hvf_arch_get_ipa_bit_size(void)
+{
+    return chosen_ipa_bit_size ?: hvf_arch_get_default_ipa_bit_size();
+}
+
 static uint64_t hvf_sysctl_ipa_size(const char *name)
 {
     uint64_t size = 0;
@@ -1617,6 +1623,10 @@ hv_return_t hvf_arch_vm_create(MachineState *ms, uint32_t pa_range)
             ret = HV_UNSUPPORTED;
             goto cleanup;
         }
+    }
+
+    if (hvf_nested_virt_enabled()) {
+        hvf_nested_init();
     }
 
 cleanup:
@@ -2992,6 +3002,7 @@ static int hvf_handle_vmexit(CPUState *cpu, hv_vcpu_exit_t *exit)
 
 int hvf_arch_vcpu_exec(CPUState *cpu)
 {
+    bool nested = hvf_nested_active();
     int ret;
     hv_return_t r;
     bool served;
@@ -3016,6 +3027,12 @@ int hvf_arch_vcpu_exec(CPUState *cpu)
 
         bql_unlock();
         cpu_exec_start(cpu);
+        if (nested && !hvf_nested_run_begin()) {
+            cpu_exec_end(cpu);
+            bql_lock();
+            vm_stop(RUN_STATE_INTERNAL_ERROR);
+            return EXCP_INTERRUPT;
+        }
         do {
             r = hv_vcpu_run(cpu->accel->fd);
             /*
@@ -3026,6 +3043,9 @@ int hvf_arch_vcpu_exec(CPUState *cpu)
             served = r == HV_SUCCESS && hvf_pmccntr_read_fast(cpu);
         } while (served && !qatomic_read(&cpu->interrupt_request) &&
                  !qatomic_read(&cpu->exit_request));
+        if (nested) {
+            hvf_nested_run_end();
+        }
         cpu_exec_end(cpu);
         bql_lock();
         if (served) {
