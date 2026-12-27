@@ -217,10 +217,20 @@ static const VMStateDescription icount_vmstate_timers = {
     }
 };
 
+static int timers_post_load(void *opaque, int version_id)
+{
+    TimersState *s = opaque;
+
+    /* This may be earlier than what the guest has seen so far. */
+    s->cpu_ticks_prev = s->cpu_ticks_offset;
+    return 0;
+}
+
 static const VMStateDescription vmstate_timers = {
     .name = "timer",
     .version_id = 2,
     .minimum_version_id = 1,
+    .post_load = timers_post_load,
     .fields = (const VMStateField[]) {
         VMSTATE_INT64(cpu_ticks_offset, TimersState),
         VMSTATE_UNUSED(8),
