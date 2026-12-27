@@ -51,6 +51,8 @@
 #include "handoff-code.h"
 #if !defined(CONFIG_USER_ONLY)
 #include "accel/tcg/iommu.h"
+#include "exec/cputlb.h"
+#include "system/cpus.h"
 #endif
 
 /* -icount align implementation. */
@@ -653,6 +655,20 @@ void cpu_exec_step_atomic(CPUState *cpu)
         g_assert(!cpu->running);
         cpu->running = true;
 
+#ifndef CONFIG_USER_ONLY
+        /*
+         * As in cpu_exec().  The TLB has pointers to the sections of memory,
+         * which RCU frees after a change of the memory map.  The TLB flush for
+         * the change is in the queue of this CPU then.  That is done between
+         * two critical sections of cpu_exec(), but we come here directly from
+         * the first one.  Do not leave it for later.
+         */
+        rcu_read_lock();
+        if (!cpu_work_list_empty(cpu)) {
+            tlb_flush(cpu);
+        }
+#endif
+
         TCGTBCPUState s = cpu->cc->tcg_ops->get_tb_cpu_state(cpu);
         s.cflags = curr_cflags(cpu);
 
@@ -702,6 +718,9 @@ void cpu_exec_step_atomic(CPUState *cpu)
         cpu_exec_longjmp_cleanup(cpu);
     }
 
+#ifndef CONFIG_USER_ONLY
+    rcu_read_unlock();
+#endif
     /*
      * As we start the exclusive region before codegen we must still
      * be in the region if we longjump out of either the codegen or
