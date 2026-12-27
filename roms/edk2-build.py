@@ -194,7 +194,8 @@ def build_one(cfg, build, jobs = None, silent = False, nologs = False):
     cmdline += [ '-p', b['conf'] ]
 
     if (b['conf'].startswith('OvmfPkg/') or
-        b['conf'].startswith('ArmVirtPkg/')):
+        b['conf'].startswith('ArmVirtPkg/') or
+        b['conf'].startswith('edk2-ArmVirt')):
         cmdline += pcd_version(cfg, silent)
         cmdline += pcd_release_date()
 
