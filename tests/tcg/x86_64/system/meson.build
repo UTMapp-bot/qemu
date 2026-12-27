@@ -59,6 +59,7 @@ paging_cflags = cflags + ['-O2', '-mno-sse', '-mno-red-zone', '-fno-pie',
 paging_tests = {
   # With one CPU TCG does atomic accesses as a read and a write.
   'paging': {'cpus': '2', 'hybrid_cpus': ['1', '2']},
+  'paging-random': {'cpus': '1', 'hybrid_cpus': ['1']},
 }
 foreach name, setup : paging_tests
   paging_args = ['-cpu', 'max', '-m', '256']
