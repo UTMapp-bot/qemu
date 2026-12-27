@@ -48,26 +48,38 @@ tests += {
   }
 }
 
-tests += {
-  'paging.c': {
-    'cflags': cflags + ['-mno-sse', '-mno-red-zone', '-fno-pie', '-no-pie'],
-    # With one CPU TCG does atomic accesses as a read and a write.
-    'qemu_args': ['-cpu', 'max', '-smp', '2'] + qemu_def_args,
-  }
+# The kernel of these tests is not where it was linked for, so it must not have
+# tables of addresses.  Most of the time goes to their own code.
+paging_cflags = cflags + ['-O2', '-mno-sse', '-mno-red-zone', '-fno-pie',
+                          '-no-pie', '-fno-jump-tables']
+paging_tests = {
+  # With one CPU TCG does atomic accesses as a read and a write.
+  'paging': {'cpus': '2', 'hybrid_cpus': ['1', '2']},
 }
-if hvdbt.found()
-  # The engine has other code for one CPU than for several.
-  foreach cpus: ['1', '2']
-    tests += {
-      'paging.c': {
-        'test_name': 'paging-hybrid-' + cpus,
-        'qemu_args': ['-accel', 'tcg,hybrid=on', '-cpu', 'max',
-                      '-smp', cpus] + qemu_def_args,
-        'wrapper': [prog_run_or_skip, 'hybrid=on has no effect'],
-      }
+foreach name, setup : paging_tests
+  paging_args = ['-cpu', 'max', '-m', '256']
+  tests += {
+    name + '.c': {
+      'cflags': paging_cflags,
+      'qemu_args': paging_args + ['-smp', setup['cpus']] + qemu_def_args,
+      'timeout': 600,
     }
-  endforeach
-endif
+  }
+  if hvdbt.found()
+    # The engine has other code for one CPU than for several.
+    foreach cpus: setup['hybrid_cpus']
+      tests += {
+        name + '.c': {
+          'test_name': name + '-hybrid-' + cpus,
+          'qemu_args': ['-accel', 'tcg,hybrid=on'] + paging_args +
+                       ['-smp', cpus] + qemu_def_args,
+          'timeout': 600,
+          'wrapper': [prog_run_or_skip, 'hybrid=on has no effect'],
+        }
+      }
+    endforeach
+  endif
+endforeach
 
 # RCG runs x86 instructions as gadgets under TCTI, so these tests need a build
 # with it. Their cases come from the tables its gadgets are made from, and
