@@ -12,9 +12,10 @@
 #define ROUNDS          300
 #define SIZE            (16 << 20)
 
-static volatile bool started, stop;
+static volatile bool started, stop, atomic;
 static volatile uint64_t *memory;
-static volatile uint32_t writes[MAX_CPUS];
+/* Without and with atomic accesses */
+static volatile uint32_t writes[2][MAX_CPUS];
 
 static uint32_t pci_read(uint32_t device, uint32_t offset)
 {
@@ -40,8 +41,27 @@ void cpu_main(uint64_t cpu)
         pause();
     }
     for (uint32_t i = cpu; !stop && cpu < MAX_CPUS; i += 61) {
-        memory[i % (SIZE / 8)] = i;
-        writes[cpu]++;
+        volatile uint64_t *p = &memory[i % (SIZE / 8)];
+        uint64_t v = i;
+        bool now = atomic;
+
+        /* What is atomic is another path if this is not RAM at the moment. */
+        switch (now ? cpu % 3 : 3) {
+        case 0:
+            asm volatile("lock xaddq %0, %1" : "+r" (v), "+m" (*p));
+            break;
+        case 1:
+            asm volatile("lock orq $5, %0" : "+m" (*p));
+            break;
+        case 2:
+            asm volatile("xchgb %b0, %1" :
+                         "+q" (v), "+m" (*(volatile uint8_t *)p));
+            break;
+        default:
+            *p = v;
+            break;
+        }
+        writes[now][cpu]++;
     }
     for (;;) {
         asm volatile("cli; hlt");
@@ -70,7 +90,8 @@ int main(void)
     memory = (volatile uint64_t *)(KERNEL + bar);
     ok = start_cpus(phys(pml4[0]));
     started = true;
-    for (int i = 0; i < ROUNDS; i++) {
+    for (int i = 0; i < 2 * ROUNDS; i++) {
+        atomic = i >= ROUNDS;
         pci_write(device, 4, command & ~2u);
         pci_write(device, 4, command | 2);
         delay(i % 64 * 16);
@@ -80,7 +101,7 @@ int main(void)
     memory[0] = 0x123456789abcdef;
     ok &= memory[0] == 0x123456789abcdef;
     for (int i = 1; i < cpus; i++) {
-        ok &= writes[i] != 0;
+        ok &= writes[0][i] && writes[1][i];
     }
     KERNEL_HALF("sub");
     ml_printf("%d of %d vCPUs, %s\n", cpus, cpus_expected(),
