@@ -60,6 +60,7 @@ paging_tests = {
   # With one CPU TCG does atomic accesses as a read and a write.
   'paging': {'cpus': '2', 'hybrid_cpus': ['1', '2']},
   'paging-random': {'cpus': '1', 'hybrid_cpus': ['1']},
+  'paging-smp': {'cpus': '4', 'hybrid_cpus': ['2', '4']},
 }
 foreach name, setup : paging_tests
   paging_args = ['-cpu', 'max', '-m', '256']
