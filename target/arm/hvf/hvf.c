@@ -544,6 +544,21 @@ static const struct hvf_reg_match hvf_sme2_preg_match[] = {
 #endif
 
 /*
+ * macOS 15 has MDCR_EL2 under the ID which its SDK had, and does not know the
+ * right one.
+ */
+static hv_sys_reg_t hvf_host_sysreg(hv_sys_reg_t reg)
+{
+    if (reg == HV_SYS_REG_MDCR_EL2) {
+        if (__builtin_available(macOS 26.0, *)) {
+            return reg;
+        }
+        return 0xe019;
+    }
+    return reg;
+}
+
+/*
  * Verify this at compile-time.
  *
  * SME2 registers are guarded by a runtime availability attribute instead of a
@@ -982,7 +997,8 @@ int hvf_arch_get_registers(CPUState *cpu)
             }
         }
 
-        ret = hv_vcpu_get_sys_reg(cpu->accel->fd, hvf_id, &val);
+        ret = hv_vcpu_get_sys_reg(cpu->accel->fd, hvf_host_sysreg(hvf_id),
+                                  &val);
         assert_hvf_ok(ret);
 
         arm_cpu->cpreg_values[i] = val;
@@ -1138,7 +1154,7 @@ int hvf_arch_put_registers(CPUState *cpu)
         }
 
         val = arm_cpu->cpreg_values[i];
-        ret = hv_vcpu_set_sys_reg(cpu->accel->fd, hvf_id, val);
+        ret = hv_vcpu_set_sys_reg(cpu->accel->fd, hvf_host_sysreg(hvf_id), val);
         assert_hvf_ok(ret);
     }
 
